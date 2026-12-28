@@ -1,16 +1,16 @@
 //! Standalone WebDriver BiDi sessions on the loopback WebSocket listener.
+use crate::tab::Shared;
 use crate::tab::Tab;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::TcpStream};
 use stint_js::JsValue;
-use stint_webapi::storage::Storage;
 use tungstenite::{Message, WebSocket};
 
 #[derive(Default)]
 struct Session {
     active: bool,
     tabs: BTreeMap<String, Tab>,
-    storage: Storage,
+    session: Shared,
     sequence: u64,
 }
 impl Session {
@@ -44,7 +44,7 @@ impl Session {
                 Ok(json!({}))
             }
             "browsingContext.create" if self.tabs.len() < 32 => {
-                let mut tab = Tab::new(io, self.storage.new_tab());
+                let mut tab = Tab::new(io, self.session.new_tab());
                 tab.load("about:blank")?;
                 self.tabs.insert(id.clone(), tab);
                 Ok(json!({"context":id}))

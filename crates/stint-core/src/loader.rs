@@ -42,6 +42,18 @@ pub fn inspect(
     load_inner(io, url, options, None, true, controller)
 }
 
+/// [`inspect`] with a client of the caller's, which keeps its cookies and
+/// connections from one load to the next.
+pub fn inspect_with(
+    io: &tokio::runtime::Handle,
+    url: &str,
+    options: &Options,
+    client: &Client,
+    controller: impl FnOnce(&mut LivePage<'_>),
+) -> LoadOutcome {
+    load_inner(io, url, options, Some(client), true, controller)
+}
+
 /// A sequence of loads sharing one transport, connection pool and cookie jar.
 pub struct Batch<'a> {
     io: &'a tokio::runtime::Handle,

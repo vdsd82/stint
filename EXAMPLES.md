@@ -14,7 +14,8 @@ Every command, with an example you can copy and what it prints. Start with
 | Give an AI agent a browser | [`stint mcp`](#8-connect-an-ai-agent-stint-mcp) |
 | Call Stint over HTTP, or from Selenium | [`stint serve`](#9-use-it-over-http-stint-serve) |
 | Use Playwright, Puppeteer or raw DevTools | [`stint cdp`](#10-use-playwright-or-puppeteer-stint-cdp) |
-| Call it from Rust | [`stint_core`](#11-use-it-from-rust) |
+| Log in, and stay logged in | [Sessions](#11-log-in-and-stay-logged-in) |
+| Call it from Rust | [`stint_core`](#12-use-it-from-rust) |
 
 ## 1. Set up
 
@@ -757,7 +758,180 @@ console.log(await bidi.send('script.evaluate', {expression: 'document.title', ta
 bidi.close();
 ```
 
-## 11. Use it from Rust
+## 11. Log in and stay logged in
+
+A site knows who you are from something sent with every request: usually a
+cookie, sometimes an `Authorization` header. Stint keeps the cookies a site
+sets, and sends them back, for as long as one session lasts:
+
+| Session | Lasts | Shared with |
+|---|---|---|
+| `stint fetch URL1 URL2 ...` | The command | Its other URLs |
+| `stint mcp` | Until the process ends | Every page the tab opens |
+| `stint serve`, WebDriver | Until the session is deleted | Nothing else |
+| `stint cdp`, Playwright, Puppeteer | Until the client disconnects | Pages of one browser context |
+| `query`, `eval`, `screenshot`, one `POST /fetch` | One page | Nothing |
+
+Nothing is written to disk, so the next command starts signed out.
+`localStorage` follows the same rules.
+
+### The demo login
+
+Save this as `login.py` and run `python3 login.py`. It serves
+`http://127.0.0.1:3001/`. The account and tokens are made up.
+
+<details>
+<summary><code>login.py</code></summary>
+
+```python
+# A small site with a login. The user, password and tokens are made up.
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+FORM = """<title>Sign in</title><form method="post" action="/login">
+<input name="user"><input name="password" type="password"><button>Sign in</button></form>"""
+ACCOUNT = """<title>Account</title><h1>Hello tea-fan</h1><p id="orders"></p><script>
+fetch('/api/orders').then(r => r.json()).then(o => {
+  document.querySelector('#orders').textContent = o.length + ' orders';
+});</script>"""
+
+
+class Site(BaseHTTPRequestHandler):
+    def signed_in(self):
+        return ("session=demo-session" in self.headers.get("Cookie", "")
+                or self.headers.get("Authorization") == "Bearer demo-token")
+
+    def answer(self, status, body="", kind="text/html", **headers):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == "/login":
+            self.answer(200, FORM)
+        elif url.path == "/enter" and url.query == "code=demo-code":
+            self.answer(302, Location="/account", Set_Cookie="session=demo-session; HttpOnly; Path=/")
+        elif url.path == "/account":
+            if self.signed_in():
+                self.answer(200, ACCOUNT)
+            else:
+                self.answer(302, Location="/login")
+        elif url.path == "/api/orders" and self.signed_in():
+            self.answer(200, json.dumps([{"id": 7, "tea": "Assam"}]), "application/json")
+        else:
+            self.answer(401, "{}", "application/json")
+
+    def do_POST(self):
+        form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if form == {"user": ["tea-fan"], "password": ["demo-password"]}:
+            self.answer(302, Location="/account", Set_Cookie="session=demo-session; HttpOnly; Path=/")
+        else:
+            self.answer(403, "<title>Wrong password</title>")
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", 3001), Site).serve_forever()
+```
+
+</details>
+
+Without a login, the account page sends you to the sign-in page:
+
+```sh
+stint fetch http://127.0.0.1:3001/account
+```
+
+```text
+Sign in
+```
+
+### With a token
+
+```sh
+stint fetch --header "Authorization: Bearer demo-token" http://127.0.0.1:3001/account
+stint api --header "Authorization: Bearer demo-token" http://127.0.0.1:3001/account
+```
+
+```text
+Hello tea-fan
+1 orders
+```
+
+The first prints this text, and the second describes `/api/orders`, which
+answers only when you are signed in. Only `fetch` and `api` take
+`--header`.
+
+### With a cookie
+
+Use the cookie of a login you already have. For a site with a plain form,
+curl can sign in and hand over the cookie:
+
+```sh
+cookie=$(curl -s -o /dev/null -c - -d 'user=tea-fan&password=demo-password' http://127.0.0.1:3001/login | awk '$6 == "session" {print $6 "=" $7}')
+stint fetch --header "Cookie: $cookie" http://127.0.0.1:3001/account
+```
+
+From your own browser, copy the `Cookie` request header out of the
+network panel instead. It stops working when the site ends that login.
+
+### With a sign-in link
+
+A link that signs you in sets the cookie itself. Open it first, and the
+other URLs of the command are signed in too:
+
+```sh
+stint fetch 'http://127.0.0.1:3001/enter?code=demo-code' http://127.0.0.1:3001/account
+```
+
+Over MCP it is the same: `navigate` to the link once, then open any page.
+In Playwright, pages of one context share the login, and a new context
+starts signed out:
+
+```js
+// login.mjs, with `stint cdp --port 9333` running
+import {chromium} from 'playwright-core';
+
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
+const context = await browser.newContext();
+const page = await context.newPage();
+await page.goto('http://127.0.0.1:3001/enter?code=demo-code');
+await page.goto('http://127.0.0.1:3001/account');
+console.log(await page.title());
+const guest = await (await browser.newContext()).newPage();
+await guest.goto('http://127.0.0.1:3001/account');
+console.log(await guest.title());
+await browser.close();
+```
+
+It prints `Account` and `Sign in`.
+
+### What does not work yet
+
+- Filling in a login form and clicking its button. Stint does not submit
+  forms, and pages cannot send `POST`. Sign in with curl or your browser
+  and pass the cookie on, as above.
+- `document.cookie` is always empty to scripts, though cookies are kept
+  and sent.
+- Playwright's `addCookies`, `cookies`, `storageState` and
+  `setExtraHTTPHeaders`.
+- One-time codes, passkeys and robot checks. Do those in your browser.
+
+### Keep it safe
+
+- A cookie or token is as good as your password. Do not put it in a
+  script you share, and end the login on the site when you are done.
+- `--header` goes with every request a page causes, to other domains too.
+  Use it only on pages whose resources you trust.
+- Log in only to accounts that are yours or that you may automate.
+
+## 12. Use it from Rust
 
 `stint_core` loads a page on the calling thread. The network needs a tokio
 runtime running elsewhere. Save this as `crates/stint-core/examples/read.rs`

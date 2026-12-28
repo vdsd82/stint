@@ -41,6 +41,41 @@ fn mcp_skips_notifications_and_recovers_from_invalid_input() {
     assert_eq!(items[4]["result"]["content"][0]["text"], "42");
 }
 
+/// A login is a cookie the next page has to send back.
+#[test]
+fn a_tab_keeps_its_cookies_from_page_to_page_and_a_new_process_has_none() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime
+        .block_on(FixtureServer::start(vec![
+            (
+                "/enter",
+                Route::SetCookie {
+                    cookie: "session=demo; HttpOnly; Path=/".into(),
+                },
+            ),
+            ("/account", Route::EchoHeaders),
+        ]))
+        .unwrap();
+    let visit = |paths: &[&str]| {
+        let mut mcp = Command::new(env!("CARGO_BIN_EXE_stint"))
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = mcp.stdin.take().unwrap();
+        for path in paths {
+            let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{
+                "name":"fetch","arguments":{"url":server.url(path)}}});
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        String::from_utf8(mcp.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert!(visit(&["/enter", "/account"]).contains("cookie:session=demo"));
+    assert!(!visit(&["/account"]).contains("session=demo"));
+}
+
 #[test]
 fn run_local_script_in_blank_page() {
     let path = std::env::temp_dir().join(format!("stint-test-{}.js", std::process::id()));

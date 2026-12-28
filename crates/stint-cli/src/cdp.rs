@@ -2,6 +2,7 @@
 //! No server threads or listeners exist in the normal fetch command.
 mod dom;
 mod runtime;
+use crate::tab::Shared;
 use crate::tab::Tab;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,7 +13,6 @@ use std::{
     time::Duration,
 };
 use stint_js::JsValue;
-use stint_webapi::storage::Storage;
 use tungstenite::{Message, WebSocket};
 
 type Error = Box<dyn std::error::Error>;
@@ -177,12 +177,12 @@ struct Target {
 impl Target {
     fn new(
         io: &tokio::runtime::Handle,
-        storage: Storage,
+        session: Shared,
         id: String,
         context: String,
         url: &str,
     ) -> Result<Self, Error> {
-        let mut tab = Tab::new(io, storage);
+        let mut tab = Tab::new(io, session);
         tab.load(url)?;
         Ok(Self {
             id,
@@ -453,18 +453,18 @@ fn close(s: &mut Socket, target: Target) -> Result<(), Error> {
     )
 }
 fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
-    let storage = Storage::default();
+    let session = Shared::default();
     let mut targets = BTreeMap::from([(
         "1".to_owned(),
         Target::new(
             io,
-            storage.new_tab(),
+            session.new_tab(),
             "1".into(),
             "default".into(),
             "about:blank",
         )?,
     )]);
-    let mut contexts = BTreeMap::from([("default".to_owned(), storage)]);
+    let mut contexts = BTreeMap::from([("default".to_owned(), session)]);
     let (mut discover, mut auto, mut sequence) = (false, false, 1);
     let trace = std::env::var_os("STINT_CDP_TRACE").is_some();
     loop {
@@ -495,7 +495,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
             "Target.createBrowserContext" => {
                 sequence += 1;
                 let context = format!("context-{sequence}");
-                contexts.insert(context.clone(), Storage::default());
+                contexts.insert(context.clone(), Shared::default());
                 json!({"browserContextId":context})
             }
             "Target.disposeBrowserContext" if context != "default" => {
