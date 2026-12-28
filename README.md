@@ -25,8 +25,8 @@ as text, HTML, Markdown, JSON or an image. It is one program with no
 Chromium inside, made for scripts, crawlers and AI agents that need the page
 and not the window.
 
-- **Quick to start.** A small page takes about 6 ms on an Apple Silicon Mac,
-  process start included.
+- **Quick to start.** The median local page took 12.8 ms on an Apple Silicon Mac,
+  including process startup. [See the benchmark](#speed).
 - **Works with your tools.** Playwright, Puppeteer, Selenium, curl, and any
   MCP client can drive it.
 - **Finds the API behind a page.** `stint api` lists the requests a page
@@ -68,28 +68,81 @@ $ stint query https://example.com --format links
 
 ## Speed
 
-29 pages of the Lightpanda demo site, five loads each, on an Apple Silicon
-Mac, from launching the program to its exit:
+<img src="assets/speed.svg" width="100%" alt="Total load times for 29 local pages, detailed in the table below.">
 
-| | Stint 0.1.0 | Lightpanda 1.0.11 | Blood 0.1.12 |
-|---|---:|---:|---:|
-| Total of the median times | **820 ms** | 1,236 ms | 4,926 ms |
-| Pages where it was fastest | **17** | 1 | 11 |
-| Most memory used | **62 MiB** | 72 MiB | 115 MiB |
+| Engine | Sum of page medians | Median page |
+|---|---:|---:|
+| Stint | 893 ms | 12.8 ms |
+| Lightpanda | 1,205 ms | 21.4 ms |
+| Blood | 4,848 ms | 209.0 ms |
+| Headless Chrome | 16,081 ms | 511.3 ms |
 
-Not every page favours Stint: Blood is faster on many small pages, and
-both are faster on some script-heavy ones. The site is a local copy, so
-these numbers leave out the network and do not predict other sites. The
-[report](benchmarks/COMPATIBILITY.md) has the method, the page matches and
-the feature comparison, and [`stint-bench`](#measure-it) repeats the run.
+The release build ran on Apple Silicon against 29 pages from the Lightpanda
+demo site served over loopback. Each engine started a fresh process per
+load. One warmup per page preceded three measured runs in rotating order.
+The table sums each page’s median and shows the median of those 29 values.
+All measured loads returned nonempty output with a successful exit.
+
+Chrome used a fresh profile and dumped the DOM at load. Stint, Lightpanda
+and Blood allowed up to 800 ms for late work. These numbers describe cold
+launches on local fixtures. They do not measure rendering fidelity, an
+already running browser or public network latency. See
+[how to reproduce the run](#measure-it) and the separate
+[compatibility report](benchmarks/COMPATIBILITY.md).
+
+## Native browser features
+
+Stint loads canvas, animation, IndexedDB and Web Crypto bindings on first
+use. Ordinary page loads do not start Chrome.
+
+- **IndexedDB** shares data by origin within a storage profile. Set
+  `STINT_IDB_DIR` to a private directory to keep databases between processes.
+  Each origin has a 32 MiB snapshot limit. Writes use atomic replacement.
+  Concurrent updates can abort a transaction, so reopen and retry after a
+  conflict. The default keeps data in memory. Cursors and compound keys
+  are unavailable.
+- **Canvas 2D** supports paths, arcs, Bézier curves, strokes, transforms,
+  gradients, text, canvas copies, pixel readback and PNG export. The CPU
+  renderer uses tiny-skia and fontdue. Set `STINT_FONT` to a TrueType file
+  if no supported system font is available. WebGL and full image decoding
+  in `drawImage` are unavailable.
+- **Animations** interpolate numeric values, compatible units, transforms
+  and basic colors. They support seeking, pause, cancel, finish, easing,
+  direction and iterations. They update inline styles on timer ticks.
+- **Web Crypto** supports SHA digests, AES-GCM with 128 or 256-bit keys,
+  a 96-bit IV and a 128-bit tag, and HMAC with SHA-256, SHA-384 or SHA-512.
+  Secret keys support generation and raw import or export subject to usage
+  and extractability. Stint uses `ring` and system randomness. Public-key
+  algorithms and key derivation are unavailable.
+- **Layout** supports basic selectors, media queries, CSS variables, mixed
+  grid tracks, flex growth, box sizing, spacing and simple two-term
+  `calc()` lengths. Full CSS layout and painting remain incomplete.
+
+```sh
+# Use the same private directory in later invocations to reopen databases.
+export STINT_IDB_DIR="$HOME/.stint/indexeddb"
+stint eval https://example.com --script 'indexedDB.databases()'
+```
 
 ## Limits
 
-- Pages can request data only with `GET`, and only from their own site.
-- Forms are sent only in live sessions, by a click, Enter or a script. File
-  uploads are not supported. See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in).
-- Clicking a link does not open it. Navigate to its address instead.
-- WebSockets do not connect, and iframes and workers are incomplete.
+- Performance observers report marks and measures. Fonts support local
+  registrations. Remote font loading and a full performance timeline are unavailable.
+- Live sessions follow ordinary same-tab links and send forms, including
+  multipart files. Downloads and opening new tabs are outside this flow.
+  See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in).
+- Page WebSockets connect directly across origins with the page’s Origin header.
+  Insecure downgrades and requests deeper into a private network are blocked.
+  They have no cookie
+  forwarding or proxy transport and are disabled with explicit proxy URLs,
+  robots enforcement or rate limits. Allow time for events with `--settle`.
+  Each realm allows eight sockets with messages up to 1 MiB.
+- An `iframe` shows a frame only with
+  `--frames`, and then up to 24 frames, four deep. A frame does not move on
+  to another document, and the DevTools protocols do not describe frames
+  yet. See [frames](#frames).
+- Dedicated workers run, each on a thread of its own; shared and service
+  workers do not exist, and a worker ends when its load does.
 - Layout is partial. The built-in renderer handles simple pages. For
   full CSS, screenshots use WebKit on macOS, or
   [Chrome](#full-css-snapshots-with-chrome) if you have it.
@@ -117,11 +170,15 @@ stint fetch --json --dump html https://example.com https://example.org
 
 # Present as a browser, and give a page a second to finish its timers.
 stint fetch --browser chrome --platform windows --settle 1000 https://example.com
+
+# Show what the page's iframes show, where the page shows them.
+stint fetch --frames --dump html https://example.com
 ```
 
 `stint fetch --help` lists the rest: `--user-agent`, `--language`,
 `--header`, `--proxy`, `--timeout`, `--script-timeout`, `--max-bytes`,
-`--no-scripts`, `--no-timers`.
+`--no-scripts`, `--no-timers`, `--no-workers`, `--frames`, `--no-cache`,
+`--obey-robots`, `--rate-limit`.
 
 The exit code is 0 when every page loaded, 1 when a load could not happen,
 2 for a wrong command line. A page that was cut short, or whose scripts
@@ -157,9 +214,13 @@ Pages may request text or JSON with `fetch` and `XMLHttpRequest`, using any
 method and text, form or binary bodies. Stint schedules up to six
 downloads concurrently after load, using the page client, timeout and
 per-resource byte limit. The loader drains responses even with
-`--no-timers`. Use `--settle` for delayed timers. Redirects of these
-requests, streamed bodies and synchronous XHR are unsupported, and answers
-are read as text. A page's own request
+`--no-timers`. Use `--settle` for delayed timers. Fetch exposes the response headers
+and a binary `ReadableStream` as the body arrives. A later transport or size
+failure errors the stream. XHR reads text or JSON and supports synchronous
+`open(method, url, false)` within the script and load deadlines. Both check
+each redirect against the page's origin and network policy, with at most
+20 hops. Fetch also accepts `redirect: "manual"` or `"error"`.
+A page's own request
 headers are sent, except those a browser keeps for itself, like `Cookie`. HTTP errors resolve with their status, while transport
 errors reject fetch or fire XHR error events. Check the console for script
 errors even when the process exits successfully.
@@ -341,11 +402,17 @@ The default URL for `run` is `about:blank`.
 
 Configure an MCP client with the absolute Stint executable and argument
 `mcp` for stdio. Each session keeps a live tab. Tools include `navigate`,
-`fetch`, `read`, `click`, `fill`, `api`, `evaluate` and `screenshot`.
+`fetch`, `read`, `click`, `fill`, `set_files`, `api`, `evaluate` and `screenshot`.
 `screenshot` first keeps the page running for up to two seconds, or for
 the milliseconds in its `settle` argument.
-`click` also checks boxes and sends forms, and then returns the address and
-status of the page that opened. Use `navigate` to follow a link.
+`click` checks boxes, follows ordinary links and submits forms. After a
+navigation it returns the new URL and status. For a file input, pass
+`set_files` a selector and an array of files with a name, base64 data and
+optional MIME type. An empty array clears the selection.
+
+```json
+{"selector":"input[type=file]","files":[{"name":"hello.txt","type":"text/plain","base64":"aGVsbG8="}]}
+```
 
 `serve` provides JSON responses over Streamable HTTP MCP at
 `http://127.0.0.1:4444/mcp`, a JSON extraction endpoint at `POST /fetch`
@@ -467,6 +534,79 @@ a script served as something other than JavaScript.
   async script does; an inline one runs as soon as its inserter is done.
 - `DOMContentLoaded` and `load` fire in order; timers that are due run
   after `load`, and `--settle` keeps running them for a while.
+- `new Worker(url)` starts a thread with an isolate of its own. A classic
+  script, or a module graph, is fetched on that thread; the code under a
+  `blob:` URL is read from what the page holds. The worker has the
+  `postMessage`, timers, `fetch`, `importScripts` and imports a browser's
+  has, under the same `--timeout` and `--script-timeout`.
+- A load always waits for a worker to handle what the page posted to it.
+  Timers and fetches the worker then schedules for itself run for
+  `--settle`, as the page's own do. `terminate()` ends a worker at once,
+  and the rest end when the load does.
+- What a worker says on its `console`, the page's console says. An error
+  nothing catches in it fires `error` at its `Worker` object as an
+  `ErrorEvent`, which a handler can cancel to keep it off the console.
+- `--no-workers` leaves a page with no `Worker` at all, as a browser
+  without them, so that a script which looks before it uses them goes its
+  other way.
+
+### Frames
+
+`--frames` on `fetch`, `query`, `serve`, `cdp` and `mcp` makes an `iframe`
+show a frame, as a browser's does. Without it an `iframe` is an empty
+element: `contentWindow` is `null`, `window.length` is 0 and nothing is
+asked of the network.
+
+- A frame has a document, scripts, timers, requests and workers of its own,
+  on the page's isolate, under the page's one `--timeout`,
+  `--script-timeout` and `--settle`.
+- The frame is there as soon as the parser has made its `iframe`: an empty
+  `about:blank` document of the showing frame's origin, which that frame
+  reaches and may write into.
+- What the `iframe`'s `src` or `srcdoc` names is shown once the showing
+  document is parsed. A frame shows its own frames first, the deepest
+  loading first; each fires `DOMContentLoaded` and `load` at its window,
+  then `load` at its `iframe`. The page's own `load` waits for them.
+- A frame of the page's origin is reached directly: `contentWindow`,
+  `contentDocument`, `frames[i]`, `parent`, `top` and `frameElement` are
+  the real things. A frame of another origin is reached only by
+  `postMessage`, which takes a copy of the message and names the origin
+  that sent it; anything else on its window throws a `SecurityError`. A
+  document that forbids being framed with `X-Frame-Options` or
+  `frame-ancestors` is not shown, the console of the frame that asked says
+  why, and its `iframe` fires `load` all the same.
+- A page shows at most 24 frames, four deep. The rest are left empty, and
+  the console says so.
+- The text and HTML a page hands back hold what each frame shows inside its
+  `<iframe>`, and the JSON report lists the frames' addresses under
+  `frames`.
+
+Not done: a frame does not navigate again, so a later `src` or `location`
+change shows nothing; an `iframe` a script inserts shows its frame once
+that script is done, not within it; `sandbox` and lazy loading are not
+honoured; CDP and WebDriver BiDi see the top-level frame only.
+
+### The cache, `robots.txt` and pacing
+
+- A session keeps answers in memory, as HTTP caching has it (RFC 9111).
+  How long an answer may be served without asking is what its `Cache-Control`
+  or `Expires` says, or, failing both, a tenth of the time since it last
+  changed, as browsers guess. A stale answer with an `ETag` or a
+  `Last-Modified` is asked about with `If-None-Match` or
+  `If-Modified-Since` and served when the server says `304`. Answers that
+  say `no-store`, vary on `*`, or are over 4 MiB are not kept; at most 128
+  answers and 16 MiB are. `--no-cache` asks every time. Nothing is written
+  to disk.
+- Identical requests on their way together share one download, the first
+  serving the rest, as far as 8 MiB of an answer.
+- `--obey-robots` reads each host's `robots.txt` once and does not ask for
+  what it refuses (RFC 9309: the group naming Stint or else `*`, the longest
+  match winning and `allow` winning a tie, `*` and `$` in patterns), and
+  waits the `Crawl-delay` it names between requests. A host without a
+  `robots.txt` allows everything; one whose file cannot be had allows
+  nothing. Off by default: Stint is a browser, not a crawler.
+- `--rate-limit MS` leaves at least that long between two requests to one
+  host, robots or no robots.
 
 ## How it is built
 
@@ -515,16 +655,30 @@ live collections, events, timers, `console` and `URL`. `Node`,
 (`CharacterData`, `Text`, `Comment`, `ProcessingInstruction`, `DocumentType`),
 `DocumentFragment`, `Element` with the mixins the DOM Standard spreads over
 it (`ParentNode`, `ChildNode`, `NonDocumentTypeChildNode`, `InnerHTML`),
-the attribute objects (`Attr`, `NamedNodeMap`), `DOMRect` and
-`DOMRectList`, the live collections (`NodeList`, `HTMLCollection`,
-`StyleSheetList`) and `URL` are generated from
+`HTMLElement` with the attributes it reflects and its `on*` handlers, the
+attribute objects (`Attr`, `NamedNodeMap`), `DOMRect` and `DOMRectList`,
+the live collections (`NodeList`, `HTMLCollection`, `StyleSheetList`) and
+`URL` are generated from
 [`idl/dom.widl`](crates/stint-webapi/idl/dom.widl),
 [`idl/element.widl`](crates/stint-webapi/idl/element.widl) and
 [`idl/url.widl`](crates/stint-webapi/idl/url.widl), including `splitText`,
-`wholeText`, `URL.parse` and `URL.canParse`. A collection an
-attribute marks `[SameObject]` is one object each time, as a browser's is,
-and so is an element's `attributes`, its `style`, its `dataset` and its
-`classList`.
+`wholeText`, `URL.parse`, `URL.canParse`, and the File API's
+`URL.createObjectURL` and `URL.revokeObjectURL`: a `Blob` is kept under a
+`blob:` URL of the page's own, which `fetch`, `XMLHttpRequest`, script
+elements and module imports read from what the page holds, until it is
+revoked. A dedicated worker's global scope is built the same way, from
+[`idl/worker.widl`](crates/stint-webapi/idl/worker.widl): the generator
+records where each interface is `[Exposed]`, and gives a worker only what
+is exposed to one. So are `EventTarget`, `Event`,
+`CustomEvent`, `UIEvent`, `MouseEvent` and `KeyboardEvent`, from
+[`idl/events.widl`](crates/stint-webapi/idl/events.widl): the same listener
+registers once, `composedPath()` is the path from the target to the
+window, and `passive` and `signal` mean what the DOM Standard says. A
+collection an attribute marks `[SameObject]` is one object each time, as a
+browser's is, and so is an element's `attributes`, its `style`, its
+`dataset` and its `classList` (`DOMTokenList`, `CSSStyleDeclaration` and
+`DOMStringMap`, from [`idl/cssom.widl`](crates/stint-webapi/idl/cssom.widl)).
+The `window` is still bound by hand.
 
 The DOM's errors are `DOMException`s: an `InvalidCharacterError` from
 `setAttribute` has that name and that code, is an `Error`, and its
@@ -536,11 +690,13 @@ The realm also has a standalone `URLSearchParams`, basic web storage,
 notifications for common DOM methods, initial intersection observations,
 and forward tree walking. `HTML*Element` classes, `Blob`, `FormData`,
 `AbortController`, streams, `MessageChannel` and similar platform classes
-are made on first use. Shadow roots are not rendered, and a `WebSocket`
-never connects: it fires `error` and `close`. Explicit box dimensions support pixels and
+are made on first use. Shadow roots are not rendered. Controlled
+tabs apply basic selector specificity, `!important`, media queries and
+constructed stylesheets through `replaceSync` and `adoptedStyleSheets`.
+Explicit box dimensions support pixels and
 percentages from simple embedded rules and inline styles. Text layout,
-flex/grid, external stylesheets and worker and iframe execution are
-incomplete in the live engine. See [automation](#local-devtools-endpoint)
+flex/grid and external stylesheets are incomplete in the live engine, and
+frames load only with [`--frames`](#frames). See [automation](#local-devtools-endpoint)
 for tested clients and protocol limits.
 
 **The watchdog.** A second thread watches the clock and tells V8 to stop
@@ -554,6 +710,25 @@ is; the load notes the stop, and nothing more of that page runs.
 for HTTP, `selectors`, `tokio`, `clap`. `cargo deny check` keeps the graph
 advisory-free, permissively licensed and crates.io-only. The workspace denies unsafe code by default. V8 callbacks for promise
 rejection, module linking and import metadata document the scope boundary.
+
+## Before committing
+
+Install Rust, Node.js 20 or later, and Google Chrome. Chrome is a reference
+for the test suite. Run these commands from the repository root.
+
+```sh
+npm ci --prefix benchmarks --ignore-scripts
+./benchmarks/precommit.sh
+```
+
+The script stops on errors and does not stage or commit files. It checks
+formatting, Clippy, Rust tests, Playwright against Stint and Chrome, the
+three-run compatibility baseline, client smoke tests and Git whitespace.
+For just the browser tests, build with `cargo build --locked -p stint-cli`
+and run `node benchmarks/platform.mjs`. Each engine runs the same
+local fixtures and expected results. The fixtures cover DOM, events,
+storage, layout, canvas, animations, crypto, sockets, streams, redirects,
+uploads, navigation and screenshots.
 
 ## Measure it
 
@@ -585,6 +760,8 @@ example uses Apple Silicon. Select the matching platform package elsewhere.
 npm ci --prefix benchmarks --ignore-scripts
 target/release/stint-bench --runs 5 --blood benchmarks/node_modules/@context-dot-dev/blood-browser-darwin-arm64/bin/blood-browser --json benchmarks/results/three-way.json
 STINT=target/release/stint node benchmarks/smoke.mjs
+# Rebuild the four-engine chart on Apple Silicon with Chrome installed.
+python3 benchmarks/speed.py
 ```
 
 Blood receives `html --wait-until settled --settle-ms 800`. The harness

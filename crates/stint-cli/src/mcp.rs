@@ -48,9 +48,15 @@ fn tools() -> Value {
         ),
         (
             "click",
-            "Click the first match. When that sends a form, the page it leads to opens and its url and status are returned. Links are not followed: use navigate",
+            "Click the first match and follow a same-tab HTTP link or form submission. Returns the new URL and status after navigation.",
             json!({"selector":selector}),
             json!(["selector"]),
+        ),
+        (
+            "set_files",
+            "Select files from inline base64 data, then fire input and change. An empty array clears the selection.",
+            json!({"selector":selector,"files":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"base64":{"type":"string"}},"required":["name","base64"]}}}),
+            json!(["selector", "files"]),
         ),
         (
             "fill",
@@ -184,10 +190,27 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             tab.follow(false)?;
             Ok(value.to_string())
         }
-        "click" | "fill" => {
+        "click" | "fill" | "set_files" => {
             let selector = json!(required("selector")?);
             let action = if name == "click" {
                 "el.click()".into()
+            } else if name == "set_files" {
+                let files = args["files"].as_array().ok_or("Expected files")?;
+                if files
+                    .iter()
+                    .any(|f| !f["name"].is_string() || !f["base64"].is_string())
+                {
+                    return Err("Expected file names and base64 data".into());
+                }
+                format!(
+                    r#"if (!el.files || el.disabled) throw Error('Expected an enabled file input');
+                    const files={}, selected=new DataTransfer();
+                    if (files.length>1 && !el.hasAttribute('multiple')) throw Error('Only one file allowed');
+                    for(const f of files) selected.items.add(new File([Uint8Array.from(atob(f.base64),c=>c.charCodeAt(0))],f.name,{{type:f.type||''}}));
+                    el.files=selected.files;
+                    for(const type of ['input','change']) el.dispatchEvent(new Event(type,{{bubbles:true}}))"#,
+                    json!(files)
+                )
             } else {
                 format!(
                     "el.value={}; for(const type of ['input','change'])el.dispatchEvent(new Event(type,{{bubbles:true}}))",
@@ -200,7 +223,7 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
                     "(()=>{{const el=document.querySelector({selector}); if(!el)throw Error('No matching element'); {action}; return true}})()"
                 ),
             )?;
-            if name == "fill" {
+            if name != "click" {
                 return Ok("ok".into());
             }
             Ok(match tab.follow(true)? {

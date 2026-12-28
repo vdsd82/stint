@@ -1,43 +1,71 @@
-//! A page while it loads: its realm, and the watchdog that keeps a script
-//! from running past its time.
-//!
-//! V8 runs on one thread. The watchdog is another one, which stops the
-//! isolate when the script running has taken longer than the budget
-//! allows, or when the load as a whole is out of time. It keeps watching
-//! until the page is done, because the script after one that was stopped
-//! would run away just the same.
+//! A page while it loads: its frames, each a realm with a document of its
+//! own, and the watchdog that keeps a script from running past its time.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use stint_dom::Document;
-use stint_js::{Engine, EngineOptions, JsError, JsValue};
+use stint_dom::{Document, NodeKey};
+use stint_js::{Engine, EngineOptions, JsError, JsValue, Watchdog, Watched};
 use stint_net::{Identity, Platform};
+use stint_webapi::structured_clone::Sent;
 use stint_webapi::{
-    ConsoleEntry, Interface, Level, Realm, RealmError, RealmOptions, Target, TimerRun, World,
+    ConsoleEntry, Interface, Level, Realm, RealmError, RealmOptions, Target, TimerRun, WorkerEvent,
+    WorkerStart, World,
 };
 
 use crate::budget::Budget;
 use stint_webapi::evaluation::Evaluation;
 
-/// How often the watchdog looks at the clock.
-const TICK: Duration = Duration::from_millis(2);
+/// One frame of the page: a realm with a document of its own.
+pub(crate) struct Frame {
+    pub realm: Realm,
+    /// The frame whose document holds the `iframe` showing this one, and
+    /// the element there. The top-level frame has none.
+    pub shown_by: Option<(usize, NodeKey)>,
+    /// How many frames are over it: the top-level one has none.
+    pub depth: u8,
+    /// Whether the loader has yet to show what the `iframe` asks for.
+    pub to_load: bool,
+}
+
+/// A document a frame shows, as the page hands it back.
+pub struct Shown {
+    /// The frame's address, as its `document.URL` reports it.
+    pub url: String,
+    /// The frame whose document holds the `iframe`, and the element there.
+    pub shown_by: Option<(usize, NodeKey)>,
+    pub document: Document,
+}
+
+/// A worker one of the frames asked for, as the pool is to start it.
+pub(crate) struct Asked {
+    /// The id the pool and this page know the worker under.
+    pub id: u64,
+    pub frame: usize,
+    pub start: WorkerStart,
+}
 
 pub(crate) struct Page {
     engine: Engine,
-    realm: Realm,
+    /// Who is looking at the page, as each frame's realm is told too.
+    identity: Identity,
+    /// The top-level frame, then every frame a document showed, in the
+    /// order they were attached.
+    frames: Vec<Frame>,
     budget: Budget,
     started: Instant,
-    /// When the script running now began, in milliseconds since the
-    /// process started; zero while no script runs. The watchdog reads it.
-    script_started: Arc<AtomicU64>,
-    interrupted: Arc<AtomicBool>,
-    watchdog: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
-    /// How many scripts began to run, the ones cut off included.
+    /// What the watchdog is told of each script, and what it says back.
+    watched: Watched,
+    watchdog: Option<Watchdog>,
+    /// How many scripts began to run in any frame, the ones cut off
+    /// included: one budget for the whole page.
     pub scripts: usize,
     pub preload: Option<crate::scripts::Preload>,
+    /// The workers the frames made, by the id the pool knows them under:
+    /// which frame, and the id its own script gave it.
+    workers: HashMap<u64, (usize, u64)>,
+    next_worker: u64,
 }
 
 impl Drop for Page {
@@ -54,20 +82,7 @@ impl Page {
         budget: Budget,
         started: Instant,
     ) -> Result<Self, RealmError> {
-        let mut options = RealmOptions::new(url);
-        options.user_agent = identity.user_agent().into_owned();
-        options.platform = platform_of(identity.platform).to_owned();
-        let languages: Vec<String> = identity
-            .accept_language
-            .split(',')
-            .filter_map(|tag| tag.split(';').next())
-            .map(|tag| tag.trim().to_owned())
-            .filter(|tag| !tag.is_empty())
-            .collect();
-        if !languages.is_empty() {
-            options.language = languages[0].clone();
-            options.languages = languages;
-        }
+        let options = realm_options(url, identity);
         let mut engine = Engine::new(&EngineOptions {
             platform: stint_js::platform::headless_defaults(),
             ..Default::default()
@@ -75,15 +90,199 @@ impl Page {
         let realm = Realm::create(&mut engine, &options)?;
         Ok(Self {
             engine,
-            realm,
+            identity: identity.clone(),
+            frames: vec![Frame {
+                realm,
+                shown_by: None,
+                depth: 0,
+                to_load: false,
+            }],
             budget,
             started,
-            interrupted: Arc::new(AtomicBool::new(false)),
-            script_started: Arc::new(AtomicU64::new(0)),
+            watched: Watched::default(),
             watchdog: None,
             scripts: 0,
             preload: None,
+            workers: HashMap::new(),
+            next_worker: 1,
         })
+    }
+
+    /// How many frames the page has, the top-level one first.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Show another frame: an empty `about:blank` document in the `iframe`
+    /// `element` of the frame `shown_by`, taking that frame's origin and
+    /// base URL as its own, as a browser's does, so the two reach one
+    /// another from the start. The frame is to show what the `iframe` asks
+    /// for when `to_load`. Its id is its place among the frames.
+    pub fn add_frame(
+        &mut self,
+        shown_by: usize,
+        element: NodeKey,
+        to_load: bool,
+    ) -> Result<usize, RealmError> {
+        let realm = self.written_realm(shown_by, "about:blank")?;
+        // The empty document is whole as it is, with its `body` for the
+        // frame that showed it to write into.
+        realm.with_world(&mut self.engine, World::finish_parsing);
+        let (top, showing) = (&self.frames[0].realm, &self.frames[shown_by].realm);
+        showing.shows(&mut self.engine, &realm, element, top);
+        let depth = self.frames[shown_by].depth + 1;
+        self.frames.push(Frame {
+            realm,
+            shown_by: Some((shown_by, element)),
+            depth,
+            to_load,
+        });
+        Ok(self.frames.len() - 1)
+    }
+
+    /// A realm for a document the frame `shown_by` has in itself: an empty
+    /// one, or what an `iframe` was given as its `srcdoc`. As a browser has
+    /// it, these are of the origin and the base URL of the frame that shows
+    /// them, so the two reach one another from the start.
+    fn written_realm(&mut self, shown_by: usize, url: &str) -> Result<Realm, RealmError> {
+        let showing = &self.frames[shown_by].realm;
+        let (origin, base) = showing.with_world(&mut self.engine, |world| {
+            (world.origin(), world.base().to_owned())
+        });
+        let mut options = self.said_of(shown_by);
+        options.url = url.to_owned();
+        options.inherited = Some((origin, base));
+        let realm = Realm::create(&mut self.engine, &options)?;
+        realm.trust(&mut self.engine, showing);
+        Ok(realm)
+    }
+
+    /// The frame whose document holds the `iframe` showing this one, and
+    /// the element there; `None` for the top-level frame.
+    pub fn shown_by(&self, frame: usize) -> Option<(usize, NodeKey)> {
+        self.frames[frame].shown_by
+    }
+
+    /// The first frame still to show what its `iframe` asks for: any of
+    /// the page's, or only one the frame `shown_by` shows, in the order
+    /// they were attached.
+    pub fn next_to_load(&self, shown_by: Option<usize>) -> Option<usize> {
+        (1..self.frames.len()).find(|frame| {
+            self.frames[*frame].to_load
+                && shown_by.is_none_or(|over| {
+                    self.frames[*frame]
+                        .shown_by
+                        .is_some_and(|(at, _)| at == over)
+                })
+        })
+    }
+
+    /// Note that the loader has shown, or tried to, what the frame's
+    /// `iframe` asked for.
+    pub fn clear_to_load(&mut self, frame: usize) {
+        self.frames[frame].to_load = false;
+    }
+
+    /// How deep a frame is: the top-level frame is zero deep, and a frame
+    /// it shows is one deep.
+    pub fn depth(&self, frame: usize) -> u8 {
+        self.frames[frame].depth
+    }
+
+    /// Whether any frame has a module waiting to be fetched or a request
+    /// of its scripts that no download is bringing.
+    pub fn waiting(&mut self, downloading: bool) -> bool {
+        (0..self.frames.len()).any(|frame| {
+            self.world_in(frame, |world| {
+                !world.modules.pending.is_empty() || (!world.requests.is_empty() && !downloading)
+            })
+        })
+    }
+
+    /// Show `url` in the frame: in a realm of its own, as a browser shows
+    /// a document in a window of its own, of the address's origin, which
+    /// the frames of that origin reach and no other does. What was given as
+    /// the `iframe`'s `srcdoc` is of the showing frame's origin, as its
+    /// empty document was. What held that empty window keeps it, and
+    /// nothing of the document: a frame's window may be held from before
+    /// its document came, by the frame that showed it, whatever origin the
+    /// document turns out to be of.
+    pub fn move_frame_to(&mut self, frame: usize, url: &str) -> Result<(), RealmError> {
+        let (shown_by, element) = self.frames[frame]
+            .shown_by
+            .expect("only a frame another shows is moved");
+        let realm = if url == "about:srcdoc" {
+            self.written_realm(shown_by, url)?
+        } else {
+            let options = realm_options(url, &self.identity);
+            let realm = Realm::create(&mut self.engine, &options)?;
+            let origin = realm.with_world(&mut self.engine, |world| world.origin());
+            let same = (0..self.frames.len()).find(|&other| {
+                other != frame
+                    && self.frames[other]
+                        .realm
+                        .with_world(&mut self.engine, |world| world.origin())
+                        == origin
+            });
+            if let Some(same) = same {
+                realm.trust(&mut self.engine, &self.frames[same].realm);
+            }
+            realm
+        };
+        let (top, showing) = (&self.frames[0].realm, &self.frames[shown_by].realm);
+        showing.shows(&mut self.engine, &realm, element, top);
+        self.frames[frame].realm = realm;
+        Ok(())
+    }
+
+    /// What the loader is to do for the workers the frames' scripts asked
+    /// for since last asked: which to start, which to post to, and which to
+    /// end. A worker is known to the loader under an id of the page's, as
+    /// each frame numbers its own from one.
+    pub fn take_workers(&mut self) -> (Vec<Asked>, Vec<(u64, Sent)>, Vec<u64>) {
+        let mut asked = Vec::new();
+        let mut posted = Vec::new();
+        let mut ended = Vec::new();
+        // What was given an id before keeps it, whatever is asked of it
+        // now.
+        let mut known: HashMap<(usize, u64), u64> =
+            self.workers.iter().map(|(id, at)| (*at, *id)).collect();
+        let mut next = self.next_worker;
+        let mut id_of = |frame: usize, local: u64| -> u64 {
+            *known.entry((frame, local)).or_insert_with(|| {
+                let id = next;
+                next += 1;
+                id
+            })
+        };
+        for frame in 0..self.frames.len() {
+            self.frames[frame]
+                .realm
+                .with_world(&mut self.engine, |world| {
+                    for start in world.workers.starts.drain(..) {
+                        let id = id_of(frame, start.id);
+                        asked.push(Asked { id, frame, start });
+                    }
+                    posted.extend(
+                        world
+                            .workers
+                            .posts
+                            .drain(..)
+                            .map(|(local, sent)| (id_of(frame, local), sent)),
+                    );
+                    ended.extend(
+                        world
+                            .workers
+                            .ends
+                            .drain(..)
+                            .map(|local| id_of(frame, local)),
+                    );
+                });
+        }
+        self.workers
+            .extend(known.into_iter().map(|(at, id)| (id, at)));
+        self.next_worker = next;
+        (asked, posted, ended)
     }
 
     pub fn budget(&self) -> Budget {
@@ -95,51 +294,101 @@ impl Page {
         self.started.elapsed()
     }
 
-    /// The document's address, as `document.URL` reports it.
-    pub fn url(&mut self) -> String {
-        self.world(|world| world.url.clone())
+    /// A frame's address, as its `document.URL` reports it.
+    pub fn url_in(&mut self, frame: usize) -> String {
+        self.world_in(frame, |world| world.url.clone())
     }
 
     pub fn world<R>(&mut self, f: impl FnOnce(&mut World) -> R) -> R {
-        self.realm.with_world(&mut self.engine, f)
+        self.world_in(0, f)
     }
 
-    /// Run a script. The watchdog counts its time against the budget.
-    pub fn eval(&mut self, source: &str, name: &str) -> Result<JsValue, JsError> {
-        self.enter_script();
-        let result = self.realm.eval(&mut self.engine, source, name);
-        self.finish_task(result)
+    /// Run `f` with a frame's world, on the isolate's thread.
+    pub fn world_in<R>(&mut self, frame: usize, f: impl FnOnce(&mut World) -> R) -> R {
+        self.frames[frame].realm.with_world(&mut self.engine, f)
     }
 
-    pub fn compile_module(
+    /// What a frame says of itself.
+    pub fn said_of(&self, frame: usize) -> RealmOptions {
+        self.frames[frame].realm.options().clone()
+    }
+
+    /// Tell the `Worker` object a script made under `id` what its worker
+    /// said, as an event at it. [`None`] when the page has no such worker.
+    pub fn worker_event(
         &mut self,
+        id: u64,
+        event: WorkerEvent<'_>,
+    ) -> Result<Option<bool>, JsError> {
+        let Some(&(frame, local)) = self.workers.get(&id) else {
+            return Ok(None);
+        };
+        self.enter_script();
+        let heard = self.frames[frame]
+            .realm
+            .worker_event(&mut self.engine, local, event);
+        self.finish_task(frame, heard)
+    }
+
+    /// Run a script in the top-level frame. The watchdog counts its time
+    /// against the budget.
+    pub fn eval(&mut self, source: &str, name: &str) -> Result<JsValue, JsError> {
+        self.eval_in(0, source, name)
+    }
+
+    /// Run a script in a frame.
+    pub fn eval_in(&mut self, frame: usize, source: &str, name: &str) -> Result<JsValue, JsError> {
+        self.enter_script();
+        let result = self.frames[frame]
+            .realm
+            .eval(&mut self.engine, source, name);
+        self.finish_task(frame, result)
+    }
+
+    pub fn compile_module_in(
+        &mut self,
+        frame: usize,
         key: &str,
         base: &str,
         code: &str,
     ) -> Result<Vec<String>, JsError> {
         self.enter_script();
-        let result = stint_webapi::modules::compile(&self.realm, &mut self.engine, key, base, code);
-        self.finish_task(result)
+        let result = stint_webapi::modules::compile(
+            &self.frames[frame].realm,
+            &mut self.engine,
+            key,
+            base,
+            code,
+        );
+        self.finish_task(frame, result)
     }
 
-    pub fn run_module(
+    pub fn run_module_in(
         &mut self,
+        frame: usize,
         key: &str,
         request: Option<stint_webapi::modules::Import>,
         failed: bool,
     ) -> Result<(), JsError> {
         self.enter_script();
-        let result =
-            stint_webapi::modules::run(&self.realm, &mut self.engine, key, request, failed);
-        self.finish_task(result)
+        let result = stint_webapi::modules::run(
+            &self.frames[frame].realm,
+            &mut self.engine,
+            key,
+            request,
+            failed,
+        );
+        self.finish_task(frame, result)
     }
 
-    pub fn describe(&mut self, id: &str) -> Option<(stint_dom::NodeKey, u8, String)> {
-        stint_webapi::evaluation::describe(&self.realm, &mut self.engine, id)
+    pub fn describe(&mut self, id: &str) -> Option<(NodeKey, u8, String)> {
+        stint_webapi::evaluation::describe(&self.frames[0].realm, &mut self.engine, id)
     }
-    pub fn resolve(&mut self, key: stint_dom::NodeKey, id: &str) -> Option<()> {
-        stint_webapi::evaluation::resolve(&self.realm, &mut self.engine, key, id)
+
+    pub fn resolve(&mut self, key: NodeKey, id: &str) -> Option<()> {
+        stint_webapi::evaluation::resolve(&self.frames[0].realm, &mut self.engine, key, id)
     }
+
     pub fn begin_evaluation(
         &mut self,
         source: &str,
@@ -147,15 +396,24 @@ impl Page {
         wait: bool,
     ) -> Result<Evaluation, JsError> {
         self.enter_script();
-        let result = Evaluation::start(&self.realm, &mut self.engine, source, arguments, wait);
-        self.finish_task(result)
+        let result = Evaluation::start(
+            &self.frames[0].realm,
+            &mut self.engine,
+            source,
+            arguments,
+            wait,
+        );
+        self.finish_task(0, result)
     }
+
     pub fn expose_version(&mut self) {
-        self.realm.expose_version(&mut self.engine);
+        self.frames[0].realm.expose_version(&mut self.engine);
     }
+
     pub fn pending(&mut self, result: &Evaluation) -> bool {
-        result.pending(&self.realm, &mut self.engine)
+        result.pending(&self.frames[0].realm, &mut self.engine)
     }
+
     pub fn finish_evaluation(
         &mut self,
         result: Evaluation,
@@ -164,30 +422,47 @@ impl Page {
         retain: Option<&str>,
     ) -> Result<JsValue, JsError> {
         self.enter_script();
-        let result = result.finish(&self.realm, &mut self.engine, wait, by_value, retain);
-        self.finish_task(result)
+        let result = result.finish(
+            &self.frames[0].realm,
+            &mut self.engine,
+            wait,
+            by_value,
+            retain,
+        );
+        self.finish_task(0, result)
     }
 
     // Keep the watchdog armed through the checkpoint. V8 can consume a
     // termination inside a promise callback without returning an error.
-    fn finish_task<T>(&mut self, result: Result<T, JsError>) -> Result<T, JsError> {
+    fn finish_task<T>(&mut self, frame: usize, result: Result<T, JsError>) -> Result<T, JsError> {
         if !matches!(&result, Err(error) if error.terminated) {
-            self.realm.run_microtasks(&mut self.engine);
+            self.frames[frame].realm.run_microtasks(&mut self.engine);
         }
         self.leave_script();
-        if self.interrupted.load(Ordering::Acquire) || self.engine.out_of_memory() {
+        if self.watched.interrupted.load(Ordering::Acquire) || self.engine.out_of_memory() {
             Err(JsError::terminated())
         } else {
             result
         }
     }
 
-    /// Fire an event the engine itself makes. `Ok(false)` when a listener
-    /// cancelled it; `Err` when V8 stopped a listener, which the isolate
-    /// does not remember by itself.
+    /// Fire an event the engine itself makes at the top-level frame.
+    /// `Ok(false)` when a listener cancelled it; `Err` when V8 stopped a
+    /// listener, which the isolate does not remember by itself.
     pub fn fire(&mut self, target: Target, kind: &str, bubbles: bool) -> Result<bool, JsError> {
+        self.fire_in(0, target, kind, bubbles)
+    }
+
+    /// Fire an event the engine itself makes at a frame.
+    pub fn fire_in(
+        &mut self,
+        frame: usize,
+        target: Target,
+        kind: &str,
+        bubbles: bool,
+    ) -> Result<bool, JsError> {
         self.enter_script();
-        let fired = self.realm.fire(
+        let fired = self.frames[frame].realm.fire(
             &mut self.engine,
             target,
             Interface::Event,
@@ -195,21 +470,21 @@ impl Page {
             bubbles,
             false,
         );
-        self.finish_task(fired)
+        self.finish_task(frame, fired)
     }
 
-    /// Run the timers due now, oldest first, at most `max` of them. Each
-    /// counts against the script time like any script. Returns how many
-    /// ran, and whether V8 stopped one.
-    pub fn due_timers(&mut self, max: usize) -> (usize, bool) {
+    /// The same in a frame.
+    pub fn due_timers_in(&mut self, frame: usize, max: usize) -> (usize, bool) {
         let mut ran = 0;
         while ran < max && self.elapsed() < self.budget.timeout {
             self.enter_script();
-            let run = self.realm.run_due_timer(&mut self.engine, Instant::now());
+            let run = self.frames[frame]
+                .realm
+                .run_due_timer(&mut self.engine, Instant::now());
             match run {
                 TimerRun::Ran => {
                     ran += 1;
-                    if self.finish_task(Ok(())).is_err() {
+                    if self.finish_task(frame, Ok(())).is_err() {
                         return (ran, true);
                     }
                 }
@@ -226,13 +501,46 @@ impl Page {
         (ran, false)
     }
 
-    pub fn deliver(
+    /// Run the timers due now in every frame, at most `max` in each.
+    /// Returns how many ran, and whether V8 stopped one.
+    pub fn due_timers_all(&mut self, max: usize) -> (usize, bool) {
+        let mut ran = 0;
+        for frame in 0..self.frames.len() {
+            let (due, stopped) = self.due_timers_in(frame, max);
+            ran += due;
+            if stopped {
+                return (ran, true);
+            }
+        }
+        (ran, false)
+    }
+
+    /// How many timers the page has pending in any frame, animation
+    /// frames included.
+    pub fn pending_timers(&mut self) -> usize {
+        (0..self.frames.len())
+            .map(|frame| self.world_in(frame, |world| world.pending_timers()))
+            .sum()
+    }
+
+    /// The module the frames' scripts wait for next, and the frame that
+    /// asked for it, oldest first.
+    pub fn next_import(&mut self) -> Option<(usize, stint_webapi::modules::Import)> {
+        let frame = (0..self.frames.len())
+            .find(|frame| self.world_in(*frame, |world| !world.modules.pending.is_empty()))?;
+        let request = self.world_in(frame, |world| world.modules.pending.pop_front())?;
+        Some((frame, request))
+    }
+
+    /// Hand a frame what a request of its scripts brought.
+    pub fn deliver_in(
         &mut self,
+        frame: usize,
         request: stint_webapi::resources::Pending,
         reply: crate::resources::Reply,
     ) -> Result<(), JsError> {
         self.enter_script();
-        let result = self.realm.deliver(
+        let result = self.frames[frame].realm.deliver(
             &mut self.engine,
             request,
             reply.status,
@@ -240,17 +548,34 @@ impl Page {
             &reply.headers,
             reply.opaque,
         );
-        self.finish_task(result)
+        self.finish_task(frame, result)
+    }
+
+    /// Hand each frame the messages the other frames posted to it. `Err`
+    /// when V8 stopped a listener. Whether anything was delivered.
+    pub fn deliver_posted(&mut self) -> Result<bool, JsError> {
+        let mut any = false;
+        for frame in 0..self.frames.len() {
+            let waiting = self.world_in(frame, |world| world.frames.has_posted());
+            if !waiting {
+                continue;
+            }
+            any = true;
+            self.enter_script();
+            let result = self.frames[frame].realm.deliver_posted(&mut self.engine);
+            self.finish_task(frame, result)?;
+        }
+        Ok(any)
     }
 
     pub fn log(&mut self, level: Level, text: impl Into<String>) {
-        let text = text.into();
-        self.world(|world| world.log(level, text));
+        self.log_in(0, level, text);
     }
 
-    /// How many timers the page has pending, animation frames included.
-    pub fn pending_timers(&mut self) -> usize {
-        self.world(|world| world.pending_timers())
+    /// Say something on the console of a frame.
+    pub fn log_in(&mut self, frame: usize, level: Level, text: impl Into<String>) {
+        let text = text.into();
+        self.world_in(frame, |world| world.log(level, text));
     }
 
     /// Whether V8 is refusing to run JavaScript right now. A stop is
@@ -270,70 +595,85 @@ impl Page {
         self.engine.cancel_termination();
     }
 
-    /// The document as it stands, and what the page said. The page is
-    /// spent by this.
-    pub fn into_parts(mut self) -> (Document, Vec<ConsoleEntry>) {
+    /// The top-level document as it stands, what every frame said, and
+    /// the documents the other frames show: each with its address, and the
+    /// frame and `iframe` showing it, in the order they were attached. The
+    /// page is spent by this.
+    pub fn into_all(mut self) -> (Document, Vec<ConsoleEntry>, Vec<Shown>) {
         self.stop_watchdog();
         let document = self.world(World::take_document);
-        let console = self.world(World::take_console);
-        (document, console)
+        let mut console = self.world(World::take_console);
+        let mut shown = Vec::new();
+        for frame in 1..self.frames.len() {
+            console.extend(self.world_in(frame, World::take_console));
+            let url = self.world_in(frame, |world| world.url.clone());
+            // A frame nothing was shown in is still an empty document being
+            // "parsed", as far as its world knows.
+            self.world_in(frame, World::finish_parsing);
+            let document = self.world_in(frame, World::take_document);
+            shown.push(Shown {
+                url,
+                shown_by: self.frames[frame].shown_by,
+                document,
+            });
+        }
+        (document, console, shown)
     }
 
     /// Tell the watchdog that a script is starting.
     fn enter_script(&self) {
-        // Never zero, which says no script runs.
-        self.script_started
-            .store(clock_ms().max(1), Ordering::Relaxed);
+        self.watched.enter_script();
     }
 
     fn leave_script(&self) {
-        self.script_started.store(0, Ordering::Relaxed);
+        self.watched.leave_script();
     }
 
-    /// Start the watchdog thread. It ends with [`Page::stop_watchdog`].
+    /// Start the watchdog thread, for a load that began at `started`. It
+    /// ends with [`Page::stop_watchdog`].
     pub fn restart_watchdog(&mut self, started: Instant) {
-        self.stop_watchdog();
         self.started = started;
         self.start_watchdog();
     }
 
     pub(crate) fn start_watchdog(&mut self) {
-        let handle = self.engine.handle();
-        let script_started = Arc::clone(&self.script_started);
-        let interrupted = Arc::clone(&self.interrupted);
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&finished);
+        self.stop_watchdog();
         let (timeout, script_time) = (self.budget.timeout, self.budget.script_time);
-        let started = self.started;
-        let watchdog = std::thread::Builder::new()
-            .name("stint-watchdog".to_owned())
-            .spawn(move || {
-                while !done.load(Ordering::Relaxed) {
-                    std::thread::park_timeout(TICK);
-                    let running = script_started.load(Ordering::Relaxed);
-                    let script_over =
-                        running != 0 && clock_ms().saturating_sub(running) >= ms(script_time);
-                    if running != 0 && (script_over || started.elapsed() >= timeout) {
-                        interrupted.store(true, Ordering::Release);
-                        // Nothing to undo: V8 drops the script where it is.
-                        // It is told to run again once the load has taken
-                        // note, and stopped again here if it must be.
-                        handle.terminate_execution();
-                    }
-                }
-            })
-            .expect("a watchdog thread");
-        self.watchdog = Some((finished, watchdog));
+        self.watchdog = Some(Watchdog::start(
+            self.engine.stopper(),
+            &self.watched,
+            timeout,
+            script_time,
+            self.started,
+        ));
     }
 
     /// End the watchdog, and wait for it: it must not outlive the isolate.
     fn stop_watchdog(&mut self) {
-        if let Some((done, thread)) = self.watchdog.take() {
-            done.store(true, Ordering::Relaxed);
-            thread.thread().unpark();
-            let _ = thread.join();
+        if let Some(mut watchdog) = self.watchdog.take() {
+            watchdog.stop();
         }
     }
+}
+
+/// What a realm at `url` says about itself, which `navigator` and
+/// `location` report.
+fn realm_options(url: &str, identity: &Identity) -> RealmOptions {
+    let mut options = RealmOptions::new(url);
+    options.user_agent = identity.user_agent().into_owned();
+    options.platform = platform_of(identity.platform).to_owned();
+    let languages: Vec<String> = identity
+        .accept_language
+        .split(',')
+        .filter_map(|tag| tag.split(';').next())
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if !languages.is_empty() {
+        options.language = languages[0].clone();
+        options.languages = languages;
+    }
+    options
 }
 
 /// What `navigator.platform` says for an identity's platform.
@@ -345,15 +685,4 @@ fn platform_of(platform: Platform) -> &'static str {
         Platform::Android => "Linux armv8l",
         Platform::Ios => "iPhone",
     }
-}
-
-/// The clock the watchdog and the page share: milliseconds since the
-/// process started.
-fn clock_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
-
-fn ms(duration: Duration) -> u64 {
-    duration.as_millis() as u64
 }

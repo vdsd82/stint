@@ -1,4 +1,5 @@
-//! `URL`, on the URL Standard's own parser.
+//! `URL`, on the URL Standard's own parser, with the two statics the File
+//! API adds.
 //!
 //! The `url` crate parses; the setters here follow the standard's setter
 //! steps, which run the parser on part of a URL. Of them only `href`
@@ -7,7 +8,9 @@
 use stint_dom::NodeKey;
 use url::Url;
 
-use crate::glue::{Cx, Platform, Thrown};
+use crate::blobs::Blob;
+use crate::glue::{Cx, Js, Platform, Thrown};
+use crate::interop;
 use crate::platform::Object;
 use crate::world::Interface;
 
@@ -46,6 +49,28 @@ pub fn can_parse(
     base: Option<String>,
 ) -> Result<bool, Thrown> {
     Ok(parse_url(&url, base.as_deref()).is_some())
+}
+
+/// `URL.createObjectURL(blob)`. The store is the realm's own, and the URL
+/// names the page's origin, or `null` when the page has none.
+pub fn create_object_url<'s>(cx: &mut Cx<'_, 's, '_>, blob: Js<'s>) -> Result<String, Thrown> {
+    // Browsers overload this for a `MediaSource` too, and say so when
+    // nothing fits.
+    let Some((bytes, kind)) = read_blob(cx, blob)? else {
+        return Err(
+            cx.throw("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")
+        );
+    };
+    let origin = cx.world().origin();
+    // A document whose URL does not parse has no origin to name.
+    let origin = if origin.is_empty() { "null" } else { &origin };
+    Ok(cx.world_mut().blobs.insert(origin, Blob { kind, bytes }))
+}
+
+/// `URL.revokeObjectURL(url)`. One that was never made is nothing to say.
+pub fn revoke_object_url(cx: &mut Cx<'_, '_, '_>, url: String) -> Result<(), Thrown> {
+    cx.world_mut().blobs.remove(&url);
+    Ok(())
 }
 
 pub fn get_href(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
@@ -327,4 +352,36 @@ fn read<R>(cx: &Cx<'_, '_, '_>, this: NodeKey, read: impl FnOnce(&Url) -> R) -> 
 fn change(cx: &Cx<'_, '_, '_>, this: NodeKey, change: impl FnOnce(&mut Url)) -> Result<(), Thrown> {
     let found = cx.world_mut().platform_objects.url_mut(this).map(change);
     found.ok_or_else(|| cx.throw("Illegal invocation"))
+}
+
+/// What the platform's `Blob` holds, by the reader it registered: its
+/// bytes and its type, or nothing for what is not a `Blob`.
+fn read_blob<'s>(
+    cx: &mut Cx<'_, 's, '_>,
+    blob: Js<'s>,
+) -> Result<Option<(Vec<u8>, String)>, Thrown> {
+    let Some(reader) = cx.world().blob_reader() else {
+        return Ok(None);
+    };
+    let scope = cx.scope_mut();
+    let read = interop::call(scope, &reader, interop::undefined(scope), &[blob.0]);
+    let Some(read) = read else {
+        // The reader threw, which is on its way to JavaScript.
+        return Err(Thrown);
+    };
+    let Ok(pair) = v8::Local::<v8::Array>::try_from(read) else {
+        return Ok(None);
+    };
+    let kind = pair
+        .get_index(scope, 1)
+        .map_or_else(String::new, |kind| kind.to_rust_string_lossy(scope));
+    let Some(bytes) = pair.get_index(scope, 0) else {
+        return Ok(None);
+    };
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(bytes) else {
+        return Ok(None);
+    };
+    let mut bytes = vec![0; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    Ok(Some((bytes, kind)))
 }

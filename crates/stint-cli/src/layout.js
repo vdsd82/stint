@@ -2,7 +2,16 @@
 // navigation and DOM reads do not pay for layout.
 (() => {
   const px = (s, fallback, total) => {
+    if(typeof s==='string' && s.startsWith('calc(')){
+      const expr=/^calc\(\s*([-\d.]+(?:px|%|rem|vw|vh)?)\s*([+-])\s*([\d.]+(?:px|%|rem|vw|vh)?)\s*\)$/.exec(s);
+      if(expr)return px(expr[1],0,total)+(expr[2]==='+'?1:-1)*px(expr[3],0,total);
+    }
     const n = parseFloat(s);
+    if (typeof s==='string' && Number.isFinite(n)) {
+      if (s.endsWith('vw')) return n*innerWidth/100;
+      if (s.endsWith('vh')) return n*innerHeight/100;
+      if (s.endsWith('rem')) return n*16;
+    }
     return Number.isFinite(n) ? (s.endsWith('%') ? total*n/100 : n) : fallback;
   };
   function declarations(text) {
@@ -17,6 +26,7 @@
   }
   const version = globalThis.__stintVersion;
   delete globalThis.__stintVersion;
+  let computedStyles=new WeakMap();
   let sheets = new Map(), sizes = new Map();
   // Boxes and rules are kept until the document or the viewport changes.
   let boxes = [], byElement = new Map(), state = '';
@@ -33,7 +43,11 @@
       const key = last.includes('\\') ? '*' : (/#[\w-]+/.exec(last) || /\.[\w-]+/.exec(last) || /^[a-z][\w-]*/i.exec(last) || ['*'])[0];
       const name = /^[a-z]/i.test(key) ? key.toLowerCase() : key;
       if (!rules.has(name)) rules.set(name, []);
-      rules.get(name).push([order, selector, rule]);
+      const simple=selector.replace(/:where\([^()]*\)/g,'').replace(/:(?:not|is|has)\(/g,' ');
+      const rank=[(simple.match(/#[\w-]+/g)||[]).length,
+        (simple.match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+/g)||[]).length,
+        (simple.match(/(?:^|[\s>+~])[a-z][\w-]*/gi)||[]).length];
+      rules.get(name).push([order, selector, rule, rank]);
     }
   }
   function rulesFor(el) {
@@ -45,22 +59,30 @@
     if (id) take('#' + id);
     const names = el.getAttribute('class');
     if (names) for (const name of new Set(names.split(/\s+/))) if (name) take('.' + name);
-    return found.length > 1 ? found.sort((a, b) => a[0] - b[0]) : found;
+    return found.length > 1 ? found.sort((a,b)=>a[3][0]-b[3][0] || a[3][1]-b[3][1] || a[3][2]-b[3][2] || a[0]-b[0]) : found;
   }
   function layout() {
-    const now = `${version()} ${innerWidth} ${innerHeight}`;
+    const adopted = document.adoptedStyleSheets.map(sheet=>sheet.cssRules.map(r=>r.cssText).join('\n')).join('\n');
+    const now = `${version()} ${innerWidth} ${innerHeight} ${document.__stintCSSVersion} ${adopted}`;
     if (now !== state) {
-      boxes = compute();
+      computedStyles=new WeakMap();
+      boxes = compute(adopted);
       byElement = new Map(boxes.map(box => [box.el, box]));
       state = now;
     }
     return boxes;
   }
-  function compute() {
+  function compute(adopted) {
     const boxes = [];
     let all = '';
-    for (const style of document.querySelectorAll('style,link[rel=stylesheet]'))
-      all += (style.localName==='style' ? style.textContent : sheets.get(style.getAttribute('href')) || '') + '\n';
+    let sheetIndex=0;
+    for (const style of document.querySelectorAll('style,link[rel=stylesheet]')) {
+      const text=style.localName==='style' ? document.styleSheets[sheetIndex++]?.cssRules.map(rule=>rule.cssText).join('\n') : sheets.get(style.getAttribute('href'));
+      const media=style.getAttribute('media');
+      if(text && (!media||matchMedia(media).matches)) all+=text+'\n';
+    }
+    all=(all+adopted).replace(/@media\s*([^{}]+)\{((?:[^{}]|\{[^{}]*\})*)\}/gi,
+      (_,query,body)=>matchMedia(query).matches?body:'');
     if (all !== source) {
       source = all;
       rules = new Map();
@@ -69,9 +91,19 @@
         addRule(order++, m[1].trim(), declarations(m[2]));
     }
     function computed(el,parent) {
+      const cached=computedStyles.get(el);
+      if(cached) return cached;
       const s=Object.create(null);
-      if (rules.size) for (const [,,rule] of rulesFor(el)) Object.assign(s,rule);
-      Object.assign(s,declarations(el.getAttribute('style')||''));
+      const important=Object.create(null);
+      function apply(rule) {
+        for(const [key,value] of Object.entries(rule)) {
+          if(/!\s*important\s*$/i.test(value)) important[key]=value.replace(/!\s*important\s*$/i,'').trim();
+          else s[key]=value;
+        }
+      }
+      if (rules.size) for (const [,,rule] of rulesFor(el)) apply(rule);
+      apply(declarations(el.getAttribute('style')||''));
+      Object.assign(s,important);
       const vars=Object.create(parent);
       for(const k of Object.keys(s)) if(k.startsWith('--')) vars[k]=s[k];
       for(const k of Object.keys(s)) {
@@ -79,13 +111,29 @@
           s[k]=s[k].replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)/g,
             (_,key,fallback)=>vars[key]??fallback??'');
       }
+      computedStyles.set(el,{s,vars,important});
       return {s,vars};
     }
-    function tracks(value) {
-      const repeat=/^repeat\(\s*(\d+)\s*,\s*([\d.]+fr)\s*\)$/.exec(value);
-      const parts=repeat ? Array(Math.min(256,Number(repeat[1]))).fill(repeat[2]) : value.trim().split(/\s+/);
-      return parts.length && parts.every(v=>/^[\d.]+fr$/.test(v) && parseFloat(v)>0)
-        ? parts.map(parseFloat) : [1];
+    function tracks(value,width,gap){
+      const repeat=/^repeat\(\s*(\d+)\s*,\s*([^()]+)\)$/.exec(value);
+      const parts=repeat?Array(Math.min(256,+repeat[1])).fill(repeat[2].trim()):value.trim().split(/\s+/);
+      if(!parts.length)return [width];
+      let remaining=width-gap*(parts.length-1),weight=0;
+      const lengths=parts.map(part=>{
+        if(part.endsWith('fr')||part==='auto'||!part){
+          const share=part.endsWith('fr')?Math.max(0,parseFloat(part)||0):1;
+          weight+=share;return -share;
+        }
+        const fixed=Math.max(0,px(part,0,width));
+        remaining-=fixed;return fixed;
+      });
+      return lengths.map(n=>n<0?-n*Math.max(0,remaining)/weight:n);
+    }
+    function edges(s,name,defaultValue,basis){
+      const parts=s[name]?.split(/\s+/)??[];
+      const top=parts[0],right=parts[1]??top,bottom=parts[2]??top,left=parts[3]??right;
+      return [px(s[name+'-top']??top,defaultValue,basis),px(s[name+'-right']??right,defaultValue,basis),
+        px(s[name+'-bottom']??bottom,defaultValue,basis),px(s[name+'-left']??left,defaultValue,basis)];
     }
     function visit(el,x,y,width,inherit,depth,parent) {
       if (depth>128 || boxes.length>=20000) return 0;
@@ -95,53 +143,81 @@
       if (s.display==='none' || s.visibility==='hidden') return 0;
       const control = ['input','textarea','button','select'].includes(tag);
       const size = Math.min(180,Math.max(1,px(s['font-size'],({h1:32,h2:24,h3:20})[tag]||inherit.size,inherit.size)));
-      const margin = px(s.margin, tag==='body'?8:/^(p|h[1-6])$/.test(tag)?10:0,width);
-      const pad = px(s.padding,control?5:0,width);
+      const [mt,mr,mb,ml]=edges(s,'margin',tag==='body'?8:/^(p|h[1-6])$/.test(tag)?10:0,width);
+      const [pt,pr,pb,pl]=edges(s,'padding',control?5:0,width);
+      const sizing=s['box-sizing']==='border-box'||control;
       const color = s.color || (tag==='a'?'blue':inherit.color);
       const absolute = ['fixed','absolute'].includes(s.position);
-      x = (absolute?0:x)+margin+px(s.left,0,width);
-      y = (absolute?0:y)+margin+px(s.top,0,innerHeight);
+      x = (absolute?0:x)+ml+px(s.left,0,width);
+      y = (absolute?0:y)+mt+px(s.top,0,innerHeight);
       const image = tag==='img' ? el.getAttribute('src') : null;
-      const [iw,ih] = sizes.get(image)||[0,0];
+      const canvas=tag==='canvas';
+      const [iw,ih] = canvas ? [el.width,el.height] : sizes.get(image)||[0,0];
       const height=s.height || (image && el.getAttribute('height')) || '';
-      const autoWidth=image ? (ih ? iw*px(height,ih,innerHeight)/ih : 0) : width-2*margin;
-      const w = Math.max(0,px(s.width || (image && el.getAttribute('width')) || '',control?Math.min(width,180):autoWidth,width));
+      const autoWidth=image||canvas ? (ih ? iw*px(height,ih,innerHeight)/ih : 0) : width-ml-mr;
+      const preferred=s.width || (image && el.getAttribute('width')) || '';
+      const extra=sizing?0:pl+pr;
+      const w=Math.max(0,px(s['min-width'],0,width)+extra,Math.min(px(s['max-width'],Infinity,width)+extra,
+        px(preferred,control?Math.min(width,180):autoWidth-extra,width)+extra));
+      if(s.margin?.endsWith(' auto')||s.margin==='auto'||(s['margin-left']==='auto'&&s['margin-right']==='auto'))x+=Math.max(0,(width-w)/2);
+      const inside=Math.max(0,w-pl-pr);
       const box = {el,image,x,y,w,h:0,size,color,bg:s['background-color']||s.background||(control?'#e5e7eb':''),lines:[]};
       boxes.push(box);
-      let cursor=y+pad;
+      let cursor=y+pt;
       const text = t => {
-        const columns=Math.max(1,Math.floor((w-2*pad)/(0.55*size)));
+        const columns=Math.max(1,Math.floor(inside/(0.55*size)));
         let line='';
         for(const word of t.trim().split(/\s+/)){
           if(line && line.length+word.length+1>columns){
-            box.lines.push([x+pad,cursor,line]);cursor+=size*1.3;line='';
+            box.lines.push([x+pl,cursor,line]);cursor+=size*1.3;line='';
           }
           line+=(line?' ':'')+word;
         }
-        if(line){box.lines.push([x+pad,cursor,line]);cursor+=size*1.3;}
+        if(line){box.lines.push([x+pl,cursor,line]);cursor+=size*1.3;}
       };
-      if(control && tag!=='button') text(el.value??el.getAttribute('value')??el.getAttribute('placeholder')??'');
+      if(canvas) { /* The bitmap replaces fallback content. */ }
+      else if(control && tag!=='button') text(el.value??el.getAttribute('value')??el.getAttribute('placeholder')??'');
       else {
         const flex=s.display==='flex' && s['flex-direction']!=='column';
         const children=Array.from(el.childNodes);
-        const gap=px(s.gap,0,w);
+        const gap=px(s['column-gap']??s.gap,0,w);
+        const rowGap=px(s['row-gap']??s.gap,0,w);
         const grid=s.display==='grid';
-        const weights=grid ? tracks(s['grid-template-columns']||'') : [1];
-        const count=flex ? Math.max(1,el.children.length) : weights.length;
-        const unit=Math.max(0,w-pad*2-gap*(count-1))/(flex ? count : weights.reduce((a,b)=>a+b));
-        let col=0,row=0,offset=0;
+        let widths=grid?tracks(s['grid-template-columns']||'',inside,gap):[inside];
+        let offset=0,spacing=gap;
+        if(flex){
+          const items=children.filter(child=>child.nodeType===1).map(child=>computed(child,vars).s);
+          let remaining=inside-gap*Math.max(0,items.length-1),total=0;
+          const shares=[];
+          widths=items.map(style=>{
+            const parts=style.flex?.split(/\s+/);
+            const grow=parseFloat(style['flex-grow']??parts?.[0]);
+            const basis=px(style['flex-basis']??parts?.[2]??style.width,0,inside);
+            const share=Number.isFinite(grow)?Math.max(0,grow):basis||style.flex==='none'?0:1;
+            shares.push(share);total+=share;remaining-=basis;
+            return basis;
+          });
+          remaining=Math.max(0,remaining);
+          if(total) widths=widths.map((basis,i)=>basis+remaining*shares[i]/total);
+          else if(s['justify-content']==='center')offset=remaining/2;
+          else if(s['justify-content']==='flex-end')offset=remaining;
+          else if(s['justify-content']==='space-between'&&items.length>1)spacing+=remaining/(items.length-1);
+        }
+        let col=0,row=0;
         for(const child of children){
           if(child.nodeType===3) text(child.textContent);
           if(child.nodeType!==1) continue;
-          if(grid && col===count){cursor+=row+gap;col=0;row=0;offset=0;}
-          const cw=unit*(grid?weights[col]:1);
-          const h=visit(child,x+pad+offset,cursor,cw,box,depth+1,vars);
-          if(grid||flex){row=Math.max(row,h);col++;offset+=cw+gap;}else cursor+=h;
+          if(grid && col===widths.length){cursor+=row+rowGap;col=0;row=0;offset=0;}
+          const cw=widths[col]??inside;
+          const h=visit(child,x+pl+offset,cursor,cw,box,depth+1,vars);
+          if(grid||flex){row=Math.max(row,h);col++;offset+=cw+spacing;}else cursor+=h;
         }
         cursor+=row;
       }
-      box.h=Math.max(0,px(height,image && iw ? ih*w/iw : Math.max(cursor-y+pad,control?30:tag==='br'?size:0),innerHeight));
-      return absolute?0:box.h+2*margin;
+      const vertical=sizing?0:pt+pb;
+      const natural=(image||canvas)&&iw?ih*w/iw:Math.max(cursor-y+pb,control?30:tag==='br'?size:0);
+      box.h=Math.max(0,px(s['min-height'],0,innerHeight)+vertical,Math.min(px(s['max-height'],Infinity,innerHeight)+vertical,px(height,natural-vertical,innerHeight)+vertical));
+      return absolute?0:box.h+mt+mb;
     }
     if(document.body) visit(document.body,0,0,innerWidth,{color:'black',size:16},0,computed(document.documentElement,null).vars);
     return boxes;
@@ -203,7 +279,41 @@
     sheets=new Map(css);
     sizes=new Map(images);
     state="";
-    return layout().map(({el,...box})=>box);
+    let pixels=16*1024*1024;
+    return layout().map(({el,...box})=>{
+      if(el.localName==='canvas' && el.width*el.height<=pixels && el.width<=4096 && el.height<=4096){
+        pixels-=el.width*el.height;
+        box.image=el.toDataURL();
+      }
+      return box;
+    });
+  });
+  const inlineStyle=globalThis.getComputedStyle;
+  define(globalThis,'getComputedStyle',function getComputedStyle(el,pseudo){
+    const defaults=inlineStyle.call(globalThis,el,pseudo);
+    layout();
+    const resolved=computedStyles.get(el);
+    if(!resolved) return defaults;
+    const {s,vars,important}=resolved, box=byElement.get(el);
+    const camel=key=>key.replace(/-([a-z])/g,(_,ch)=>ch.toUpperCase());
+    const result=Object.assign(Object.create(null),defaults);
+    for(const [key,value] of Object.entries(s)) {
+      if(!key.startsWith('--')) result[camel(key)]=value;
+    }
+    if(box) {
+      result.width=box.w+'px';
+      result.height=box.h+'px';
+      result.fontSize=box.size+'px';
+      if(!s.color && box.color!=='black') result.color=box.color;
+    }
+    result.getPropertyValue=name=>{
+      const key=String(name);
+      if(key.startsWith('--')) return vars[key]??'';
+      const value=result[camel(key.toLowerCase())];
+      return typeof value==='string'?value:'';
+    };
+    result.getPropertyPriority=name=>Object.hasOwn(important,name)?'important':'';
+    return result;
   });
   define(Element.prototype,'getBoundingClientRect',function(){return rect(this)});
   define(Element.prototype,'getClientRects',function(){return [rect(this)]});
@@ -293,6 +403,7 @@
       if(off(el)||el.localName==='button'||el.hasAttribute('readonly')) return false;
       if(kind(el)==='email'&&el.value&&!/^[^\s@]+@[^\s@]+$/.test(el.value)) return true;
       if(!el.hasAttribute('required')) return false;
+      if(kind(el)==='file') return !el.files.length;
       if(kind(el)==='radio') return !group(el).some(other=>other.checked);
       return ticks(el)?!el.checked:!el.value;
     });
@@ -313,7 +424,10 @@
         if(el.checked) list.push([name,el.getAttribute('value')??'on']);
       } else if(el.localName==='select') {
         for(const option of el.selectedOptions) if(!off(option)) list.push([name,option.value]);
-      } else list.push([name,kind(el)==='file'?'':String(el.value).replace(/\r\n?|\n/g,'\r\n')]);
+      } else if(kind(el)==='file') {
+        if (!el.files.length) list.push([name,new File([], '', {type:'application/octet-stream'})]);
+        for (const file of el.files) list.push([name,file]);
+      } else list.push([name,String(el.value).replace(/\r\n?|\n/g,'\r\n')]);
     }
     return list;
   }
@@ -323,15 +437,15 @@
     if(method==='dialog') { form.closest('dialog')?.close(submitter?.getAttribute('value')??undefined); return; }
     const url=new URL(ask('action')||document.URL,document.baseURI||document.URL);
     const list=entries(form,submitter);
+    const encoded=()=>new URLSearchParams(list.map(([k,v])=>[k,v instanceof File?v.name:v])).toString();
     if(method!=='post') {
-      url.search=new URLSearchParams(list).toString();
+      url.search=encoded();
       submitted={url:url.href};
     } else if(ask('enctype').toLowerCase()==='multipart/form-data') {
-      const line='----StintForm'+Math.random().toString(36).slice(2)+Date.now().toString(36);
-      const quoted=name=>name.replace(/\r\n?|\n/g,'%0D%0A').replace(/"/g,'%22');
-      submitted={url:url.href,mime:'multipart/form-data; boundary='+line,body:list.map(([name,value])=>
-        `--${line}\r\nContent-Disposition: form-data; name="${quoted(name)}"\r\n\r\n${value}\r\n`).join('')+`--${line}--\r\n`};
-    } else submitted={url:url.href,mime:'application/x-www-form-urlencoded',body:new URLSearchParams(list).toString()};
+      const data=new FormData();
+      for (const [name,value] of list) data.append(name,value);
+      submitted={url:url.href,...data.__stintMultipart()};
+    } else submitted={url:url.href,mime:'application/x-www-form-urlencoded',body:encoded()};
   }
   function request(form,submitter) {
     if(!form.isConnected) return;
@@ -374,7 +488,24 @@
       if(form) request(form,control);
       return;
     }
-    const label=!el.closest('a[href]')&&el.closest('label');
+    const link=el.closest('a[href],area[href]');
+    if(link) {
+      if(!link.isConnected || link.hasAttribute('download') || props.button || props.metaKey || props.ctrlKey || props.shiftKey || props.altKey) return;
+      const target=link.getAttribute('target') ?? document.querySelector('base[target]')?.getAttribute('target');
+      if(target && target.toLowerCase()!=='_self') return;
+      let url;
+      try { url=new URL(link.getAttribute('href'), document.baseURI||document.URL); } catch { return; }
+      if(!/^https?:$/.test(url.protocol)||url.username||url.password) return;
+      if(url.href.includes('#') && url.href.split('#')[0]===document.URL.split('#')[0]) {
+        const oldURL=document.URL;
+        if(oldURL!==url.href) {
+          history.pushState(null,'',url.href);
+          dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:url.href}));
+        }
+      } else submitted={url:url.href,link:true};
+      return;
+    }
+    const label=el.closest('label');
     if(!label) return;
     const id=label.getAttribute('for');
     const target=id===null?label.querySelector('input,select,textarea,button'):document.getElementById(id);

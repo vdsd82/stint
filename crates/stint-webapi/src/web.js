@@ -6,6 +6,13 @@
     Object.defineProperty(globalThis, name, {value, configurable: true, writable: true});
   }
 
+  // Whether this is a window's global scope or a worker's.
+  const inAWindow = typeof document !== 'undefined';
+  // Where a page is, which a window reads from its document and a worker
+  // from its location, and the origin that means.
+  const here = () => inAWindow ? document.baseURI ?? document.URL : location.href;
+  const origin = () => inAWindow ? new URL(document.URL).origin : location.origin;
+
   // Every element is an HTMLElement here. These classes tell them apart by
   // tag, and are made when a page first asks for one.
   function lazy(name, make) {
@@ -27,44 +34,53 @@
     });
     return made;
   }
-  for (const tag of `
-    Anchor Area Audio BR Base Body Button Canvas DList Data DataList Details Dialog Div
-    Embed FieldSet Form HR Head Heading Html IFrame Image Input LI Label Legend Link Map
-    Menu Meta Meter Mod OList Object OptGroup Option Output Paragraph Picture Pre
-    Progress Quote Script Select Slot Source Span Style Table TableCaption TableCell
-    TableCol TableRow TableSection Template TextArea Time Title Track UList Video`.trim().split(/\s+/)) {
-    const name = `HTML${tag}Element`;
-    const media = tag === 'Audio' || tag === 'Video';
-    lazy(name, () => elementClass(name, own => own === name, media ? HTMLMediaElement : HTMLElement));
-  }
-  lazy('HTMLMediaElement', () => elementClass('HTMLMediaElement',
-    own => own === 'HTMLAudioElement' || own === 'HTMLVideoElement'));
+  // Element classes are a window's: a worker has no elements.
+  if (inAWindow) {
+    for (const tag of `
+      Anchor Area Audio BR Base Body Button Canvas DList Data DataList Details Dialog Div
+      Embed FieldSet Form HR Head Heading Html IFrame Image Input LI Label Legend Link Map
+      Menu Meta Meter Mod OList Object OptGroup Option Output Paragraph Picture Pre
+      Progress Quote Script Select Slot Source Span Style Table TableCaption TableCell
+      TableCol TableRow TableSection Template TextArea Time Title Track UList Video`.trim().split(/\s+/)) {
+      const name = `HTML${tag}Element`;
+      const media = tag === 'Audio' || tag === 'Video';
+      lazy(name, () => elementClass(name, own => own === name, media ? HTMLMediaElement : HTMLElement));
+    }
+    lazy('HTMLMediaElement', () => elementClass('HTMLMediaElement',
+      own => own === 'HTMLAudioElement' || own === 'HTMLVideoElement'));
 
-  // SVG elements are plain elements here; these are for `instanceof`.
-  const svgClass = (name, base, matches) => lazy(name, () => {
-    const made = {[name]: function () { throw new TypeError('Illegal constructor'); }}[name];
-    Object.setPrototypeOf(made, base());
-    made.prototype = Object.create(base().prototype, {
-      constructor: {value: made, configurable: true, writable: true},
+    // SVG elements are plain elements here; these are for `instanceof`.
+    const svgClass = (name, base, matches) => lazy(name, () => {
+      const made = {[name]: function () { throw new TypeError('Illegal constructor'); }}[name];
+      Object.setPrototypeOf(made, base());
+      made.prototype = Object.create(base().prototype, {
+        constructor: {value: made, configurable: true, writable: true},
+      });
+      Object.defineProperty(made, Symbol.hasInstance, {
+        value: el => el instanceof Element && el.namespaceURI === 'http://www.w3.org/2000/svg' && matches(el.localName),
+      });
+      return made;
     });
-    Object.defineProperty(made, Symbol.hasInstance, {
-      value: el => el instanceof Element && el.namespaceURI === 'http://www.w3.org/2000/svg' && matches(el.localName),
-    });
-    return made;
-  });
-  svgClass('SVGElement', () => Element, () => true);
-  svgClass('SVGSVGElement', () => SVGElement, name => name === 'svg');
+    svgClass('SVGElement', () => Element, () => true);
+    svgClass('SVGSVGElement', () => SVGElement, name => name === 'svg');
+
+  }
 
   let rest;
+  // What only a window has: an `Image` and an `Option` to make from its
+  // document, and the observers and events of its page.
+  const windowOnly = /^(Image|Option|ResizeObserver|Worker|PopStateEvent|HashChangeEvent|PageTransitionEvent|StorageEvent|SubmitEvent|AnimationEvent|TransitionEvent|ClipboardEvent)$/;
   for (const name of `
     TextEncoder TextDecoder TextEncoderStream TextDecoderStream ReadableStream
     WritableStream TransformStream AbortController AbortSignal MessageChannel
-    MessagePort postMessage structuredClone reportError Blob File FileReader FormData
-    ResizeObserver WebSocket Image Option ErrorEvent PromiseRejectionEvent MessageEvent
+    MessagePort structuredClone reportError Blob File FileReader FileList DataTransfer FormData
+    ResizeObserver WebSocket Worker Image Option ErrorEvent PromiseRejectionEvent MessageEvent
     ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent
     SubmitEvent CloseEvent AnimationEvent TransitionEvent ClipboardEvent FocusEvent
-    InputEvent CompositionEvent TouchEvent PointerEvent WheelEvent DragEvent`.trim().split(/\s+/))
-    lazy(name, () => (rest ??= platform()(retarget))[name]);
+    InputEvent CompositionEvent TouchEvent PointerEvent WheelEvent DragEvent`.trim().split(/\s+/)) {
+    if (inAWindow || !windowOnly.test(name))
+      lazy(name, () => (rest ??= platform()(retarget))[name]);
+  }
   const {prototype} = EventTarget;
   expose('EventTarget', function EventTarget() {
     if (!new.target) throw new TypeError("Class constructor EventTarget cannot be invoked without 'new'");
@@ -133,7 +149,7 @@
     constructor(input, init) {
       init ??= {};
       const from = input instanceof Request ? input : null;
-      this.url = from?.url ?? new URL(input, document.baseURI ?? document.URL).href;
+      this.url = from?.url ?? new URL(input, here()).href;
       // Other names than these are sent as they are spelt.
       try { this.method = methodName(init.method ?? from?.method ?? 'GET'); }
       catch (error) { throw new TypeError(error.message); }
@@ -141,6 +157,8 @@
       this.body = init.body ?? from?.body ?? null;
       this.signal = init.signal ?? from?.signal ?? null;
       this.credentials = init.credentials ?? from?.credentials ?? 'same-origin';
+      this.redirect = init.redirect ?? from?.redirect ?? 'follow';
+      if (!['follow','manual','error'].includes(this.redirect)) throw new TypeError('Invalid redirect mode');
       this.mode = init.mode ?? from?.mode ?? 'cors';
       if (this.body != null && /^(GET|HEAD)$/.test(this.method))
         throw new TypeError('Request with GET/HEAD method cannot have body');
@@ -157,7 +175,9 @@
     #body;
     #used = false;
     constructor(body = '', init = {}) {
-      this.#body = String(body);
+      this.redirected = !!init.redirected;
+      if (body instanceof ReadableStream) this.#stream = body;
+      else this.#body = body == null ? null : body instanceof Uint8Array ? body : new TextEncoder().encode(String(body));
       this.status = init.status ?? 200;
       this.statusText = init.statusText ?? '';
       this.type = init.type ?? 'default';
@@ -165,116 +185,146 @@
       this.headers = new Headers(init.headers);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
-    get bodyUsed() { return this.#used; }
-    async text() {
-      if (this.#used) throw new TypeError('Body already consumed');
-      this.#used = true;
-      return this.#body;
-    }
+    get bodyUsed() { return this.#used || !!this.#stream?.disturbed; }
+    async text() { return new TextDecoder().decode(await this.bytes()); }
     async json() { return JSON.parse(await this.text()); }
-    async bytes() { return new TextEncoder().encode(await this.text()); }
+    async bytes() {
+      if (this.bodyUsed || this.#stream?.locked) throw new TypeError('Body already consumed');
+      if (!this.body) return new Uint8Array();
+      this.#used = true;
+      const chunks = [];
+      let size = 0;
+      const reader = this.body.getReader();
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        size += value.length;
+      }
+      const data = new Uint8Array(size);
+      let at = 0;
+      for (const chunk of chunks) { data.set(chunk, at); at += chunk.length; }
+      return data;
+    }
     async arrayBuffer() { return (await this.bytes()).buffer; }
-    async blob() { return new Blob([await this.text()], {type: this.headers.get('content-type') ?? ''}); }
+    async blob() { return new Blob([await this.bytes()], {type: this.headers.get('content-type') ?? ''}); }
     #stream;
     get body() {
-      return this.#stream ??= new ReadableStream({pull: async c => { c.enqueue(await this.bytes()); c.close(); }}, {highWaterMark: 0});
+      if (this.#body === null) return null;
+      return this.#stream ??= new ReadableStream({start: c => { c.enqueue(this.#body); c.close(); }});
     }
     clone() {
-      if (this.#used) throw new TypeError('Body already consumed');
-      return new Response(this.#body, this);
+      if (this.bodyUsed || this.#stream?.locked) throw new TypeError('Body already consumed');
+      if (!this.body) return new Response(null, this);
+      const [left, right] = this.body.tee();
+      this.#stream = left;
+      return new Response(right, this);
     }
   }
   expose('Response', Response);
-  // What is put in a shadow root works for scripts, but is not rendered,
-  // serialized or part of the page's text.
-  const roots = new WeakMap();
-  Object.defineProperty(Element.prototype, 'attachShadow', {
-    configurable: true, writable: true, enumerable: false, value: function attachShadow({mode}) {
-      if (roots.has(this)) throw new DOMException('The element already has a shadow root', 'NotSupportedError');
-      const root = document.createDocumentFragment();
-      const holder = () => document.createElement('div');
-      Object.defineProperties(root, {host: {value: this}, mode: {value: mode}, innerHTML: {
-        get() { const box = holder(); box.append(root.cloneNode(true)); return box.innerHTML; },
-        set(html) { const box = holder(); box.innerHTML = html; root.replaceChildren(...box.childNodes); },
-      }});
-      roots.set(this, root);
-      return root;
-    },
-  });
-  Object.defineProperty(Element.prototype, 'shadowRoot', {
-    configurable: true, enumerable: false, get() {
-      const root = roots.get(this);
-      return root?.mode === 'open' ? root : null;
-    },
-  });
-  const isDialog = el => el.localName === 'dialog';
-  const dialog = el => {
-    if (!isDialog(el)) throw new TypeError('Illegal invocation');
-    return el;
-  };
-  const returned = new WeakMap();
-  const show = modal => function () {
-    if (dialog(this).hasAttribute('open')) {
-      if (modal) throw new DOMException('The dialog is already open', 'InvalidStateError');
-      return;
-    }
-    if (modal && !this.isConnected) throw new DOMException('The dialog is not in a document', 'InvalidStateError');
-    this.setAttribute('open', '');
-  };
-  // Every element shares one prototype, so these are on all of them. An
-  // `open` that means nothing to an element stays an ordinary property.
-  const property = (name, applies, get, set) => Object.defineProperty(HTMLElement.prototype, name, {
-    configurable: true, enumerable: false,
-    get() { return applies(this) ? get(this) : undefined; },
-    set(value) {
-      if (applies(this)) set(this, value);
-      else Object.defineProperty(this, name, {value, configurable: true, writable: true, enumerable: true});
-    },
-  });
-  property('open', el => isDialog(el) || el.localName === 'details',
-    el => el.hasAttribute('open'), (el, on) => { el.toggleAttribute('open', !!on); });
-  property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
-  property('content', el => el.localName === 'template' || el.localName === 'meta',
-    el => el.localName === 'meta' ? el.getAttribute('content') ?? '' : templateContent(el),
-    (el, value) => { if (el.localName === 'meta') el.setAttribute('content', value); });
-  const isForm = el => el.localName === 'form';
-  const isControl = el => /^(button|fieldset|input|object|output|select|textarea)$/.test(el.localName);
-  const formOf = el => {
-    const id = el.getAttribute('form');
-    const form = id === null ? el.closest('form') : document.getElementById(id);
-    return form && isForm(form) ? form : null;
-  };
-  property('form', isControl, formOf, () => {});
-  property('elements', isForm, form => {
-    const list = [...form.ownerDocument.querySelectorAll('button,fieldset,input,object,output,select,textarea')]
-      .filter(el => formOf(el) === form && el.type !== 'image');
-    list.item = i => list[i] ?? null;
-    list.namedItem = name => list.find(el => el.id === name || el.getAttribute('name') === name) ?? null;
-    for (const el of list) for (const name of [el.id, el.getAttribute('name')])
-      if (name && !(name in list)) Object.defineProperty(list, name, {value: el, configurable: true});
-    return list;
-  }, () => {});
-  const isSelect = el => el.localName === 'select';
-  const options = el => el.querySelectorAll('option');
-  property('options', isSelect, options, () => {});
-  property('selectedOptions', isSelect, el => [...options(el)].filter(option => option.selected), () => {});
-  property('selectedIndex', isSelect, el => [...options(el)].findIndex(option => option.selected),
-    (el, at) => { [...options(el)].forEach((option, i) => { option.selected = i === +at; }); });
-  property('index', el => el.localName === 'option',
-    el => Math.max(0, [...el.closest('select')?.querySelectorAll('option') ?? []].indexOf(el)), () => {});
-  property('text', el => /^(option|script|title|a)$/.test(el.localName),
-    el => el.localName === 'option' ? el.textContent.trim().replace(/\s+/g, ' ') : el.textContent,
-    (el, text) => { el.textContent = text; });
-  for (const [name, value] of Object.entries({
-    show: show(false),
-    showModal: show(true),
-    close(result) {
-      if (!dialog(this).hasAttribute('open')) return;
-      this.removeAttribute('open');
-      if (result !== undefined) returned.set(this, String(result));
-      setTimeout(() => this.dispatchEvent(new Event('close')));
-    },
-  })) Object.defineProperty(HTMLElement.prototype, name, {value, configurable: true, writable: true, enumerable: false});
+  // What hangs off an element, and what a window has: none of it in a worker.
+  if (inAWindow) {
+    // What is put in a shadow root works for scripts, but is not rendered,
+    // serialized or part of the page's text.
+    const roots = new WeakMap();
+    Object.defineProperty(Element.prototype, 'attachShadow', {
+      configurable: true, writable: true, enumerable: false, value: function attachShadow({mode}) {
+        if (roots.has(this)) throw new DOMException('The element already has a shadow root', 'NotSupportedError');
+        const root = document.createDocumentFragment();
+        const holder = () => document.createElement('div');
+        Object.defineProperties(root, {host: {value: this}, mode: {value: mode}, innerHTML: {
+          get() { const box = holder(); box.append(root.cloneNode(true)); return box.innerHTML; },
+          set(html) { const box = holder(); box.innerHTML = html; root.replaceChildren(...box.childNodes); },
+        }});
+        roots.set(this, root);
+        return root;
+      },
+    });
+    Object.defineProperty(Element.prototype, 'shadowRoot', {
+      configurable: true, enumerable: false, get() {
+        const root = roots.get(this);
+        return root?.mode === 'open' ? root : null;
+      },
+    });
+    const isDialog = el => el.localName === 'dialog';
+    const dialog = el => {
+      if (!isDialog(el)) throw new TypeError('Illegal invocation');
+      return el;
+    };
+    const returned = new WeakMap();
+    const show = modal => function () {
+      if (dialog(this).hasAttribute('open')) {
+        if (modal) throw new DOMException('The dialog is already open', 'InvalidStateError');
+        return;
+      }
+      if (modal && !this.isConnected) throw new DOMException('The dialog is not in a document', 'InvalidStateError');
+      this.setAttribute('open', '');
+    };
+    // Every element shares one prototype, so these are on all of them. An
+    // `open` that means nothing to an element stays an ordinary property.
+    const property = (name, applies, get, set) => Object.defineProperty(HTMLElement.prototype, name, {
+      configurable: true, enumerable: false,
+      get() { return applies(this) ? get(this) : undefined; },
+      set(value) {
+        if (applies(this)) set(this, value);
+        else Object.defineProperty(this, name, {value, configurable: true, writable: true, enumerable: true});
+      },
+    });
+    property('open', el => isDialog(el) || el.localName === 'details',
+      el => el.hasAttribute('open'), (el, on) => { el.toggleAttribute('open', !!on); });
+    property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
+    property('content', el => el.localName === 'template' || el.localName === 'meta',
+      el => el.localName === 'meta' ? el.getAttribute('content') ?? '' : templateContent(el),
+      (el, value) => { if (el.localName === 'meta') el.setAttribute('content', value); });
+    const isForm = el => el.localName === 'form';
+    const isControl = el => /^(button|fieldset|input|object|output|select|textarea)$/.test(el.localName);
+    const formOf = el => {
+      const id = el.getAttribute('form');
+      const form = id === null ? el.closest('form') : document.getElementById(id);
+      return form && isForm(form) ? form : null;
+    };
+    property('form', isControl, formOf, () => {});
+    property('elements', isForm, form => {
+      const list = [...form.ownerDocument.querySelectorAll('button,fieldset,input,object,output,select,textarea')]
+        .filter(el => formOf(el) === form && el.type !== 'image');
+      list.item = i => list[i] ?? null;
+      list.namedItem = name => list.find(el => el.id === name || el.getAttribute('name') === name) ?? null;
+      for (const el of list) for (const name of [el.id, el.getAttribute('name')])
+        if (name && !(name in list)) Object.defineProperty(list, name, {value: el, configurable: true});
+      return list;
+    }, () => {});
+    const selectedFiles = new WeakMap();
+    property('files', el => el.localName === 'input', el => {
+      if (el.type !== 'file') return null;
+      if (!selectedFiles.has(el)) selectedFiles.set(el, new DataTransfer().files);
+      return selectedFiles.get(el);
+    }, (el, files) => {
+      if (files == null || el.type !== 'file') return;
+      if (!(files instanceof FileList)) throw new TypeError('Expected a FileList');
+      selectedFiles.set(el, files);
+    });
+    const isSelect = el => el.localName === 'select';
+    const options = el => el.querySelectorAll('option');
+    property('options', isSelect, options, () => {});
+    property('selectedOptions', isSelect, el => [...options(el)].filter(option => option.selected), () => {});
+    property('selectedIndex', isSelect, el => [...options(el)].findIndex(option => option.selected),
+      (el, at) => { [...options(el)].forEach((option, i) => { option.selected = i === +at; }); });
+    property('index', el => el.localName === 'option',
+      el => Math.max(0, [...el.closest('select')?.querySelectorAll('option') ?? []].indexOf(el)), () => {});
+    property('text', el => /^(option|script|title|a)$/.test(el.localName),
+      el => el.localName === 'option' ? el.textContent.trim().replace(/\s+/g, ' ') : el.textContent,
+      (el, text) => { el.textContent = text; });
+    for (const [name, value] of Object.entries({
+      show: show(false),
+      showModal: show(true),
+      close(result) {
+        if (!dialog(this).hasAttribute('open')) return;
+        this.removeAttribute('open');
+        if (result !== undefined) returned.set(this, String(result));
+        setTimeout(() => this.dispatchEvent(new Event('close')));
+      },
+    })) Object.defineProperty(HTMLElement.prototype, name, {value, configurable: true, writable: true, enumerable: false});
+  }
   // The headers of an answer, which come one to a line.
   const received = lines => lines.split('\n').slice(0, -1).map(line => {
     const at = line.indexOf(':');
@@ -285,12 +335,26 @@
       const request = new Request(input, init);
       const signal = request.signal;
       if (signal?.aborted) throw signal.reason;
-      signal?.addEventListener('abort', () => reject(signal.reason), {once: true});
-      submit(request.url, false, (status, body, url, headers, opaque) => {
-        if (!status) return reject(new TypeError('Failed to fetch'));
-        resolve(opaque ? new Response('', {status: 0, type: 'opaque'})
-          : new Response(body, {status, url, headers: received(headers), type: new URL(url).origin === new URL(document.URL).origin ? 'basic' : 'cors'}));
-      }, sent(request.headers), request.method, dataOf(request), request.credentials, request.mode);
+      let controller, cancelled = false;
+      signal?.addEventListener('abort', () => {
+        cancelled = true;
+        controller?.error(signal.reason);
+        reject(signal.reason);
+      }, {once: true});
+      submit(request.url, false, (status, body, url, headers, opaque, stage, data, redirected, foreign) => {
+        if (cancelled) return;
+        if (!status) {
+          const failure = new TypeError('Failed to fetch');
+          controller?.error(failure);
+          return reject(failure);
+        }
+        if (stage === 'chunk') return controller.enqueue(data);
+        if (stage === 'end') return controller.close();
+        if (opaque) return resolve(new Response(null, {status: 0, type: stage === 'manual' ? 'opaqueredirect' : 'opaque'}));
+        if (stage === 'headers') body = new ReadableStream({start(c) { controller = c; }, cancel() { cancelled = true; }});
+        else if (request.method === 'HEAD' || [204,205,304].includes(status)) body = null;
+        resolve(new Response(body, {status, url, redirected, headers: received(headers), type: foreign ? 'cors' : 'basic'}));
+      }, sent(request.headers), request.method, dataOf(request), request.credentials, request.mode, request.redirect);
     });
   });
 
@@ -360,10 +424,6 @@
     }
     send(body = null) {
       if (this.readyState !== 1 || this.#sent) throw new DOMException('Not open', 'InvalidStateError');
-      if (!this.#async) {
-        console.warn('Only asynchronous requests are supported');
-        throw new DOMException('Failed to load', 'NetworkError');
-      }
       const [data, kind] = payload(/^(GET|HEAD)$/.test(this.#method) ? null : body);
       if (kind && !this.#headers.has('content-type')) this.#headers.set('content-type', kind);
       this.#sent = true;
@@ -387,8 +447,18 @@
         this.#fire(status ? 'load' : 'error');
         this.#fire('loadend');
       };
-      try { submit(this.#url, true, finish, sent(this.#headers), this.#method, data, this.withCredentials ? 'include' : 'same-origin', 'cors'); }
+      try { const result = submit(this.#url, true, finish, sent(this.#headers), this.#method, data, this.withCredentials ? 'include' : 'same-origin', 'cors', 'follow', !this.#async);
+        if (!this.#async) {
+          const [status, text, url, headers] = JSON.parse(result);
+          finish(status, text, url, sent(new Headers(headers)));
+        }
+      }
       catch (error) {
+        if (!this.#async) {
+          this.#sent = false;
+          this.readyState = 4;
+          throw new DOMException('Failed to load', 'NetworkError');
+        }
         console.error(error.message);
         queueMicrotask(() => finish(0));
       }
@@ -475,13 +545,6 @@
     configurable: true, enumerable: true, get() { return paramsOf(this); },
   });
 
-  // Marks and measures are made but not kept: there is no timeline to read.
-  const entry = (name, entryType, startTime, duration, detail = null) => ({name: String(name), entryType, startTime, duration, detail});
-  Object.assign(performance, {
-    mark: (name, options) => entry(name, 'mark', options?.startTime ?? performance.now(), 0, options?.detail),
-    measure: (name, options) => entry(name, 'measure', 0, performance.now(), options?.detail),
-    clearMarks() {}, clearMeasures() {}, clearResourceTimings() {}, setResourceTimingBufferSize() {},
-  });
   Object.defineProperty(performance, 'timing', {configurable: true, get() {
     // Without a record of each step, all of them are when the load began.
     const start = Math.round(performance.timeOrigin);
@@ -490,53 +553,87 @@
       domContentLoadedEventEnd domComplete loadEventStart loadEventEnd`.split(/\s+/).map(name => [name, start]));
   }});
 
-  const stores = new WeakMap();
-  // No storage copies or lookups unless a page actually accesses an area.
-  class Area extends Map {
-    constructor(local) {
-      super();
-      this.local = local;
-      for (const [k,v] of JSON.parse(storage(local))) super.set(k,v);
-    }
-    save() { storage(this.local, JSON.stringify([...this])); }
-    set(k,v) {
-      const old = this.get(k);
-      super.set(k,v);
-      try { this.save(); } catch (e) {
-        if (old === undefined) super.delete(k); else super.set(k,old);
-        throw e;
+  // Storage is a window's, and a worker has none.
+  if (inAWindow) {
+    const stores = new WeakMap();
+    // No storage copies or lookups unless a page actually accesses an area.
+    class Area extends Map {
+      constructor(local) {
+        super();
+        this.local = local;
+        for (const [k,v] of JSON.parse(storage(local))) super.set(k,v);
       }
-      return this;
+      save() { storage(this.local, JSON.stringify([...this])); }
+      set(k,v) {
+        const old = this.get(k);
+        super.set(k,v);
+        try { this.save(); } catch (e) {
+          if (old === undefined) super.delete(k); else super.set(k,old);
+          throw e;
+        }
+        return this;
+      }
+      delete(k) { const removed = super.delete(k); if (removed) this.save(); return removed; }
+      clear() { super.clear(); this.save(); }
     }
-    delete(k) { const removed = super.delete(k); if (removed) this.save(); return removed; }
-    clear() { super.clear(); this.save(); }
+    class Storage {
+      get length() { return stores.get(this).size; }
+      key(i) { return [...stores.get(this).keys()][i >>> 0] ?? null; }
+      getItem(k) { return stores.get(this).get(String(k)) ?? null; }
+      setItem(k,v) { stores.get(this).set(String(k),String(v)); }
+      removeItem(k) { stores.get(this).delete(String(k)); }
+      clear() { stores.get(this).clear(); }
+    }
+    expose('Storage',Storage);
+    for (const name of ['localStorage','sessionStorage']) {
+      let data;
+      const area = new Proxy(new Storage(), {
+        get: (t,k,r) => k in t ? Reflect.get(t,k,r) : data.get(k),
+        set(t,k,v) { data.set(k,String(v)); return true; },
+        deleteProperty(t,k) { data.delete(k); return true; },
+        has: (t,k) => k in t || data.has(k),
+        ownKeys: () => [...data.keys()],
+        getOwnPropertyDescriptor: (t,k) => data.has(k)
+          ? {value:data.get(k), writable:true, enumerable:true, configurable:true} : undefined
+      });
+      Object.defineProperty(globalThis,name,{get() {
+        if (!data) {
+          data = new Area(name === 'localStorage');
+          stores.set(area,data);
+        }
+        return area;
+      }, configurable:true});
+    }
   }
-  class Storage {
-    get length() { return stores.get(this).size; }
-    key(i) { return [...stores.get(this).keys()][i >>> 0] ?? null; }
-    getItem(k) { return stores.get(this).get(String(k)) ?? null; }
-    setItem(k,v) { stores.get(this).set(String(k),String(v)); }
-    removeItem(k) { stores.get(this).delete(String(k)); }
-    clear() { stores.get(this).clear(); }
-  }
-  expose('Storage',Storage);
-  for (const name of ['localStorage','sessionStorage']) {
-    let data;
-    const area = new Proxy(new Storage(), {
-      get: (t,k,r) => k in t ? Reflect.get(t,k,r) : data.get(k),
-      set(t,k,v) { data.set(k,String(v)); return true; },
-      deleteProperty(t,k) { data.delete(k); return true; },
-      has: (t,k) => k in t || data.has(k),
-      ownKeys: () => [...data.keys()],
-      getOwnPropertyDescriptor: (t,k) => data.has(k)
-        ? {value:data.get(k), writable:true, enumerable:true, configurable:true} : undefined
+
+  // The window of a frame of another origin, as this one may have it: it
+  // takes a message, says whether it is closed and which frames are over
+  // it, and refuses the rest, as a browser's does. `post` goes to the
+  // frame; `parts` are those frames' windows, as this one may have them.
+  function foreignWindow(post, parts) {
+    const refuse = () => new DOMException(`Blocked a frame with origin "${origin()}" from accessing a cross-origin frame.`, 'SecurityError');
+    const location = new Proxy(Object.create(null), {get() { throw refuse(); }, set() { return true; }});
+    const own = {postMessage: post, closed: false, length: 0, opener: null, close() {}, focus() {}, blur() {}};
+    own.location = location;
+    const itself = ['window', 'self', 'frames'];
+    const window = new Proxy(own, {
+      get(target, key) {
+        if (key in target) return target[key];
+        if (itself.includes(key)) return window;
+        if (key === Symbol.toStringTag) return 'Window';
+        if (key === 'Infinity') return Infinity;
+        if (key === 'NaN') return NaN;
+        if (key === 'undefined') return undefined;
+        throw refuse();
+      },
+      set() { throw refuse(); },
+      has(target, key) { return key in target || itself.includes(key); },
+      getPrototypeOf() { return null; },
     });
-    Object.defineProperty(globalThis,name,{get() {
-      if (!data) {
-        data = new Area(name === 'localStorage');
-        stores.set(area,data);
-      }
-      return area;
-    }, configurable:true});
+    // The frames over it; none says it is its own.
+    own.top = parts.top ?? window;
+    own.parent = parts.parent ?? window;
+    return window;
   }
+  return {foreignWindow};
 })

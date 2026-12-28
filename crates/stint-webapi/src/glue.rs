@@ -15,7 +15,7 @@ use crate::builder::{self, Templates};
 use stint_js::wrappers::WrapperTable;
 
 use crate::interop::{self, Args, Rv, Tagged};
-use crate::world::{Interface, World};
+use crate::world::{Interface, Target, World};
 
 pub use crate::interop::Thrown;
 
@@ -36,6 +36,11 @@ impl<'a, 's, 'i> Cx<'a, 's, 'i> {
     /// The scope, to call JavaScript with. Nothing borrowed from the world
     /// may outlive the call: a listener can change anything.
     pub fn scope_mut(&mut self) -> &mut PinScope<'s, 'i> {
+        self.scope
+    }
+
+    /// The scope, to read JavaScript with.
+    pub fn scope(&self) -> &PinScope<'s, 'i> {
         self.scope
     }
 
@@ -89,12 +94,69 @@ pub fn node_method<'s, 'i, R: ToJs<'s>>(
     rv: &mut Rv<'s>,
     body: impl FnOnce(&mut Cx<'_, 's, 'i>, NodeKey) -> Result<R, Thrown>,
 ) {
-    let mut cx = Cx { scope };
-    let Some(this) = interop::this_node(cx.scope_mut(), args).ok() else {
+    let found = interop::tagged_of(scope, args.this())
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::NODE);
+    let Some((tag, this)) = found else {
         return;
     };
-    let result = body(&mut cx, this);
-    answer(&mut cx, rv, result);
+    // A node of another frame is read and changed in its own document.
+    interop::in_realm(scope, interop::realm_of(tag), |scope| {
+        let mut cx = Cx::new(scope);
+        let result = body(&mut cx, this);
+        answer(&mut cx, rv, result);
+    });
+}
+
+/// The same for a member of an event interface: the key of the event it
+/// was called on. V8 has already refused a receiver that is not the
+/// interface's; what it wraps must still be an event the realm keeps.
+pub fn event_method<'s, 'i, R: ToJs<'s>>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>, NodeKey) -> Result<R, Thrown>,
+) {
+    let found = interop::tagged_of(scope, args.this())
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::EVENT);
+    let Some((tag, this)) = found else {
+        interop::illegal(scope);
+        return;
+    };
+    interop::in_realm(scope, interop::realm_of(tag), |scope| {
+        let mut cx = Cx::new(scope);
+        let result = body(&mut cx, this);
+        answer(&mut cx, rv, result);
+    });
+}
+
+/// The same for a member of `EventTarget`, which a node and the window
+/// both answer: the receiver says which.
+pub fn target_method<'s, 'i, R: ToJs<'s>>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>, Target) -> Result<R, Thrown>,
+) {
+    let node = interop::tagged_of(scope, args.this())
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::NODE);
+    match node {
+        Some((tag, key)) => {
+            interop::in_realm(scope, interop::realm_of(tag), |scope| {
+                let mut cx = Cx::new(scope);
+                let result = body(&mut cx, Target::Node(key));
+                answer(&mut cx, rv, result);
+            });
+        }
+        None => {
+            // The window it was called on, which may be another frame's.
+            let window = args.this();
+            interop::in_owner(scope, window, |scope| {
+                let mut cx = Cx::new(scope);
+                let result = body(&mut cx, Target::Window);
+                answer(&mut cx, rv, result);
+            })
+        }
+    }
 }
 
 /// The same for a member of an interface whose instances the realm keeps:
@@ -105,15 +167,16 @@ pub fn object_method<'s, 'i, R: ToJs<'s>>(
     rv: &mut Rv<'s>,
     body: impl FnOnce(&mut Cx<'_, 's, 'i>, NodeKey) -> Result<R, Thrown>,
 ) {
-    let mut cx = Cx { scope };
-    let Some(this) = interop::tagged_of(cx.scope_mut(), args.this())
-        .filter(|(tag, _)| *tag == interop::PLATFORM)
-        .map(|(_, key)| key)
-    else {
+    let found = interop::tagged_of(scope, args.this())
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::PLATFORM);
+    let Some((tag, this)) = found else {
         return;
     };
-    let result = body(&mut cx, this);
-    answer(&mut cx, rv, result);
+    interop::in_realm(scope, interop::realm_of(tag), |scope| {
+        let mut cx = Cx::new(scope);
+        let result = body(&mut cx, this);
+        answer(&mut cx, rv, result);
+    });
 }
 
 /// The same for a static operation, which has no receiver to find.
@@ -137,7 +200,42 @@ pub fn construct<'s, 'i>(
     interface: Interface,
     body: impl FnOnce(&mut Cx<'_, 's, 'i>) -> Result<NodeKey, Thrown>,
 ) {
-    let mut cx = Cx { scope };
+    made(scope, args, rv, interface, interop::PLATFORM, body);
+}
+
+/// Build a node of `interface`: run the constructor's body for the key of
+/// the new node, and make the object under construction wrap it.
+pub fn construct_node<'s, 'i>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    interface: Interface,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>) -> Result<NodeKey, Thrown>,
+) {
+    made(scope, args, rv, interface, interop::NODE, body);
+}
+
+/// Build an event of `interface`: run the constructor's body for the key
+/// of the new event, and make the object under construction wrap it.
+pub fn construct_event<'s, 'i>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    interface: Interface,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>) -> Result<NodeKey, Thrown>,
+) {
+    made(scope, args, rv, interface, interop::EVENT, body);
+}
+
+fn made<'s, 'i>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    interface: Interface,
+    tag: u32,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>) -> Result<NodeKey, Thrown>,
+) {
+    let mut cx = Cx::new(scope);
     if !args.is_construct_call() {
         let name = interface.name();
         cx.throw(format!(
@@ -149,11 +247,12 @@ pub fn construct<'s, 'i>(
         return;
     };
     let this = args.this();
-    if !interop::store(this, cx.scope_mut(), interop::PLATFORM, key) {
+    if !interop::store(this, cx.scope_mut(), tag, key) {
         cx.throw(format!("could not build a {name}", name = interface.name()));
         return;
     }
-    WrapperTable::<Tagged>::track(cx.scope_mut(), (interop::PLATFORM, key), this);
+    let full = interop::tagged(cx.scope(), tag);
+    WrapperTable::<Tagged>::track(cx.scope_mut(), (full, key), this);
     rv.set(this.cast());
 }
 
@@ -241,6 +340,16 @@ impl<'s> ToJs<'s> for NodeKey {
 pub struct Platform {
     pub interface: Interface,
     pub key: NodeKey,
+}
+
+/// An event target on its way back to JavaScript: the window, or a node's
+/// wrapper.
+impl<'s> ToJs<'s> for Target {
+    fn to_js(&self, cx: &mut Cx<'_, 's, '_>) -> Result<Local<'s, Value>, Thrown> {
+        interop::wrap_target(cx.scope_mut(), *self)
+            .map(Local::cast)
+            .ok_or_else(|| interop::illegal(cx.scope_mut()))
+    }
 }
 
 impl<'s> ToJs<'s> for Platform {
@@ -392,6 +501,12 @@ pub fn null_to_empty_string(
     dom_string(cx, value)
 }
 
+/// An empty array: the `[]` a sequence argument defaults to when the
+/// native function reads the sequence itself.
+pub fn empty_array<'s>(cx: &mut Cx<'_, 's, '_>) -> Local<'s, v8::Array> {
+    interop::array(cx.scope_mut(), [] as [Local<'s, Value>; 0])
+}
+
 /// A new plain object: the `{}` a dictionary argument defaults to.
 pub fn object<'s>(cx: &mut Cx<'_, 's, '_>) -> Local<'s, v8::Object> {
     interop::object(cx.scope_mut())
@@ -448,7 +563,8 @@ pub fn event_of<'s>(
 ) -> Result<EventKey, Thrown> {
     let found = interop::object_of(cx.scope_mut(), value)
         .and_then(|wrapper| interop::tagged_of(cx.scope_mut(), wrapper))
-        .filter(|(tag, _)| *tag == interop::EVENT)
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::EVENT)
+        .filter(|(tag, _)| !interop::foreign(cx.scope(), *tag))
         .map(|(_, key)| key)
         .filter(|key| inherits(cx.world().event_interface(*key), interface));
     found
@@ -670,7 +786,11 @@ fn node_value(
     interface: Interface,
 ) -> Option<NodeKey> {
     let wrapper = interop::object_of(cx.scope_mut(), value)?;
-    let key = interop::node_of(cx.scope_mut(), wrapper)?;
+    let (tag, key) = interop::tagged_of(cx.scope_mut(), wrapper)?;
+    // A node of another frame is not an argument this frame's document takes.
+    if interop::kind_of(tag) != interop::NODE || interop::foreign(cx.scope(), tag) {
+        return None;
+    }
     let kind = cx
         .world()
         .with_document(|document| Interface::for_node(document, key))?;
@@ -703,7 +823,7 @@ fn platform_value(
 ) -> Option<NodeKey> {
     let wrapper = interop::object_of(cx.scope_mut(), value)?;
     let (tag, key) = interop::tagged_of(cx.scope_mut(), wrapper)?;
-    if tag != interop::PLATFORM {
+    if interop::kind_of(tag) != interop::PLATFORM || interop::foreign(cx.scope(), tag) {
         return None;
     }
     let kind = cx.world().platform_objects.get(key)?.interface();

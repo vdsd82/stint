@@ -93,7 +93,7 @@ fn an_interface_scripts_build() {
             static Place? find(USVString spec);
             stringifier attribute USVString href;
             readonly attribute Place other;
-            undefined pass((Place or DOMString) thing, sequence<long> counts);
+            undefined pass((Place or DOMString) thing, sequence<long> counts, optional sequence<any> rest = []);
             attribute Node? owner;
             undefined take(optional sequence<Node> nodes);
         };",
@@ -124,6 +124,8 @@ fn an_interface_scripts_build() {
             "|cx, this| -> Result<Platform, Thrown> {",
             "let arg0 = glue::any(cx, args.get(0))?;",
             "let arg1 = glue::sequence(cx, args.get(1), |cx, value| glue::long(cx, value))?;",
+            // A sequence of what the native function reads itself comes as the array.
+            "let arg2 = match glue::optional(cx, args.get(2), |cx, value| glue::any(cx, value))? { Some(value) => value, None => glue::Js(glue::empty_array(cx).cast()) };",
             // A union: what the native function reads itself.
             "|cx, this| -> Result<(), Thrown> {",
             "let value = glue::nullable(cx, args.get(0), |cx, value| glue::node_of(cx, value, Interface::Node, glue::Of::setter(\"owner\", \"Place\")))?;",
@@ -141,6 +143,73 @@ fn an_interface_scripts_build() {
         1,
         "{rust}"
     );
+}
+
+#[test]
+fn where_an_interface_is_exposed_is_kept() {
+    // An interface without `[Exposed]` is on every global.
+    let rust = bindings(
+        &[(
+            "test.widl",
+            "interface Loose {};\n\
+             [Exposed=Window] interface Here {}\n\
+             [Exposed=(Window,Worker)] interface Both {}\n\
+             [Exposed=(DedicatedWorker,Worklet)] interface Deep {}\n\
+             [Exposed=*] interface Every {};",
+        )],
+        &Config { known: &[] },
+    )
+    .expect("binds");
+    has(
+        &rust,
+        &[
+            "name: \"Loose\",\n        parent: None,\n        exposed: &[],",
+            "name: \"Here\",\n        parent: None,\n        exposed: &[\"Window\"],",
+            "name: \"Both\",\n        parent: None,\n        exposed: &[\"Window\", \"Worker\"],",
+            "name: \"Deep\",\n        parent: None,\n        exposed: &[\"DedicatedWorker\", \"Worklet\"],",
+            "name: \"Every\",\n        parent: None,\n        exposed: &[\"*\"],",
+        ],
+    );
+}
+
+#[test]
+fn a_static_takes_what_the_native_function_reads_itself() {
+    // `Blob` is described nowhere in the IDL: `Config::known` says it goes
+    // through as it is, for the native function to read.
+    let rust = bindings(
+        &[(
+            "test.widl",
+            "interface Store {
+                static DOMString keep(Blob blob);
+                static undefined release(USVString url);
+            };",
+        )],
+        &Config {
+            known: &[("Blob", Wrapper::Kept)],
+        },
+    )
+    .expect("binds");
+    has(
+        &rust,
+        &[
+            "fn s_keep<'s, 'i>(scope: &mut PinScope<'s, 'i>, args: Args<'s>, mut rv: Rv<'s>) {",
+            "glue::function(scope, &args, &mut rv, |cx| -> Result<String, Thrown> {",
+            "glue::require(cx, &args, 1, \"keep\", \"Store\")?;",
+            "let arg0 = glue::any(cx, args.get(0))?;",
+            "native::store::keep(cx, arg0)",
+            "fn s_release<'s, 'i>(scope: &mut PinScope<'s, 'i>, args: Args<'s>, mut rv: Rv<'s>) {",
+            "glue::function(scope, &args, &mut rv, |cx| -> Result<(), Thrown> {",
+            "let arg0 = glue::dom_string(cx, args.get(0))?;",
+            "native::store::release(cx, arg0)",
+            "glue::static_method(scope, templates, INTERFACE, \"keep\", 1, s_keep);",
+            "glue::static_method(scope, templates, INTERFACE, \"release\", 1, s_release);",
+            "MemberInfo { name: \"keep\", kind: Kind::Static, length: 1 },",
+            "MemberInfo { name: \"release\", kind: Kind::Static, length: 1 },",
+        ],
+    );
+    // A type only the configuration names is no interface of its own.
+    assert!(!rust.contains("Interface::Blob"), "{rust}");
+    assert!(!rust.contains("pub mod blob"), "{rust}");
 }
 
 #[test]
@@ -269,6 +338,77 @@ fn an_enumeration_is_one_of_its_values() {
             // A callback type is what the native function reads itself.
             "|cx, this| -> Result<Js<'s>, Thrown> {",
         ],
+    );
+}
+
+const EVENTS_IDL: &str = r#"interface EventTarget {
+               undefined addEventListener(DOMString type, EventListener? callback, optional (AddEventListenerOptions or boolean) options = {});
+               boolean dispatchEvent(Event event);
+             };
+             callback interface EventListener { undefined handleEvent(Event event); };
+             dictionary EventInit { boolean bubbles = false; };
+             dictionary MouseEventInit : EventInit { long clientX = 0; };
+             dictionary AddEventListenerOptions : EventListenerOptions { boolean once = false; };
+             interface Event {
+               constructor(DOMString type, optional EventInit eventInitDict = {});
+               const unsigned short NONE = 0;
+               readonly attribute DOMString type;
+               readonly attribute EventTarget? target;
+             };
+             interface MouseEvent : Event {
+               constructor(DOMString type, optional MouseEventInit eventInitDict = {});
+               readonly attribute EventTarget? relatedTarget;
+             };"#;
+
+#[test]
+fn events_and_event_targets_bind() {
+    let config = Config {
+        known: &[("EventTarget", Wrapper::Target), ("Event", Wrapper::Event)],
+    };
+    let rust = bindings(&[("test.widl", EVENTS_IDL)], &config).expect("binds");
+    has(
+        &rust,
+        &[
+            // `EventTarget`'s members answer for a node or the window: the receiver says which.
+            "glue::target_method(scope, &args, &mut rv, |cx, this| -> Result<bool, Thrown> {",
+            "let arg0 = glue::event_of(cx, args.get(0), Interface::Event, glue::Of::argument(\"dispatchEvent\", \"EventTarget\", 1))?;",
+            "native::event_target::dispatch_event(cx, this, arg0)",
+            // A listener, and the options, are what the native function reads itself: a
+            // callback interface's type goes through as it is.
+            "let arg1 = glue::nullable(cx, args.get(1), |cx, value| glue::any(cx, value))?;",
+            "let arg2 = match glue::optional(cx, args.get(2), |cx, value| glue::any(cx, value))? { Some(value) => value, None => glue::Js(glue::object(cx).cast()) };",
+            // An event's members answer for the event it was called on.
+            "glue::event_method(scope, &args, &mut rv, |cx, this| -> Result<String, Thrown> {",
+            "native::event::get_type(cx, this)",
+            "|cx, this| -> Result<Js<'s>, Thrown> {",
+            "native::mouse_event::get_related_target(cx, this)",
+            // A constructor makes the object under construction wrap the event.
+            "glue::construct_event(scope, &args, &mut rv, INTERFACE, |cx| -> Result<NodeKey, Thrown> {",
+            "native::event::construct(cx, arg0, arg1)",
+            "native::mouse_event::construct(cx, arg0, arg1)",
+            "Interface::MouseEvent => Some((mouse_event::c_mouse_event.map_fn_to(), 1)),",
+        ],
+    );
+    // A constant is on every interface that inherits it.
+    assert_eq!(
+        rust.matches("glue::constant(scope, templates, INTERFACE, \"NONE\", 0);")
+            .count(),
+        2
+    );
+    // A callback interface is a type, not a thing scripts reach.
+    assert!(!rust.contains("pub mod event_listener"), "{rust}");
+    assert!(!rust.contains("Interface::EventListener"), "{rust}");
+    // Nothing wraps an event target a script would make, so there is no
+    // constructor to bind.
+    let refused = bindings(
+        &[("test.widl", "interface EventTarget { constructor(); };")],
+        &config,
+    )
+    .unwrap_err()
+    .0;
+    assert!(
+        refused.contains("EventTarget: an interface whose members answer for an event target cannot have a constructor"),
+        "{refused}"
     );
 }
 

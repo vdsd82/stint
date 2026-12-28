@@ -253,7 +253,12 @@ fn the_rest_of_a_file() {
     };
     // The typedef's name stands for its type.
     assert_eq!(at.args[0].type_, IdlType::LongLong);
-    assert!(idl.interface("CallbackInterface").is_some());
+    let callback = idl
+        .interface("CallbackInterface")
+        .expect("CallbackInterface");
+    // A callback interface is a type a script passes a function for, not an interface with members to bind.
+    assert!(callback.callback);
+    assert!(!ticker.callback);
 }
 
 #[test]

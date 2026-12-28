@@ -116,6 +116,30 @@ pub struct Fetch {
     /// Don't run timers.
     #[arg(long)]
     pub no_timers: bool,
+
+    /// Don't let scripts make dedicated workers: a page then sees no `Worker`.
+    #[arg(long)]
+    pub no_workers: bool,
+
+    /// Show what the `iframe` elements of the page show, as frames of their
+    /// own up to 24, nested up to four deep. Off, an `iframe` is an empty
+    /// element whose window shows nothing.
+    #[arg(long)]
+    pub frames: bool,
+
+    /// Ask the server every time, keeping no answer from earlier in the
+    /// session however its headers say it may be kept.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Obey each host's `robots.txt`: do not ask for what it refuses a
+    /// crawler, and leave between requests the wait it asks for.
+    #[arg(long)]
+    pub obey_robots: bool,
+
+    /// Leave at least this long between two requests to one host.
+    #[arg(long, value_name = "MS")]
+    pub rate_limit: Option<u64>,
 }
 
 impl Fetch {
@@ -154,6 +178,9 @@ impl Fetch {
             identity,
             network: ClientOptions {
                 proxy,
+                cache: !self.no_cache,
+                robots: self.obey_robots,
+                rate_limit: self.rate_limit.map(Duration::from_millis),
                 ..ClientOptions::default()
             },
             budget: Budget {
@@ -169,6 +196,8 @@ impl Fetch {
             storage: Some(Default::default()),
             timers: !self.no_timers,
             settle: Duration::from_millis(self.settle),
+            workers: !self.no_workers,
+            frames: self.frames,
         })
     }
 }
@@ -333,6 +362,9 @@ struct Report<'a> {
     error: Option<&'a str>,
     scripts: usize,
     timers: usize,
+    /// The addresses of the frames the page showed, when it showed any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    frames: Vec<&'a str>,
     timings: Timings,
     console: Vec<Said<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,6 +405,7 @@ impl<'a> Report<'a> {
             error: outcome.error.as_deref(),
             scripts: outcome.scripts,
             timers: outcome.timers,
+            frames: outcome.frames.iter().map(String::as_str).collect(),
             timings: Timings {
                 response_ms: outcome.timings.response.map(millis),
                 dom_content_loaded_ms: outcome.timings.interactive.map(millis),

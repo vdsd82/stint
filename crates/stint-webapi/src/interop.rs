@@ -10,8 +10,8 @@ use std::cell::{Ref, RefCell, RefMut};
 use stint_dom::NodeKey;
 use stint_js::{JsError, key, wrappers::WrapperTable};
 use v8::{
-    FunctionCallbackArguments, Global, Local, PinScope, PropertyCallbackArguments, ReturnValue,
-    Value,
+    Context, Function, FunctionCallbackArguments, Global, Local, PinScope,
+    PropertyCallbackArguments, ReturnValue, Value,
 };
 
 use crate::world::{Interface, Target, World};
@@ -31,8 +31,345 @@ pub const PLATFORM: u32 = 5;
 /// Internal fields of a wrapper: index, generation and tag.
 pub const FIELDS: usize = key::FIELD_COUNT + 1;
 
-/// The isolate slot the native functions read: one world per isolate.
-pub type Slot = RefCell<World>;
+/// Every realm of the isolate, by id: the page's frames are one each, and
+/// a worker is the one of its own isolate.
+///
+/// Each world is borrowed on its own, so that holding one keeps nothing
+/// from reaching another, or the windows.
+#[derive(Default)]
+pub struct Realms {
+    /// What each realm's scripts can reach.
+    worlds: Vec<RefCell<World>>,
+    /// Each realm's context, for reaching its window from another, and
+    /// for entering it.
+    contexts: Vec<Global<Context>>,
+}
+
+/// The isolate slot the native functions read.
+pub type Slot = Realms;
+
+impl Realms {
+    /// Keep another realm, under the id it answers to.
+    pub fn push(&mut self, world: World, context: Global<Context>) -> u32 {
+        self.worlds.push(RefCell::new(world));
+        self.contexts.push(context);
+        (self.worlds.len() - 1) as u32
+    }
+
+    /// The realm's window.
+    fn window<'s>(&self, scope: &PinScope<'s, '_>, realm: u32) -> Local<'s, v8::Object> {
+        Local::new(scope, &self.contexts[realm as usize]).global(scope)
+    }
+}
+
+/// How many low bits of a wrapper's tag say what it wraps; the realm it
+/// belongs to is above them, so that a node of one frame is never taken
+/// for a node of another with the same key.
+const KIND: u32 = 8;
+
+/// The kind of thing a wrapper wraps, whatever realm it is of.
+pub fn kind_of(tag: u32) -> u32 {
+    tag & ((1 << KIND) - 1)
+}
+
+/// The realm a wrapper's thing belongs to.
+pub fn realm_of(tag: u32) -> u32 {
+    tag >> KIND
+}
+
+/// A wrapper's tag for a thing of the realm being acted on.
+pub fn tagged(scope: &PinScope<'_, '_>, kind: u32) -> u32 {
+    kind | (realm(scope) << KIND)
+}
+
+/// The realm being acted on: the one whose context is entered, which a
+/// native called on another frame's node enters for its length.
+pub fn realm(scope: &PinScope<'_, '_>) -> u32 {
+    let which = scope
+        .get_current_context()
+        .get_slot::<u32>()
+        .expect("a realm's context");
+    *which
+}
+
+/// Run `body` in the realm `of`, entering its context if it is not the
+/// one entered: what it reads and changes is that frame's, as a native
+/// called on another frame's node must, and what it makes of the frame's
+/// templates is made there, where its prototypes are complete.
+pub fn in_realm<'s, 'i, R>(
+    scope: &mut PinScope<'s, 'i>,
+    of: u32,
+    body: impl FnOnce(&mut PinScope<'s, 'i>) -> R,
+) -> R {
+    if of == realm(scope) {
+        return body(scope);
+    }
+    let context = Local::new(scope, &realms(scope).contexts[of as usize]);
+    let mut entered = v8::ContextScope::new(scope, context);
+    body(&mut entered)
+}
+
+/// The realm that answers for `object`: the one whose wrapper it is, or
+/// whose window it is, or the one whose window keeps it, its objects
+/// having been made there. [`None`] for what no realm knows.
+pub fn owner<'s>(scope: &PinScope<'s, '_>, object: Local<'s, v8::Object>) -> Option<u32> {
+    if let Some((tag, _)) = load(object, scope) {
+        return Some(realm_of(tag));
+    }
+    let here = realm(scope);
+    if object.strict_equals(window_in(scope, here).into()) {
+        return Some(here);
+    }
+    let table = realms(scope);
+    for (id, context) in table.contexts.iter().enumerate() {
+        if object.strict_equals(Local::new(scope, context).global(scope).into()) {
+            return Some(id as u32);
+        }
+    }
+    let made = object.get_creation_context(scope)?.global(scope);
+    (0..table.contexts.len())
+        .find(|&id| made.strict_equals(Local::new(scope, &table.contexts[id]).global(scope).into()))
+        .map(|id| id as u32)
+}
+
+/// The realm whose script is running. It is not always the one being acted
+/// in: a frame's script that reaches into another frame's window still
+/// posts as itself.
+pub fn caller(scope: &PinScope<'_, '_>) -> u32 {
+    scope
+        .get_entered_or_microtask_context()
+        .get_slot::<u32>()
+        .map_or_else(|| realm(scope), |which| *which)
+}
+
+/// Whether the realm being acted in reaches the realm `of`: the two are
+/// of one origin, as their security tokens say.
+pub fn reaches(scope: &PinScope<'_, '_>, of: u32) -> bool {
+    let here = scope.get_current_context().get_security_token(scope);
+    let there = Local::new(scope, &realms(scope).contexts[of as usize]);
+    let there = there.get_security_token(scope);
+    here.strict_equals(there)
+}
+
+/// Run `body` in the realm that answers for `object`.
+pub fn in_owner<'s, 'i, R>(
+    scope: &mut PinScope<'s, 'i>,
+    object: Local<'s, v8::Object>,
+    body: impl FnOnce(&mut PinScope<'s, 'i>) -> R,
+) -> R {
+    match owner(scope, object) {
+        Some(of) => in_realm(scope, of, body),
+        None => body(scope),
+    }
+}
+
+// The callbacks a window's members and a window's objects are registered
+// with. Each answers in the realm of what it was asked of, so that a
+// same-origin frame reading `parent.document` reads the parent's, and
+// `frame.contentWindow.setTimeout` sets the frame's timer. Each takes the
+// callback it wraps and gives one to register in its place.
+
+/// A method, asked of its receiver.
+pub fn called<F>(callback: F) -> impl for<'s, 'i> Fn(&mut PinScope<'s, 'i>, Args<'s>, Rv<'s>) + Copy
+where
+    F: Copy + for<'s, 'i> Fn(&mut PinScope<'s, 'i>, Args<'s>, Rv<'s>),
+{
+    move |scope, args, rv| in_owner(scope, args.this(), |scope| callback(scope, args, rv))
+}
+
+/// An accessor's getter.
+pub fn read<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    PropArgs<'s>,
+    ReturnValue<'r, Value>,
+) + Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            PropArgs<'s>,
+            ReturnValue<'r, Value>,
+        ),
+{
+    move |scope, name, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, args, rv)
+        })
+    }
+}
+
+/// An accessor's setter.
+pub fn written<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    Local<'s, Value>,
+    PropArgs<'s>,
+    ReturnValue<'r, ()>,
+) + Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            Local<'s, Value>,
+            PropArgs<'s>,
+            ReturnValue<'r, ()>,
+        ),
+{
+    move |scope, name, value, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, value, args, rv)
+        })
+    }
+}
+
+/// A property handler's getter, by name.
+pub fn asked<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    PropArgs<'s>,
+    ReturnValue<'r, Value>,
+) -> v8::Intercepted
++ Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            PropArgs<'s>,
+            ReturnValue<'r, Value>,
+        ) -> v8::Intercepted,
+{
+    move |scope, name, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, args, rv)
+        })
+    }
+}
+
+/// A property handler's setter, by name.
+pub fn given<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    Local<'s, Value>,
+    PropArgs<'s>,
+    ReturnValue<'r, v8::Boolean>,
+) -> v8::Intercepted
++ Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            Local<'s, Value>,
+            PropArgs<'s>,
+            ReturnValue<'r, v8::Boolean>,
+        ) -> v8::Intercepted,
+{
+    move |scope, name, value, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, value, args, rv)
+        })
+    }
+}
+
+/// A property handler's deleter.
+pub fn removed<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    PropArgs<'s>,
+    ReturnValue<'r, v8::Boolean>,
+) -> v8::Intercepted
++ Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            PropArgs<'s>,
+            ReturnValue<'r, v8::Boolean>,
+        ) -> v8::Intercepted,
+{
+    move |scope, name, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, args, rv)
+        })
+    }
+}
+
+/// A property handler's enumerator, of names or of indices.
+pub fn named<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(&mut PinScope<'s, 'i>, PropArgs<'s>, ReturnValue<'r, v8::Array>) + Copy
+where
+    F: Copy + for<'s, 'i, 'r> Fn(&mut PinScope<'s, 'i>, PropArgs<'s>, ReturnValue<'r, v8::Array>),
+{
+    move |scope, args, rv| in_owner(scope, args.holder(), |scope| callback(scope, args, rv))
+}
+
+/// A property handler's getter, by index.
+pub fn item<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    u32,
+    PropArgs<'s>,
+    ReturnValue<'r, Value>,
+) -> v8::Intercepted
++ Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            u32,
+            PropArgs<'s>,
+            ReturnValue<'r, Value>,
+        ) -> v8::Intercepted,
+{
+    move |scope, index, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, index, args, rv)
+        })
+    }
+}
+
+/// Whether a wrapper's thing belongs to another realm than the one being
+/// acted on. A node or an event from another frame is not an argument a
+/// native takes: its key is of another document.
+pub fn foreign(scope: &PinScope<'_, '_>, tag: u32) -> bool {
+    realm_of(tag) != realm(scope)
+}
+
+/// Install what the native functions read, once per isolate.
+pub fn install(scope: &mut PinScope<'_, '_, ()>) {
+    scope.set_slot(Slot::default());
+}
+
+/// A realm's world, by id.
+pub fn world_in<'s>(scope: &'s PinScope<'s, '_>, realm: u32) -> Ref<'s, World> {
+    realms(scope).worlds[realm as usize].borrow()
+}
+
+/// A realm's world, by id, to change.
+pub fn world_in_mut<'s>(scope: &'s PinScope<'s, '_>, realm: u32) -> RefMut<'s, World> {
+    realms(scope).worlds[realm as usize].borrow_mut()
+}
+
+fn realms<'s>(scope: &'s PinScope<'s, '_>) -> &'s Slot {
+    scope.get_slot::<Slot>().expect("the realms")
+}
 
 /// The exception is already on its way to JavaScript.
 #[derive(Debug)]
@@ -45,20 +382,14 @@ pub type PropArgs<'s> = PropertyCallbackArguments<'s>;
 /// What a native function answers with.
 pub type Rv<'s> = ReturnValue<'s, Value>;
 
-/// Borrow the world.
-pub fn world<'a>(scope: &'a PinScope<'_, '_, ()>) -> Ref<'a, World> {
-    scope
-        .get_slot::<Slot>()
-        .expect("the realm's world")
-        .borrow()
+/// Borrow the world being acted on.
+pub fn world<'a>(scope: &'a PinScope<'a, '_>) -> Ref<'a, World> {
+    world_in(scope, realm(scope))
 }
 
-/// Borrow the world, to change it.
-pub fn world_mut<'a>(scope: &'a PinScope<'_, '_, ()>) -> RefMut<'a, World> {
-    scope
-        .get_slot::<Slot>()
-        .expect("the realm's world")
-        .borrow_mut()
+/// Borrow the world being acted on, to change it.
+pub fn world_mut<'a>(scope: &'a PinScope<'a, '_>) -> RefMut<'a, World> {
+    world_in_mut(scope, realm(scope))
 }
 
 /// Throw a `TypeError`.
@@ -218,13 +549,18 @@ where
     object
 }
 
-/// The window, as JavaScript sees it.
+/// The window of the realm being acted on, as JavaScript sees it.
 pub fn window<'s>(scope: &PinScope<'s, '_>) -> Local<'s, v8::Object> {
-    scope.get_current_context().global(scope)
+    window_in(scope, realm(scope))
+}
+
+/// The window of the realm `realm`, whichever realm's script is running.
+pub fn window_in<'s>(scope: &PinScope<'s, '_>, realm: u32) -> Local<'s, v8::Object> {
+    realms(scope).window(scope, realm)
 }
 
 /// The prototype of `interface`.
-pub fn prototype(scope: &PinScope<'_, '_, ()>, interface: Interface) -> Option<Global<v8::Object>> {
+pub fn prototype(scope: &PinScope<'_, '_>, interface: Interface) -> Option<Global<v8::Object>> {
     world(scope)
         .interfaces()
         .map(|set| set.prototype(interface))
@@ -235,7 +571,7 @@ pub fn prototype(scope: &PinScope<'_, '_, ()>, interface: Interface) -> Option<G
 /// Store what a wrapper wraps.
 pub fn store(
     wrapper: Local<'_, v8::Object>,
-    scope: &PinScope<'_, '_, ()>,
+    scope: &PinScope<'_, '_>,
     tag: u32,
     key: NodeKey,
 ) -> bool {
@@ -245,6 +581,8 @@ pub fn store(
         1,
         v8::Integer::new_from_unsigned(scope, key.generation).cast(),
     );
+    // The tag says the kind, and above it the realm the thing is of.
+    let tag = tagged(scope, tag);
     let tag = wrapper.set_internal_field(2, v8::Integer::new_from_unsigned(scope, tag).cast());
     index && generation && tag
 }
@@ -270,14 +608,14 @@ pub fn load(wrapper: Local<'_, v8::Object>, scope: &PinScope<'_, '_>) -> Option<
     ))
 }
 
-fn alive(scope: &PinScope<'_, '_, ()>, key: NodeKey) -> bool {
-    world(scope).with_document(|document| document.contains(key))
+fn alive(scope: &PinScope<'_, '_>, realm: u32, key: NodeKey) -> bool {
+    world_in(scope, realm).with_document(|document| document.contains(key))
 }
 
-/// The node a wrapper wraps, if the document still has it.
+/// The node a wrapper wraps, if its document still has it.
 pub fn node_of(scope: &PinScope<'_, '_>, wrapper: Local<'_, v8::Object>) -> Option<NodeKey> {
     let (tag, key) = load(wrapper, scope)?;
-    (tag == NODE && alive(scope, key)).then_some(key)
+    (kind_of(tag) == NODE && alive(scope, realm_of(tag), key)).then_some(key)
 }
 
 /// What a wrapper of any kind wraps, if what it wraps is still there.
@@ -289,10 +627,11 @@ pub fn tagged_of(scope: &PinScope<'_, '_>, wrapper: Local<'_, v8::Object>) -> Op
 /// Whether what a wrapper wraps still exists: the event, the platform
 /// object, or the node.
 fn live(scope: &PinScope<'_, '_>, (tag, key): Tagged) -> bool {
-    match tag {
-        EVENT => world(scope).event(key).is_some(),
-        PLATFORM => world(scope).platform_objects.get(key).is_some(),
-        NODE => alive(scope, key),
+    let realm = realm_of(tag);
+    match kind_of(tag) {
+        EVENT => world_in(scope, realm).event(key).is_some(),
+        PLATFORM => world_in(scope, realm).platform_objects.get(key).is_some(),
+        NODE => alive(scope, realm, key),
         _ => false,
     }
 }
@@ -332,12 +671,6 @@ pub fn holder_element(
 /// What the method was called on, of any wrapper kind.
 pub fn this_tagged<'s>(scope: &PinScope<'s, '_>, args: &Args<'s>) -> Result<Tagged, Thrown> {
     tagged_of(scope, args.this()).ok_or_else(|| illegal(scope))
-}
-
-/// Where events go: the node the method was called on, or else the window,
-/// which is where `addEventListener` lands when called bare.
-pub fn this_target<'s>(scope: &PinScope<'s, '_>, args: &Args<'s>) -> Result<Target, Thrown> {
-    Ok(node_of(scope, args.this()).map_or(Target::Window, Target::Node))
 }
 
 // ---- Arguments ----
@@ -434,6 +767,111 @@ pub fn boolean_arg<'s>(
     Ok(value.boolean_value(scope))
 }
 
+/// A listener as `addEventListener` was given it.
+#[derive(Clone)]
+pub struct Callback {
+    /// What is called: the function, or for an object a function that
+    /// calls its `handleEvent`.
+    pub callback: Global<Function>,
+    /// The function, or the object, the script gave: what says a listener
+    /// is the same one as another.
+    pub original: Global<Value>,
+}
+
+/// A listener, which a script may give as a function or as an object with
+/// `handleEvent`. `None` for `null` or `undefined`. What is neither is
+/// refused, as the DOM Standard words it for argument `position` of an
+/// operation.
+pub fn listener(
+    scope: &mut PinScope<'_, '_>,
+    value: Local<'_, Value>,
+    operation: &str,
+    interface: &str,
+    position: usize,
+) -> Result<Option<Callback>, Thrown> {
+    if value.is_null_or_undefined() {
+        return Ok(None);
+    }
+    let original = Global::new(scope, value);
+    if value.is_function() {
+        let function = value.to_object(scope).ok_or(Thrown)?.cast::<Function>();
+        return Ok(Some(Callback {
+            callback: Global::new(scope, function),
+            original,
+        }));
+    }
+    let Some(listener) = object_of(scope, value) else {
+        return Err(throw(
+            scope,
+            format!(
+                "Failed to execute '{operation}' on '{interface}': parameter {position} is not of type 'EventListener'."
+            ),
+        ));
+    };
+    // `handleEvent` is looked up each time the listener is called, as a
+    // browser looks it up.
+    let callback = Function::builder(call_handle_event)
+        .data(listener.cast())
+        .build(scope)
+        .ok_or(Thrown)?;
+    Ok(Some(Callback {
+        callback: Global::new(scope, callback),
+        original,
+    }))
+}
+
+/// Call the `handleEvent` of the listener object a callback carries.
+fn call_handle_event<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    let listener: Local<'s, v8::Object> = args.data().cast();
+    let handle = listener
+        .get(scope, name(scope, "handleEvent").cast())
+        .filter(|handle| handle.is_function());
+    let Some(handle) = handle else {
+        throw(
+            scope,
+            "Failed to execute 'handleEvent' on 'EventListener': The listener has no 'handleEvent'.",
+        );
+        return;
+    };
+    if let Some(value) = handle
+        .cast::<Function>()
+        .call(scope, listener.cast(), &[args.get(0)])
+    {
+        rv.set(value);
+    }
+}
+
+/// An `on*` handler as it was given: a function. `None` for `null` or
+/// `undefined`, which clears it. Anything else is refused, as HTML words
+/// it for a property.
+pub fn handler(
+    scope: &mut PinScope<'_, '_>,
+    value: Local<'_, Value>,
+    property: &str,
+    interface: &str,
+) -> Result<Option<Global<Function>>, Thrown> {
+    if value.is_null_or_undefined() {
+        return Ok(None);
+    }
+    if !value.is_function() {
+        return Err(throw(
+            scope,
+            format!(
+                "Failed to set the '{property}' property on '{interface}': The provided value is not of type 'Function'."
+            ),
+        ));
+    }
+    Ok(Some(Global::new(
+        scope,
+        value.to_object(scope).ok_or(Thrown)?.cast::<Function>(),
+    )))
+}
+
+/// A kept handle as a kept value, to compare it with another.
+pub fn widen(scope: &PinScope<'_, '_>, kept: &Global<Function>) -> Global<Value> {
+    Global::new(scope, local(scope, kept).cast::<Value>())
+}
+
 /// The function at `index`. `None` for a missing, `null` or `undefined`.
 pub fn optional_function_arg<'s>(
     scope: &PinScope<'s, '_>,
@@ -452,58 +890,6 @@ pub fn optional_function_arg<'s>(
     }
     let function = value.to_object(scope).ok_or(Thrown)?.cast::<v8::Function>();
     Ok(Some(Global::new(scope, function)))
-}
-
-/// A function, or an object whose `handleEvent` is one, as listeners may
-/// be either. An object comes back bound to itself. `None` for a missing,
-/// `null` or `undefined` argument.
-pub fn optional_listener_arg<'s>(
-    scope: &mut PinScope<'s, '_>,
-    args: &Args<'s>,
-    index: i32,
-) -> Result<Option<Global<v8::Function>>, Thrown> {
-    listener_value(scope, args.get(index))
-}
-
-/// A function, or an object whose `handleEvent` is one, as listeners may be
-/// either. An object comes back bound to itself. `None` for `null` or
-/// `undefined`.
-pub fn listener_value<'s>(
-    scope: &mut PinScope<'s, '_>,
-    value: Local<'_, Value>,
-) -> Result<Option<Global<v8::Function>>, Thrown> {
-    if value.is_null_or_undefined() {
-        return Ok(None);
-    }
-    if value.is_function() {
-        let function = value.to_object(scope).ok_or(Thrown)?.cast::<v8::Function>();
-        return Ok(Some(Global::new(scope, function)));
-    }
-    let listener =
-        object_of(scope, value).ok_or_else(|| throw(scope, "the listener is not a function"))?;
-    let handle = listener
-        .get(scope, name(scope, "handleEvent").cast())
-        .ok_or(Thrown)?;
-    if !handle.is_function() {
-        return Err(throw(scope, "the listener has no handleEvent"));
-    }
-    let handle = handle
-        .to_object(scope)
-        .ok_or(Thrown)?
-        .cast::<v8::Function>();
-    let bind = handle
-        .get(scope, name(scope, "bind").cast())
-        .ok_or(Thrown)?
-        .to_object(scope)
-        .ok_or(Thrown)?
-        .cast::<v8::Function>();
-    let bound = bind
-        .call(scope, handle.cast(), &[listener.cast()])
-        .ok_or(Thrown)?;
-    Ok(Some(Global::new(
-        scope,
-        bound.to_object(scope).ok_or(Thrown)?.cast::<v8::Function>(),
-    )))
 }
 
 /// A flag of an event-listener options argument, which may be a boolean
@@ -570,8 +956,8 @@ pub fn event_arg<'s>(
     let value = args.get(index);
     if let Some(wrapper) = object_of(scope, value)
         && let Some((tag, key)) = load(wrapper, scope)
-        && tag == EVENT
-        && world(scope).event(key).is_some()
+        && kind_of(tag) == EVENT
+        && world_in(scope, realm_of(tag)).event(key).is_some()
     {
         return Ok(key);
     }
@@ -591,6 +977,16 @@ pub fn wrap_node<'s>(scope: &mut PinScope<'s, '_>, key: NodeKey) -> Option<Local
     wrap(scope, NODE, key, interface)
 }
 
+/// The JavaScript object for the node `key` of the realm `realm`, making
+/// one the first time: what `contentDocument` hands over.
+pub fn wrap_node_in<'s>(
+    scope: &mut PinScope<'s, '_>,
+    realm: u32,
+    key: NodeKey,
+) -> Option<Local<'s, v8::Object>> {
+    in_realm(scope, realm, |scope| wrap_node(scope, key))
+}
+
 /// The JavaScript object for the event `key`, making one the first time.
 pub fn wrap_event<'s>(scope: &mut PinScope<'s, '_>, key: NodeKey) -> Option<Local<'s, v8::Object>> {
     let interface = world(scope).event_interface(key);
@@ -603,22 +999,18 @@ fn wrap<'s>(
     key: NodeKey,
     interface: Interface,
 ) -> Option<Local<'s, v8::Object>> {
+    let tag = tagged(scope, tag);
     if let Some(wrapper) = WrapperTable::<Tagged>::get(scope, (tag, key)) {
         return Some(wrapper);
     }
-    let (template, prototype) = {
+    let template = {
         let world = world(scope);
         let set = world.interfaces()?;
-        (set.instance(interface), set.prototype(interface))
+        set.instance(interface)
     };
     let wrapper = instance(scope, &template)?;
     if !store(wrapper, scope, tag, key) {
         return None;
-    }
-    if tag == EVENT {
-        // Events are made from the plain template, so their prototype is
-        // set by hand.
-        wrapper.set_prototype(scope, local(scope, &prototype).cast())?;
     }
     WrapperTable::<Tagged>::track(scope, (tag, key), wrapper);
     Some(wrapper)

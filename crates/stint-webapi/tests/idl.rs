@@ -95,8 +95,9 @@ fn described() -> String {
                 .parent
                 .map_or("null".to_owned(), |parent| format!("\"{parent}\""));
             format!(
-                "{{\"name\":\"{}\",\"parent\":{parent},\"members\":[{}]}}",
+                "{{\"name\":\"{}\",\"parent\":{parent},\"exposed\":{:?},\"members\":[{}]}}",
                 info.name,
+                info.exposed,
                 members(info)
             )
         })
@@ -113,7 +114,9 @@ fn audit() -> String {
             const report = [];
             const check = (ok, what) => {{ if (!ok) report.push(what); }};
             const interfaces = [{described}];
+            // Only what the IDL exposes to a window is on a window's global.
             for (const info of interfaces) {{
+                if (info.exposed.length && !info.exposed.includes('*') && !info.exposed.includes('Window')) continue;
                 const ctor = globalThis[info.name];
                 check(typeof ctor === 'function', info.name + ' is not a constructor');
                 check(ctor.name === info.name, info.name + '.name is ' + ctor.name);
@@ -124,20 +127,24 @@ fn audit() -> String {
                 check(proto[Symbol.toStringTag] === info.name, info.name + ' has the wrong toStringTag');
                 const documented = new Set(['constructor']);
                 // Written in `web.js`, not bound from the IDL.
-                if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot']) documented.add(own);
+                if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot', 'animate', 'getAnimations']) documented.add(own);
                 // Script-installed document and hyperlink APIs, outside the generated IDL.
                 if (info.name === 'Document') {{
                     documented.add('createRange');
                     check(typeof proto.createRange === 'function', 'missing createRange');
                 }}
                 if (info.name === 'HTMLElement') {{
-                    for (const part of ['protocol','host','hostname','port','pathname','search','hash','origin','username','password','content']) {{
+                    for (const part of ['protocol','host','hostname','port','pathname','search','hash','origin','username','password','content','files']) {{
                         documented.add(part);
                         check(typeof Object.getOwnPropertyDescriptor(proto,part)?.get === 'function', 'missing getter for ' + part);
                     }}
                 }}
-                if (info.name === 'HTMLElement') for (const own of ['open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
+                if (info.name === 'HTMLElement') for (const own of ['getContext', 'toDataURL', 'toBlob', 'open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
                 if (info.name === 'URL') documented.add('searchParams');
+                // A constant is on every interface that inherits it, as Web IDL says: on the prototype and on the constructor.
+                for (let above = interfaces.find(other => other.name === info.parent); above;
+                     above = interfaces.find(other => other.name === above.parent))
+                    for (const member of above.members) if (member.kind === 'constant') {{ documented.add(member.name); onTheConstructor.add(member.name); }}
                 for (const member of info.members) {{
                     if (member.kind === 'constructor') {{
                         check(ctor.length === member.length, info.name + ' takes ' + ctor.length + ' arguments to construct, not ' + member.length);
@@ -213,7 +220,8 @@ fn audit() -> String {
                 for (const own of Object.getOwnPropertyNames(ctor)) {{
                     check(onTheConstructor.has(own), info.name + '.' + own + ' is not in the IDL');
                 }}
-                if (!info.members.some(member => member.kind === 'constructor')) {{
+                // `web.js` gives `EventTarget` a constructor, for the targets a script makes.
+                if (info.name !== 'EventTarget' && !info.members.some(member => member.kind === 'constructor')) {{
                     let threw = '';
                     try {{ new ctor(); }} catch (e) {{ threw = e.name + ': ' + e.message; }}
                     check(threw === 'TypeError: Illegal constructor', info.name + ' constructs though the IDL gives it no constructor: ' + (threw === '' ? 'nothing was thrown' : threw));
@@ -437,7 +445,7 @@ fn accessors_are_where_a_browser_has_them() {
                 return JSON.stringify(out);
             })()"#
         ),
-        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
+        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
     );
 }
 
@@ -687,6 +695,57 @@ fn url_parses_and_says_whether_it_can() {
 }
 
 #[test]
+fn a_blob_is_kept_under_a_url_the_page_made() {
+    let mut page = Page::new("");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const caught = f => { try { const v = f(); return 'nothing was thrown: ' + v; } catch (e) { return e.name + ': ' + e.message; } };
+                const under = 'blob:http://example.test/';
+                const key = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+                const fresh = url => url.startsWith(under) && key.test(url.slice(under.length));
+                const blob = new Blob(['hi'], {type: 'TEXT/PLAIN'});
+                const url = URL.createObjectURL(blob);
+                const again = URL.createObjectURL(blob);
+                const parsed = new URL(url);
+                const own = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+                return JSON.stringify([
+                    // The page's origin, and a UUID that no other URL has.
+                    fresh(url), fresh(again) && again !== url,
+                    // A URL of its own, whose path is opaque.
+                    parsed.href === url, parsed.origin, parsed.protocol, parsed.host, parsed.pathname === url.slice('blob:'.length),
+                    parsed.search, parsed.hash,
+                    // A `File` is a `Blob`, and so is a class a script derives from one.
+                    fresh(URL.createObjectURL(new File(['x'], 'f.txt'))),
+                    fresh(URL.createObjectURL(new (class extends Blob {})(['y']))),
+                    // Too few arguments is one complaint...
+                    caught(() => URL.createObjectURL()),
+                    // ...and what is not a `Blob` is another: browsers overload this for a `MediaSource`.
+                    caught(() => URL.createObjectURL(undefined)),
+                    caught(() => URL.createObjectURL(null)),
+                    caught(() => URL.createObjectURL('x')),
+                    caught(() => URL.createObjectURL({})),
+                    caught(() => URL.createObjectURL(document)),
+                    caught(() => URL.createObjectURL(new Uint8Array(3))),
+                    caught(() => URL.createObjectURL(blob.text)),
+                    caught(() => URL.createObjectURL({get size() { return 1; }, get type() { return ''; }})),
+                    // An ordinary static, whatever it is called on.
+                    URL.createObjectURL.name, URL.createObjectURL.length, typeof url,
+                    own.writable, own.enumerable, own.configurable,
+                    fresh(URL.createObjectURL.call({}, blob)),
+                    (() => { const apart = URL.createObjectURL; return fresh(apart(blob)); })(),
+                    // Revoking is by the whole string that was made: it says nothing, and repeats quietly.
+                    String(URL.revokeObjectURL(url)), String(URL.revokeObjectURL(url)), String(URL.revokeObjectURL(under + 'never')),
+                    URL.revokeObjectURL.name, URL.revokeObjectURL.length,
+                    Object.getOwnPropertyNames(URL).sort().join(),
+                ]);
+            })()"#
+        ),
+        r#"[true,true,true,"http://example.test","blob:","",true,"","",true,true,"TypeError: Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","createObjectURL",1,"string",true,false,true,true,true,"undefined","undefined","undefined","revokeObjectURL",1,"canParse,createObjectURL,length,name,parse,prototype,revokeObjectURL"]"#
+    );
+}
+
+#[test]
 fn a_url_is_refused_as_a_browser_refuses_it() {
     let mut page = Page::new("");
     for (source, expected) in [
@@ -904,7 +963,7 @@ fn a_document_call_is_refused_as_a_browser_refuses_it() {
         ),
         (
             "document.createEvent('nope')",
-            "TypeError: NotSupportedError: unknown event interface",
+            "NotSupportedError: Failed to execute 'createEvent' on 'Document': The provided event type ('nope') does not exist.",
         ),
         ("Document.prototype.title", "TypeError: Illegal invocation"),
         (
@@ -1209,16 +1268,14 @@ fn a_style_holds_the_declarations() {
             })()"#
         ),
         concat!(
-            "[",
-            r#"["[object CSSStyleDeclaration]",true,true,2,"color","margin-top","","color","margin-top","","red","1px","1px","important","",""],"#,
-            r#"[null,"green",null,"1px","","color: green; margin-left: 2px !important;"],"#,
-            r#"["nothing was thrown: undefined","nothing was thrown: undefined",2],"#,
-            r#"["blue","blue","green","color: green; margin-left: 2px !important; background-color: blue;","color,marginLeft,backgroundColor"],"#,
-            r#"[true,true,"color: green; background-color: blue;",2],"#,
-            r#""TypeError: Illegal invocation","#,
-            r#"[1,2,"get style"],"#,
-            r#"["top: 1px",1,"1px","top: 1px;","top"]"#,
-            "]"
+            r#"[["[object CSSStyleDeclaration]",true,true,2,"color","margin-top","","colo"#,
+            r#"r","margin-top","","red","1px","1px","important","",""],[null,"green",null"#,
+            r#","1px","","color: green; margin-left: 2px !important;"],["nothing was thro"#,
+            r#"wn: undefined","nothing was thrown: undefined",2],["blue","blue","green",""#,
+            r#"color: green; margin-left: 2px !important; background-color: blue;","color"#,
+            r#",marginLeft,backgroundColor"],[true,true,"color: green; background-color: "#,
+            r#"blue;",2],"TypeError: Illegal invocation",[1,2,"get style"],["top: 1px",1,"#,
+            r#""1px","top: 1px;","top"]]"#,
         )
     );
 }
@@ -1287,5 +1344,198 @@ fn editing_style_preserves_embedded_semicolons_case_and_priority() {
     assert_eq!(
         result,
         r#"["url('data:image/png;base64,AAAA')","blue","MiXeD","'a;b'",5]"#
+    );
+}
+#[test]
+fn an_event_is_made_and_dispatched_as_the_dom_standard_says() {
+    let mut page = Page::new("");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const caught = f => { try { const v = f(); return 'nothing was thrown: ' + v; } catch (e) { return e.name + ': ' + e.message; } };
+                const out = [];
+                const e = new Event('x');
+                out.push([Object.prototype.toString.call(e), e instanceof Event, e instanceof EventTarget, e instanceof Object, Event.prototype[Symbol.toStringTag], Object.getPrototypeOf(Event.prototype) === Object.prototype]);
+                out.push([e.type, e.bubbles, e.cancelable, e.composed, e.isTrusted, e.defaultPrevented, e.eventPhase, e.returnValue, e.cancelBubble, e.target, e.currentTarget, typeof e.timeStamp]);
+                out.push([new Event(5).type, new Event('y', {bubbles: 1, cancelable: 'yes', composed: true}).bubbles, new Event('y', {composed: true}).composed, new Event('y', null).bubbles, new Event('y', {composed: true}).composedPath().length]);
+                out.push([Event.length, CustomEvent.length, UIEvent.length, MouseEvent.length, KeyboardEvent.length, Event.name, Object.getOwnPropertyDescriptor(Event.prototype, 'constructor').value === Event]);
+                out.push([Event.NONE, Event.CAPTURING_PHASE, Event.AT_TARGET, Event.BUBBLING_PHASE, MouseEvent.NONE, UIEvent.BUBBLING_PHASE, CustomEvent.prototype.AT_TARGET, KeyboardEvent.prototype.CAPTURING_PHASE, Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'NONE').writable, Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'NONE').enumerable]);
+                const type = Object.getOwnPropertyDescriptor(Event.prototype, 'type'), returnValue = Object.getOwnPropertyDescriptor(Event.prototype, 'returnValue');
+                out.push([type.get.name, type.get.length, type.set, type.enumerable, type.configurable, returnValue.get.name, returnValue.set.name, returnValue.set.length, Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted').set === undefined]);
+                out.push(Object.getOwnPropertyNames(Event.prototype).join());
+                for (const call of [() => Event('x'), () => new Event(), () => new Event('x', 5), () => new Event('x', 'y'), () => Event.prototype.preventDefault.call({}), () => Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted').get.call({}), () => MouseEvent.prototype.stopPropagation.call(new Event('x')), () => Event.prototype.stopPropagation.call(new UIEvent('u')), () => new CustomEvent('c', false)]) out.push(caught(call));
+                const outer = document.createElement('div'), inner = document.createElement('p');
+                outer.appendChild(inner); document.body.appendChild(outer);
+                const name = t => t === inner ? 'inner' : t === outer ? 'outer' : t === document.body ? 'body' : t === document.documentElement ? 'html' : t === document ? 'document' : t === window ? 'window' : '?';
+                const seen = [];
+                outer.addEventListener('go', ev => seen.push(['capture', ev.eventPhase, ev.target === inner, ev.currentTarget === outer, ev.composedPath().map(name).join(' ')]), true);
+                inner.addEventListener('go', function (ev) { seen.push(['target', this === inner, ev.eventPhase, ev.composedPath().length, ev.composedPath()[0] === inner, name(ev.composedPath().at(-1)), name(ev.composedPath().at(-2))]); ev.stopPropagation(); seen.push([ev.cancelBubble]); ev.cancelBubble = false; seen.push([ev.cancelBubble]); });
+                inner.addEventListener('go', ev => seen.push(['second', ev.eventPhase]));
+                outer.addEventListener('go', ev => seen.push(['bubble']));
+                const ev = new Event('go', {bubbles: true, cancelable: true});
+                out.push([inner.dispatchEvent(ev), ev.eventPhase, ev.composedPath().length, ev.target === inner, ev.currentTarget, ev.isTrusted, seen.map(s => s.join(' ')).join(' | ')]);
+                const quick = new Event('q'); const order = [];
+                inner.addEventListener('q', () => order.push(1)); inner.addEventListener('q', ev => { order.push(2); ev.stopImmediatePropagation(); }); inner.addEventListener('q', () => order.push(3));
+                outer.addEventListener('q', () => order.push('outer'));
+                inner.dispatchEvent(new Event('q', {bubbles: true})); out.push(order.join());
+                const made = document.createEvent('Event');
+                const unready = caught(() => inner.dispatchEvent(made));
+                made.initEvent('late', true, true);
+                out.push([unready, made.type, made.bubbles, made.cancelable, made.isTrusted, inner.dispatchEvent(made), made.target === inner, made instanceof Event]);
+                out.push([document.createEvent('MouseEvents') instanceof MouseEvent, document.createEvent('Events') instanceof Event, caught(() => document.createEvent('MousseEvents'))]);
+                const again = new Event('x'); let inside = '';
+                inner.addEventListener('x', () => { inside = caught(() => inner.dispatchEvent(again)); });
+                inner.dispatchEvent(again); out.push(inside);
+                out.push([caught(() => inner.dispatchEvent()), caught(() => inner.dispatchEvent({})), inner.dispatchEvent(new UIEvent('u'))]);
+                let click = null; inner.addEventListener('click', ev => { click = [ev.isTrusted, ev instanceof MouseEvent, ev.bubbles, ev.cancelable, ev.composed, ev.view === window, ev.target === inner]; });
+                inner.click(); out.push(click);
+                return JSON.stringify(out);
+            })()"#
+        ),
+                concat!(
+            r#"[["[object Event]",true,false,true,"Event",true],["x",false,false,false,fa"#,
+            r#"lse,false,0,true,false,null,null,"number"],["5",true,true,false,0],[1,1,1,"#,
+            r#"1,1,"Event",true],[0,1,2,3,0,3,2,1,false,false],["get type",0,null,false,t"#,
+            r#"rue,"get returnValue","set returnValue",1,true],"composedPath,stopPropagat"#,
+            r#"ion,stopImmediatePropagation,preventDefault,initEvent,constructor,type,tar"#,
+            r#"get,srcElement,currentTarget,eventPhase,bubbles,cancelable,returnValue,def"#,
+            r#"aultPrevented,cancelBubble,composed,isTrusted,timeStamp,NONE,CAPTURING_PHA"#,
+            r#"SE,AT_TARGET,BUBBLING_PHASE","TypeError: Failed to construct 'Event': Plea"#,
+            r#"se use the 'new' operator, this DOM object constructor cannot be called as"#,
+            r#" a function.","TypeError: Failed to construct 'Event': 1 argument required"#,
+            r#", but only 0 present.","TypeError: Failed to construct 'Event': The provid"#,
+            r#"ed value is not of type 'EventInit'.","TypeError: Failed to construct 'Eve"#,
+            r#"nt': The provided value is not of type 'EventInit'.","TypeError: Illegal i"#,
+            r#"nvocation","TypeError: Illegal invocation","nothing was thrown: undefined""#,
+            r#","nothing was thrown: undefined","TypeError: Failed to construct 'CustomEv"#,
+            r#"ent': The provided value is not of type 'CustomEventInit'.",[true,0,0,true"#,
+            r#",null,false,"capture 1 true true inner outer body html document window | t"#,
+            r#"arget true 2 6 true window document | true | true | second 2"],"1,2",["Inv"#,
+            r#"alidStateError: Failed to execute 'dispatchEvent' on 'HTMLElement': The ev"#,
+            r#"ent is already being dispatched.","late",true,true,false,true,true,true],["#,
+            r#"true,true,"NotSupportedError: Failed to execute 'createEvent' on 'Document"#,
+            r#"': The provided event type ('MousseEvents') does not exist."],"InvalidStat"#,
+            r#"eError: Failed to execute 'dispatchEvent' on 'HTMLElement': The event is a"#,
+            r#"lready being dispatched.",["TypeError: Failed to execute 'dispatchEvent' o"#,
+            r#"n 'EventTarget': 1 argument required, but only 0 present.","TypeError: Fai"#,
+            r#"led to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of typ"#,
+            r#"e 'Event'.",true],[false,true,true,true,true,true,true]]"#,
+        )
+    );
+}
+
+#[test]
+fn a_listener_is_what_the_script_registered() {
+    let mut page = Page::new("");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const caught = f => { try { const v = f(); return 'nothing was thrown: ' + v; } catch (e) { return e.name + ': ' + e.message; } };
+                const out = [];
+                const el = document.createElement('p'); document.body.appendChild(el);
+                let calls = 0;
+                const listener = {handleEvent() { calls++; }};
+                el.addEventListener('o', listener); el.addEventListener('o', listener); el.addEventListener('o', listener, {capture: false});
+                el.dispatchEvent(new Event('o')); out.push(calls);
+                listener.handleEvent = function () { calls += 10; };
+                el.dispatchEvent(new Event('o')); out.push(calls);
+                let both = '';
+                const fn = () => { both += 'f'; };
+                el.addEventListener('f', fn); el.addEventListener('f', fn, true);
+                el.dispatchEvent(new Event('f')); out.push(both);
+                el.removeEventListener('f', fn, {capture: false}); el.dispatchEvent(new Event('f')); out.push(both);
+                el.removeEventListener('f', fn, true); el.dispatchEvent(new Event('f')); out.push(both);
+                el.removeEventListener('o', listener); calls = 0; el.dispatchEvent(new Event('o')); out.push(calls);
+                el.addEventListener('h', {});
+                out.push(caught(() => el.dispatchEvent(new Event('h'))));
+                out.push([caught(() => el.addEventListener('x', 5)), caught(() => el.addEventListener('x', null)), caught(() => el.addEventListener('x')), caught(() => el.removeEventListener('x', 'nope'))]);
+                const order = [];
+                document.body.addEventListener('c', () => order.push('body-capture'), true);
+                document.body.addEventListener('c', () => order.push('body-bubble'));
+                el.addEventListener('c', () => order.push('el-1'));
+                el.addEventListener('c', () => order.push('el-capture'), true);
+                el.addEventListener('c', () => order.push('el-2'));
+                el.addEventListener('c', () => order.push('el-once'), {once: true});
+                el.dispatchEvent(new Event('c', {bubbles: true})); out.push(order.join(' '));
+                order.length = 0; el.dispatchEvent(new Event('c')); out.push(order.join(' '));
+                const a = document.createElement('p'), b = document.createElement('p');
+                a.addEventListener('p', ev => ev.preventDefault(), {passive: true});
+                b.addEventListener('p', ev => ev.preventDefault());
+                const pa = new Event('p', {cancelable: true}), pb = new Event('p', {cancelable: true});
+                out.push([a.dispatchEvent(pa), pa.defaultPrevented, b.dispatchEvent(pb), pb.defaultPrevented]);
+                const controller = new AbortController(); let signalled = 0;
+                el.addEventListener('s', () => signalled++, {signal: controller.signal});
+                el.dispatchEvent(new Event('s')); controller.abort(); el.dispatchEvent(new Event('s')); out.push(signalled);
+                const gone = new AbortController(); gone.abort(); let never = 0;
+                el.addEventListener('s', () => never++, {signal: gone.signal}); el.dispatchEvent(new Event('s')); out.push(never);
+                const byHandler = new Event('click', {cancelable: true}), byProperty = new Event('click', {cancelable: true});
+                const c = document.createElement('p'); c.onclick = () => false; c.dispatchEvent(byHandler);
+                const d = document.createElement('p'); d.onclick = function (ev) { ev.returnValue = false; }; d.dispatchEvent(byProperty);
+                out.push([byHandler.defaultPrevented, byProperty.defaultPrevented]);
+                out.push([caught(() => { c.onclick = 5; }), typeof c.onclick, (c.onclick = null, typeof c.onclick), caught(() => { window.onload = 'x'; }), caught(() => { window.onnope = 5; })]);
+                document.body.innerHTML = '<p id="inline" onclick="window.said = event.type + (this.id === \'inline\')">x</p>';
+                document.getElementById('inline').dispatchEvent(new Event('click'));
+                out.push([window.said, typeof document.body.firstChild.onclick]);
+                const bus = new EventTarget(); let heard = 0; bus.addEventListener('t', () => heard++); bus.dispatchEvent(new Event('t'));
+                out.push([heard, bus instanceof EventTarget, caught(() => EventTarget.prototype.addEventListener.call({}, 't', () => {}))]);
+                return JSON.stringify(out);
+            })()"#
+        ),
+                concat!(
+            r#"[1,11,"ff","fff","fff",0,"nothing was thrown: true",["TypeError: Failed to"#,
+            r#" execute 'addEventListener' on 'EventTarget': parameter 2 is not of type '"#,
+            r#"EventListener'.","nothing was thrown: undefined","TypeError: Failed to exe"#,
+            r#"cute 'addEventListener' on 'EventTarget': 2 arguments required, but only 1"#,
+            r#" present.","TypeError: Failed to execute 'removeEventListener' on 'EventTa"#,
+            r#"rget': parameter 2 is not of type 'EventListener'."],"body-capture el-1 el"#,
+            r#"-capture el-2 el-once body-bubble","body-capture el-1 el-capture el-2",[tr"#,
+            r#"ue,false,false,true],1,0,[true,true],["TypeError: Failed to set the 'oncli"#,
+            r#"ck' property on 'HTMLElement': The provided value is not of type 'Function"#,
+            r#"'.","function","object","TypeError: Failed to set the 'onload' property on"#,
+            r#" 'Window': The provided value is not of type 'Function'.","nothing was thr"#,
+            r#"own: undefined"],["clicktrue","function"],[1,true,"TypeError: Illegal invo"#,
+            r#"cation"]]"#,
+        )
+    );
+}
+
+#[test]
+fn the_other_events_carry_what_they_were_given() {
+    let mut page = Page::new("");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const caught = f => { try { const v = f(); return 'nothing was thrown: ' + v; } catch (e) { return e.name + ': ' + e.message; } };
+                const out = [];
+                const custom = new CustomEvent('c', {detail: {a: 1}});
+                out.push([Object.prototype.toString.call(custom), custom instanceof CustomEvent, custom instanceof Event, new CustomEvent('c').detail, custom.detail.a, custom.type]);
+                out.push([Object.prototype.toString.call(new UIEvent('u')), new UIEvent('u').detail, new UIEvent('u', {detail: 3.7}).detail, new UIEvent('u').view, new UIEvent('u', {view: window}).view === window, new UIEvent('u').which]);
+                const mouse = new MouseEvent('m', {bubbles: true, screenX: 1.9, screenY: -2, clientX: 4, clientY: -2.5, button: 1, buttons: 7, ctrlKey: 1, metaKey: true, relatedTarget: document.body});
+                out.push([Object.prototype.toString.call(mouse), mouse instanceof MouseEvent, mouse instanceof UIEvent, mouse.x, mouse.y, mouse.screenX, mouse.screenY, mouse.clientX, mouse.clientY, mouse.offsetX, mouse.offsetY, mouse.pageX, mouse.pageY]);
+                out.push([mouse.ctrlKey, mouse.shiftKey, mouse.altKey, mouse.metaKey, mouse.button, mouse.buttons, mouse.which, mouse.relatedTarget === document.body, new MouseEvent('m').relatedTarget, new MouseEvent('m', {button: -1}).which, new MouseEvent('m').which]);
+                const key = new KeyboardEvent('keydown', {key: 'a', code: 'KeyA', keyCode: 65, location: 2, repeat: true, shiftKey: true, bubbles: true});
+                out.push([Object.prototype.toString.call(key), key instanceof KeyboardEvent, key instanceof UIEvent, key.key, key.code, key.keyCode, key.which, key.location, key.repeat, key.shiftKey, key.ctrlKey, key.isComposing, key.bubbles, new KeyboardEvent('k').key]);
+                out.push([caught(() => MouseEvent.prototype.ctrlKey), caught(() => Event.prototype.type), Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'clientX').get.name, Object.getOwnPropertyDescriptor(KeyboardEvent.prototype, 'key').get.name, Object.getOwnPropertyDescriptor(UIEvent.prototype, 'view').set, caught(() => new MouseEvent('m', 'nope'))]);
+                class Mine extends Event { extra = 1; }
+                const mine = new Mine('mine', {bubbles: true});
+                let got = null; const el = document.createElement('p'); el.addEventListener('mine', ev => { got = [ev instanceof Mine, ev instanceof Event, ev.type, ev.bubbles, ev.extra, Object.prototype.toString.call(ev)]; });
+                out.push([el.dispatchEvent(mine), got.join(), Object.getPrototypeOf(mine) === Mine.prototype]);
+                out.push([new MessageEvent('m', {data: 7}).data, new MessageEvent('m', {data: 7}) instanceof Event, new PointerEvent('p', {clientX: 3, ctrlKey: true}).clientX, new PointerEvent('p') instanceof MouseEvent, new WheelEvent('w').deltaX, new ProgressEvent('pe').lengthComputable]);
+                const fragment = new DocumentFragment();
+                fragment.appendChild(document.createElement('p'));
+                out.push([fragment instanceof DocumentFragment, fragment instanceof Node, fragment.childNodes.length, fragment.firstChild.tagName, Object.prototype.toString.call(fragment), new DocumentFragment().children.length, DocumentFragment.length]);
+                return JSON.stringify(out);
+            })()"#
+        ),
+                concat!(
+            r#"[["[object CustomEvent]",true,true,null,1,"c"],["[object UIEvent]",0,3,nul"#,
+            r#"l,true,0],["[object MouseEvent]",true,true,4,-2,1,-2,4,-2,4,-2,4,-2],[true"#,
+            r#",false,false,true,1,7,2,true,null,0,1],["[object KeyboardEvent]",true,true"#,
+            r#","a","KeyA",65,65,2,true,true,false,false,true,""],["TypeError: Illegal in"#,
+            r#"vocation","TypeError: Illegal invocation","get clientX","get key",null,"Ty"#,
+            r#"peError: Failed to construct 'MouseEvent': The provided value is not of ty"#,
+            r#"pe 'MouseEventInit'."],[true,"true,true,mine,true,1,[object Event]",true],"#,
+            r#"[7,true,3,true,0,false],[true,true,1,"P","[object DocumentFragment]",0,0]]"#,
+        )
     );
 }

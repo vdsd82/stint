@@ -51,6 +51,9 @@ pub struct Interface {
     /// An `interface mixin`, whose members go to the interfaces that
     /// include it.
     pub mixin: bool,
+    /// A `callback interface`: a type a script passes a function, or an
+    /// object with the operation on it, for. It has nothing to bind.
+    pub callback: bool,
 }
 
 /// An extended attribute: `[PutForwards=href]`.

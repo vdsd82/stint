@@ -8,6 +8,8 @@ use std::fmt;
 pub enum Destination {
     /// A page navigation.
     Document,
+    /// A document in a frame.
+    Iframe,
     Script,
     Style,
     Image,
@@ -25,6 +27,7 @@ impl Destination {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Document => "document",
+            Self::Iframe => "iframe",
             Self::Script => "script",
             Self::Style => "style",
             Self::Image => "image",
@@ -38,14 +41,16 @@ impl Destination {
         match self {
             Self::Document => "navigate",
             Self::Xhr | Self::Fetch | Self::Font => "cors",
-            Self::Script | Self::Style | Self::Image | Self::Other => "no-cors",
+            Self::Iframe | Self::Script | Self::Style | Self::Image | Self::Other => "no-cors",
         }
     }
 
     /// The `Accept` for this destination, where the identity leaves it to us.
     pub(crate) fn accept(self) -> &'static str {
         match self {
-            Self::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Self::Document | Self::Iframe => {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
             Self::Style => "text/css,*/*;q=0.1",
             Self::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
             Self::Script | Self::Font | Self::Xhr | Self::Fetch | Self::Other => "*/*",

@@ -29,6 +29,13 @@ pub struct Options {
     /// waiting for what they do. Zero runs only what is due the moment the
     /// page has loaded.
     pub settle: Duration,
+    /// Whether scripts may make dedicated workers. Without it, a page sees
+    /// no `Worker` at all, as a browser without them.
+    pub workers: bool,
+    /// Whether the documents `iframe` elements show are loaded, each as a
+    /// frame of its own on the page's isolate, under the same budget.
+    /// Without it, an `iframe` shows nothing and fires no `load`.
+    pub frames: bool,
 }
 
 impl Default for Options {
@@ -44,6 +51,8 @@ impl Default for Options {
             storage: None,
             timers: true,
             settle: Duration::ZERO,
+            workers: true,
+            frames: false,
         }
     }
 }

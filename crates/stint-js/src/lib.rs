@@ -18,10 +18,12 @@ pub mod engine;
 pub mod error;
 pub mod key;
 pub mod platform;
+pub mod watchdog;
 pub mod wrappers;
 
 pub use context::Context;
 pub use convert::JsValue;
-pub use engine::{Engine, EngineOptions, Rejection};
+pub use engine::{Engine, EngineOptions, Rejection, Stopper};
 pub use error::JsError;
 pub use platform::PlatformOptions;
+pub use watchdog::{Watchdog, Watched};

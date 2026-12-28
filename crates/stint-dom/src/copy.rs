@@ -3,6 +3,8 @@
 //! Nodes belong to one document's arena, so a node cannot simply be moved
 //! into another document. It is rebuilt there instead, children and all.
 
+use std::collections::HashMap;
+
 use crate::arena::NodeKey;
 use crate::document::{Document, Step};
 use crate::node::NodeKind;
@@ -12,12 +14,24 @@ use crate::node::NodeKind;
 ///
 /// `None` when `root` is not a node of `from`, or is a document.
 pub fn import_subtree(into: &mut Document, from: &Document, root: NodeKey) -> Option<NodeKey> {
+    import_subtree_as(into, from, root, &mut HashMap::new())
+}
+
+/// The same, noting in `keys` which node of `into` each node of `from`
+/// became, the contents of templates included: what a reader of a copy
+/// needs to find in it a node it knows in the original.
+pub fn import_subtree_as(
+    into: &mut Document,
+    from: &Document,
+    root: NodeKey,
+    keys: &mut HashMap<NodeKey, NodeKey>,
+) -> Option<NodeKey> {
     // Template contents still to copy: from which fragment into which.
     let mut pending = Vec::new();
-    let top = import_tree(into, from, root, &mut pending)?;
+    let top = import_tree(into, from, root, &mut pending, keys)?;
     while let Some((source, target)) = pending.pop() {
         for child in from.children(source) {
-            let copy = import_tree(into, from, child, &mut pending)?;
+            let copy = import_tree(into, from, child, &mut pending, keys)?;
             into.append_child(target, copy);
         }
     }
@@ -29,6 +43,7 @@ fn import_tree(
     from: &Document,
     root: NodeKey,
     pending: &mut Vec<(NodeKey, NodeKey)>,
+    keys: &mut HashMap<NodeKey, NodeKey>,
 ) -> Option<NodeKey> {
     let mut top = None;
     // The copies of the nodes the walk is inside of.
@@ -40,9 +55,11 @@ fn import_tree(
                 whole = false;
                 return false;
             };
+            keys.insert(key, copy);
             if let Some(source) = from.template_contents(key)
                 && let Some(target) = into.ensure_template_contents(copy)
             {
+                keys.insert(source, target);
                 pending.push((source, target));
             }
             match open.last() {

@@ -49,6 +49,7 @@ jobs:
           npm ci --prefix benchmarks --ignore-scripts
           cargo build --locked -p stint-cli
           node benchmarks/smoke.mjs
+          node benchmarks/platform.mjs
 
   # Linux static builds, the way releases are made.
   build-musl:

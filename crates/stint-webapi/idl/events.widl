@@ -1,0 +1,178 @@
+// Events, transcribed from the DOM Standard (`EventTarget`, `Event`,
+// `CustomEvent`) and UI Events (`UIEvent`, `MouseEvent`, `KeyboardEvent`).
+// The members are bound from this file; what no member says, such as the
+// path an event takes, is in `events.rs`.
+//
+// Not here yet: the legacy `initMouseEvent` and `initKeyEvent`, the
+// `modifier*` members a dictionary only knows, and a target that is
+// neither a node nor the window.
+
+[Exposed=*]
+interface EventTarget {
+  undefined addEventListener(DOMString type, EventListener? callback, optional (AddEventListenerOptions or boolean) options = {});
+  undefined removeEventListener(DOMString type, EventListener? callback, optional (EventListenerOptions or boolean) options = {});
+  boolean dispatchEvent(Event event);
+};
+
+// A callback interface: a script passes a function, or an object with
+// `handleEvent` on it. There is nothing to bind; a listener reads it.
+callback interface EventListener {
+  undefined handleEvent(Event event);
+};
+
+dictionary EventListenerOptions {
+  boolean capture = false;
+};
+
+dictionary AddEventListenerOptions : EventListenerOptions {
+  boolean once = false;
+  boolean passive = false;
+  AbortSignal? signal;
+};
+
+[Exposed=*]
+interface Event {
+  constructor(DOMString type, optional EventInit eventInitDict = {});
+
+  const unsigned short NONE = 0;
+  const unsigned short CAPTURING_PHASE = 1;
+  const unsigned short AT_TARGET = 2;
+  const unsigned short BUBBLING_PHASE = 3;
+
+  readonly attribute DOMString type;
+  readonly attribute EventTarget? target;
+  readonly attribute EventTarget? srcElement;
+  readonly attribute EventTarget? currentTarget;
+  sequence<EventTarget> composedPath();
+
+  readonly attribute unsigned short eventPhase;
+
+  undefined stopPropagation();
+  undefined stopImmediatePropagation();
+
+  readonly attribute boolean bubbles;
+  readonly attribute boolean cancelable;
+  attribute boolean returnValue;
+
+  undefined preventDefault();
+  readonly attribute boolean defaultPrevented;
+
+  attribute boolean cancelBubble;
+
+  readonly attribute boolean composed;
+  readonly attribute boolean isTrusted;
+  readonly attribute DOMHighResTimeStamp timeStamp;
+
+  undefined initEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false);
+};
+
+dictionary EventInit {
+  boolean bubbles = false;
+  boolean cancelable = false;
+  boolean composed = false;
+};
+
+[Exposed=*]
+interface CustomEvent : Event {
+  constructor(DOMString type, optional CustomEventInit eventInitDict = {});
+
+  readonly attribute any detail;
+};
+
+dictionary CustomEventInit : EventInit {
+  any detail = null;
+};
+
+[Exposed=Window]
+interface UIEvent : Event {
+  constructor(DOMString type, optional UIEventInit uiEventInitDict = {});
+
+  readonly attribute long detail;
+  readonly attribute Window? view;
+  readonly attribute unsigned long which;
+};
+
+dictionary UIEventInit : EventInit {
+  long detail = 0;
+  Window? view = null;
+};
+
+[Exposed=Window]
+interface MouseEvent : UIEvent {
+  constructor(DOMString type, optional MouseEventInit eventInitDict = {});
+
+  readonly attribute double x;
+  readonly attribute double y;
+  readonly attribute long screenX;
+  readonly attribute long screenY;
+  readonly attribute long clientX;
+  readonly attribute long clientY;
+
+  readonly attribute boolean ctrlKey;
+  readonly attribute boolean shiftKey;
+  readonly attribute boolean altKey;
+  readonly attribute boolean metaKey;
+
+  readonly attribute short button;
+  readonly attribute unsigned short buttons;
+
+  readonly attribute EventTarget? relatedTarget;
+
+  // From CSSOM View: the same positions as a double, and the page's.
+  readonly attribute double offsetX;
+  readonly attribute double offsetY;
+  readonly attribute long pageX;
+  readonly attribute long pageY;
+
+  // Legacy: the button, counted from one.
+  readonly attribute unsigned long which;
+};
+
+dictionary MouseEventInit : EventModifierInit {
+  long screenX = 0;
+  long screenY = 0;
+  long clientX = 0;
+  long clientY = 0;
+  short button = 0;
+  unsigned short buttons = 0;
+  EventTarget? relatedTarget = null;
+};
+
+dictionary EventModifierInit : UIEventInit {
+  boolean ctrlKey = false;
+  boolean shiftKey = false;
+  boolean altKey = false;
+  boolean metaKey = false;
+};
+
+[Exposed=Window]
+interface KeyboardEvent : UIEvent {
+  constructor(DOMString type, optional KeyboardEventInit eventInitDict = {});
+
+  readonly attribute DOMString key;
+  readonly attribute DOMString code;
+  readonly attribute unsigned long location;
+
+  readonly attribute boolean ctrlKey;
+  readonly attribute boolean shiftKey;
+  readonly attribute boolean altKey;
+  readonly attribute boolean metaKey;
+
+  readonly attribute boolean repeat;
+  readonly attribute boolean isComposing;
+
+  // Legacy.
+  readonly attribute unsigned long keyCode;
+  readonly attribute unsigned long which;
+};
+
+dictionary KeyboardEventInit : EventModifierInit {
+  DOMString key = "";
+  DOMString code = "";
+  unsigned long location = 0;
+  boolean repeat = false;
+  boolean isComposing = false;
+  unsigned long keyCode = 0;
+};
+
+typedef double DOMHighResTimeStamp;

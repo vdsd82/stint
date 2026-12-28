@@ -7,6 +7,43 @@ use stint_dom::{Document, NodeKey};
 use crate::glue::{Cx, Js, Platform, Thrown};
 use crate::world::Interface;
 
+// ---- What an `iframe` shows ----
+
+/// The frame the element shows, when it is an `iframe` showing one.
+fn shown_frame(cx: &Cx<'_, '_, '_>, this: NodeKey) -> Option<crate::frames::Frame> {
+    let world = cx.world();
+    world
+        .with_document(|document| document.is_html_element(this, "iframe"))
+        .then(|| world.frames.child(this))
+        .flatten()
+}
+
+/// The window of the frame an `iframe` shows, as the element's own frame
+/// may have it: `null` for another element, and for one showing no frame.
+pub fn get_content_window<'s>(cx: &mut Cx<'_, 's, '_>, this: NodeKey) -> Result<Js<'s>, Thrown> {
+    let shown = shown_frame(cx, this);
+    Ok(match shown {
+        Some(frame) => Js(crate::frames::reach(cx.scope_mut(), frame.realm).cast()),
+        None => Js(crate::interop::null(cx.scope_mut()).cast()),
+    })
+}
+
+/// The document of the frame an `iframe` shows, which only its own frame
+/// reaches, the two being of one origin; `null` otherwise. It is a node of
+/// that frame, so that frame wraps it.
+pub fn get_content_document<'s>(cx: &mut Cx<'_, 's, '_>, this: NodeKey) -> Result<Js<'s>, Thrown> {
+    let shown =
+        shown_frame(cx, this).filter(|frame| crate::interop::reaches(cx.scope(), frame.realm));
+    let document = shown.and_then(|frame| {
+        let key = crate::interop::world_in(cx.scope(), frame.realm).document_node();
+        crate::interop::wrap_node_in(cx.scope_mut(), frame.realm, key)
+    });
+    Ok(match document {
+        Some(document) => Js(document.cast()),
+        None => Js(crate::interop::null(cx.scope_mut()).cast()),
+    })
+}
+
 // ---- What hangs off it ----
 
 pub fn get_style(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Platform, Thrown> {

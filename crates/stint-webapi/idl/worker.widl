@@ -1,0 +1,62 @@
+// What Stint implements of a dedicated worker's global scope, from
+// https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-dedicatedworkerglobalscope-interface
+// and the `WorkerLocation` and `WorkerNavigator` interfaces there. The
+// timers, `atob`, `btoa` and `queueMicrotask` that a window and a worker
+// share are bound by hand in `src/window.rs`, for a worker's global as for
+// a window's. Members Stint does not have yet are left out.
+
+[Exposed=Worker]
+interface WorkerGlobalScope : EventTarget {
+  readonly attribute WorkerGlobalScope self;
+  readonly attribute WorkerLocation location;
+  readonly attribute WorkerNavigator navigator;
+  readonly attribute USVString origin;
+
+  undefined importScripts(USVString... urls);
+
+  attribute EventHandler onerror;
+  attribute EventHandler onlanguagechange;
+  attribute EventHandler onoffline;
+  attribute EventHandler ononline;
+  attribute EventHandler onrejectionhandled;
+  attribute EventHandler onunhandledrejection;
+};
+
+[Exposed=Worker]
+interface DedicatedWorkerGlobalScope : WorkerGlobalScope {
+  readonly attribute DOMString name;
+
+  undefined postMessage(any message, optional sequence<object> transfer = []);
+  undefined close();
+
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+};
+
+[Exposed=Worker]
+interface WorkerLocation {
+  stringifier readonly attribute USVString href;
+  readonly attribute USVString origin;
+  readonly attribute USVString protocol;
+  readonly attribute USVString host;
+  readonly attribute USVString hostname;
+  readonly attribute USVString port;
+  readonly attribute USVString pathname;
+  readonly attribute USVString search;
+  readonly attribute USVString hash;
+};
+
+// What a browser gives a worker through the `NavigatorID`, `NavigatorLanguage`,
+// `NavigatorOnLine` and `NavigatorConcurrency` mixins, written where a
+// worker reaches it.
+[Exposed=Worker]
+interface WorkerNavigator {
+  readonly attribute DOMString appVersion;
+  readonly attribute DOMString platform;
+  readonly attribute DOMString userAgent;
+  readonly attribute DOMString language;
+  readonly attribute any languages;
+  readonly attribute boolean onLine;
+  readonly attribute unsigned long long hardwareConcurrency;
+  readonly attribute boolean webdriver;
+};

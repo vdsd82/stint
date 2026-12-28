@@ -2,23 +2,34 @@
 //! Dropping the queue aborts all outstanding tasks.
 use std::collections::HashMap;
 use stint_net::Client;
-use stint_webapi::resources::Pending;
+use stint_webapi::resources::{Kept, Pending};
 use tokio::task::JoinSet;
 
+use crate::budget::Budget;
 use crate::cors;
 use crate::page::Page;
 
 #[derive(Default)]
 pub(crate) struct Downloads {
-    tasks: JoinSet<(usize, Reply)>,
-    pending: HashMap<usize, Pending>,
+    pub trace: bool,
+    tasks: JoinSet<()>,
+    events: Option<(Sender, tokio::sync::mpsc::Receiver<(usize, Reply)>)>,
+    /// What was asked for, by task: the frame that asked, and its request.
+    pending: HashMap<usize, (usize, Pending)>,
     count: usize,
     /// The client for other origins, made when one is first asked.
     outside: Option<Client>,
 }
 
+pub(crate) type Sender = tokio::sync::mpsc::Sender<(usize, Reply)>;
+
 #[derive(Default)]
 pub(crate) struct Reply {
+    pub url: String,
+    pub redirected: bool,
+    pub foreign: bool,
+    pub stage: &'static str,
+    pub bytes: Vec<u8>,
     pub status: u16,
     pub text: String,
     pub mime: String,
@@ -32,6 +43,22 @@ pub(crate) struct Reply {
 
 /// A traced load keeps at most this many calls.
 pub(crate) const MAX_CALLS: usize = 1000;
+
+/// What the page already holds for a request, or the console's reason that
+/// it does not, as a browser's network layer words it.
+pub(crate) fn answer(kept: Kept, url: &str) -> Result<Reply, String> {
+    match kept {
+        Kept::Blob(blob) => Ok(Reply {
+            status: 200,
+            url: url.into(),
+            text: blob.text(),
+            mime: blob.kind.clone(),
+            headers: blob.headers(),
+            ..Reply::default()
+        }),
+        Kept::Missing => Err(format!("GET {url} net::ERR_FILE_NOT_FOUND")),
+    }
+}
 
 /// Metadata only. Do not retain cookies, request headers or bodies.
 #[derive(Clone, Debug)]
@@ -86,10 +113,39 @@ impl ApiCall {
 }
 
 impl Downloads {
+    /// Start fetching what any frame's scripts ask for.
     pub fn start(&mut self, page: &mut Page, client: &Client, io: &tokio::runtime::Handle) -> bool {
         let budget = page.budget();
+        let mut frame = 0;
+        let take = || {
+            while frame < page.frame_count() {
+                let request = page.world_in(frame, |w| w.requests.pop_front());
+                if let Some(request) = request {
+                    let url = page.url_in(frame);
+                    let origin = page.world_in(frame, |w| w.origin());
+                    return Some((frame, request, url, origin));
+                }
+                frame += 1;
+            }
+            None
+        };
+        self.launch(budget, client, io, take)
+    }
+
+    /// Start fetching what a world asks for, six at most at a time, and
+    /// come back for more. `false` once the budget's scripts are spent.
+    /// `take` takes the next request from the world, which only the thread
+    /// it lives on may, saying which frame asked, and from what address
+    /// and origin.
+    pub fn launch(
+        &mut self,
+        budget: Budget,
+        client: &Client,
+        io: &tokio::runtime::Handle,
+        mut take: impl FnMut() -> Option<(usize, Pending, String, String)>,
+    ) -> bool {
         while self.pending.len() < 6 {
-            let Some(mut pending) = page.world(|w| w.requests.pop_front()) else {
+            let Some((frame, mut pending, page, origin)) = take() else {
                 break;
             };
             if self.count >= budget.max_scripts {
@@ -100,7 +156,7 @@ impl Downloads {
             let body = pending.call.body.take();
             let mut call = pending.call.clone();
             call.body = body;
-            self.pending.insert(id, pending);
+            self.pending.insert(id, (frame, pending));
             let client = client.clone();
             let outside = if call.cross_origin {
                 if self.outside.is_none() {
@@ -110,21 +166,37 @@ impl Downloads {
             } else {
                 None
             };
-            let page_url = page.url();
-            let origin = page.world(|w| w.origin());
+            let trace = self.trace && call.method == "GET";
+            let events = self
+                .events
+                .get_or_insert_with(|| tokio::sync::mpsc::channel(24))
+                .0
+                .clone();
             self.tasks.spawn_on(
                 async move {
-                    let reply = if call.cross_origin && outside.is_none() {
-                        Err(String::new())
-                    } else {
-                        let limit = budget.max_bytes;
-                        cors::send(&client, outside.as_ref(), call, &page_url, &origin, limit).await
+                    let limit = budget.max_bytes;
+                    let reply = match call.stored.take() {
+                        // A blob URL is answered from what the page holds.
+                        Some(kept) => answer(kept, &call.url),
+                        None if call.cross_origin && outside.is_none() => Err(String::new()),
+                        None => {
+                            cors::send(
+                                &client,
+                                outside.as_ref(),
+                                call,
+                                &page,
+                                &origin,
+                                limit,
+                                Some((id, &events, trace)),
+                            )
+                            .await
+                        }
                     };
                     let reply = reply.unwrap_or_else(|error| Reply {
                         error: Some(error).filter(|text| !text.is_empty()),
                         ..Reply::default()
                     });
-                    (id, reply)
+                    let _ = events.send((id, reply)).await;
                 },
                 io,
             );
@@ -134,8 +206,23 @@ impl Downloads {
     pub fn active(&self) -> bool {
         !self.pending.is_empty()
     }
-    pub fn poll(&mut self) -> Option<(Pending, Reply)> {
-        let (id, reply) = self.tasks.try_join_next()?.ok()?;
-        Some((self.pending.remove(&id)?, reply))
+    /// What a download brought: the frame that asked, its request, and
+    /// the reply.
+    pub fn poll(&mut self) -> Option<(usize, Pending, Reply)> {
+        while self.tasks.try_join_next().is_some() {}
+        let (id, mut reply) = self.events.as_mut()?.1.try_recv().ok()?;
+        let (frame, mut pending) = if matches!(reply.stage, "headers" | "chunk") {
+            self.pending.get(&id)?.clone()
+        } else {
+            self.pending.remove(&id)?
+        };
+        pending.stage = reply.stage;
+        pending.redirected = reply.redirected;
+        pending.bytes = std::mem::take(&mut reply.bytes);
+        pending.call.cross_origin |= reply.foreign;
+        if !reply.url.is_empty() {
+            pending.call.url = std::mem::take(&mut reply.url);
+        }
+        Some((frame, pending, reply))
     }
 }

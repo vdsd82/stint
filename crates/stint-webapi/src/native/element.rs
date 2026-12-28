@@ -533,13 +533,14 @@ fn adjacent(
     where_to: &str,
     operation: &str,
 ) -> Result<Option<(NodeKey, Option<NodeKey>)>, Thrown> {
-    let (parent, before, known) = cx.read(|_, document| match where_to {
-        "beforebegin" => (document.parent(this), Some(this), true),
-        "afterbegin" => (Some(this), document.first_child(this), true),
-        "beforeend" => (Some(this), None, true),
-        "afterend" => (document.parent(this), document.next_sibling(this), true),
-        _ => (None, None, false),
-    });
+    let (parent, before, known) =
+        cx.read(|_, document| match where_to.to_ascii_lowercase().as_str() {
+            "beforebegin" => (document.parent(this), Some(this), true),
+            "afterbegin" => (Some(this), document.first_child(this), true),
+            "beforeend" => (Some(this), None, true),
+            "afterend" => (document.parent(this), document.next_sibling(this), true),
+            _ => (None, None, false),
+        });
     if !known {
         return Err(cx.syntax_error(format!(
             "Failed to execute '{operation}' on 'Element': The value provided ('{where_to}') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'."

@@ -299,3 +299,105 @@ fn another_site_does_not_get_cookies_it_was_not_meant_to() {
     );
     assert_eq!(said.matches("200 false").count(), 2, "{said}");
 }
+
+#[test]
+fn a_blob_url_is_answered_from_what_the_page_holds() {
+    let net = Net::new();
+    let server = net.server(vec![(
+        "/",
+        page(
+            r#"(async () => {
+              const made = (parts, type) => URL.createObjectURL(new Blob(parts, type ? {type} : {}));
+              const fails = ask => ask.then(() => 'answered', error => error.name + ': ' + error.message);
+              // What a script element says of how its load ended.
+              const settled = async (script, name) => {
+                await new Promise(resolve => {
+                  script.onload = script.onerror = event => { console.log(name + ' ' + event.type); resolve(); };
+                  document.head.append(script);
+                });
+              };
+              const script = (code, type) => {
+                const element = document.createElement('script');
+                if (type) element.type = type;
+                element.src = made([code], 'text/javascript');
+                return element;
+              };
+              const url = made(['{"n":1}'], 'application/json');
+              console.log('made ' + /^blob:http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]{36}$/.test(url));
+              const response = await fetch(url);
+              console.log('fetch ' + [response.status, response.type, response.url === url, response.headers.get('content-type'),
+                response.headers.get('content-length'), await response.text()].join(' '));
+              // Looked up as the request is made: revoked after that, it still answers.
+              const late = made(['late']);
+              const asked = fetch(late);
+              URL.revokeObjectURL(late);
+              console.log('late ' + await (await asked).text());
+              // One that was revoked, or was never made, is a network error.
+              URL.revokeObjectURL(url);
+              console.log('revoked ' + await fails(fetch(url)));
+              console.log('never ' + await fails(fetch(url.slice(0, -1) + (url.endsWith('0') ? '1' : '0'))));
+              console.log('other ' + await fails(fetch('blob:https://elsewhere.test/' + url.split('/').pop())));
+              // `fetch` is not the only one to read one.
+              await new Promise(resolve => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', made(['<i>hi</i>'], 'text/html'));
+                xhr.onload = () => { console.log('xhr ' + [xhr.status, xhr.getResponseHeader('content-type'), xhr.responseText].join(' ')); resolve(); };
+                xhr.onerror = () => { console.log('xhr failed'); resolve(); };
+                xhr.send();
+              });
+              await settled(script("console.log('classic ran')"), 'classic');
+              const dependency = made(['export const n = 4;'], 'text/javascript');
+              await settled(script(`import {n} from '${dependency}'; console.log('module ran', n);`, 'module'), 'module');
+              const imported = await import(made(['export default 7;'], 'text/javascript'));
+              console.log('imported ' + imported.default);
+              // A module that does not say it is JavaScript does not run, nor does a revoked
+              // script, nor one of a type a browser refuses outright.
+              const untyped = document.createElement('script');
+              untyped.type = 'module';
+              untyped.src = made(['console.log("never")']);
+              await settled(untyped, 'untyped');
+              const revoked = script('console.log("never")');
+              URL.revokeObjectURL(revoked.src);
+              await settled(revoked, 'revoked script');
+              const json = document.createElement('script');
+              json.src = made(['1'], 'application/json');
+              await settled(json, 'json');
+            })()"#,
+        ),
+    )]);
+    let outcome = net.load(&server.url("/"));
+    let said = said(&outcome);
+    for line in [
+        "made true",
+        "fetch 200 basic true application/json 7 {\"n\":1}",
+        "late late",
+        "revoked TypeError: Failed to fetch",
+        "never TypeError: Failed to fetch",
+        "other TypeError: Failed to fetch",
+        "xhr 200 text/html <i>hi</i>",
+        "classic ran",
+        "classic load",
+        "module ran 4",
+        "module load",
+        "imported 7",
+        "untyped error",
+        "revoked script error",
+        "json error",
+    ] {
+        assert!(said.lines().any(|own| own == line), "{line}:\n{said}");
+    }
+    // Why each failure, as the network layer says it.
+    for part in [
+        " net::ERR_FILE_NOT_FOUND",
+        "net::ERR_FILE_NOT_FOUND fetching blob:",
+        "Expected JavaScript MIME type for module blob:",
+        "refused to execute blob:",
+        ": its MIME type (application/json) is not executable",
+    ] {
+        assert!(said.contains(part), "{part}:\n{said}");
+    }
+    // The three requests, and the one script, that found nothing.
+    assert_eq!(said.matches("net::ERR_FILE_NOT_FOUND").count(), 4, "{said}");
+    // None of the three that may not run did.
+    assert!(!said.lines().any(|line| line == "never"), "{said}");
+}

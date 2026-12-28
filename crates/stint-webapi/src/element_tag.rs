@@ -16,7 +16,7 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
     let tag = v8::Symbol::get_to_string_tag(scope).cast::<v8::Name>();
     html.set_accessor_with_configuration(
         tag,
-        v8::AccessorConfiguration::new(element_tag).property_attribute(
+        v8::AccessorConfiguration::new(interop::read(element_tag)).property_attribute(
             v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
         ),
     );

@@ -77,7 +77,9 @@ pub fn resolve_url(document: &str, base: &str, spec: &str) -> Option<String> {
     } else {
         Url::parse(spec).ok()?
     };
-    (matches!(url.scheme(), "http" | "https")
+    // A blob URL is the page's own: the loader takes it from what the page
+    // holds, not from a server.
+    (matches!(url.scheme(), "http" | "https" | "blob")
         && !(doc.scheme() == "https" && url.scheme() == "http")
         && matches!(doc.scheme(), "http" | "https")
         && url.username().is_empty()

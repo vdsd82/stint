@@ -38,6 +38,19 @@ pub struct EngineOptions {
     pub heap_limits: Option<(usize, usize)>,
 }
 
+/// A way to stop the engine from another thread: what a watchdog and an
+/// owner keep, since neither can borrow the engine itself.
+#[derive(Clone)]
+pub struct Stopper(v8::IsolateHandle);
+
+impl Stopper {
+    /// Stop whatever JavaScript is running, as soon as V8 next checks. Safe
+    /// to call from any thread.
+    pub fn stop(&self) {
+        self.0.terminate_execution();
+    }
+}
+
 impl Engine {
     pub fn new(options: &EngineOptions) -> Self {
         platform::init(&options.platform);
@@ -54,6 +67,10 @@ impl Engine {
         let handle = isolate.thread_safe_handle();
         isolate.set_slot(Rejections::default());
         isolate.set_promise_reject_callback(promise_rejected);
+        // Without a listener V8 prints what nobody caught to stdout, which
+        // is where the caller's own output goes.
+        isolate.add_message_listener(uncaught);
+        isolate.set_slot(Uncaught::default());
         let memory = Box::new(MemoryGuard {
             handle: handle.clone(),
             full: AtomicBool::new(false),
@@ -79,6 +96,14 @@ impl Engine {
                     std::mem::take(&mut rejections.pending)
                 })
         })
+    }
+
+    /// The errors V8 reported since the last call, thrown where nothing of
+    /// ours could catch them, such as in a microtask.
+    pub fn uncaught_errors(&mut self) -> Vec<String> {
+        self.isolate
+            .get_slot_mut::<Uncaught>()
+            .map_or_else(Vec::new, |uncaught| std::mem::take(&mut uncaught.0))
     }
 
     /// Whether a script was stopped and JavaScript is off until
@@ -142,10 +167,10 @@ impl Engine {
         self.handle.terminate_execution();
     }
 
-    /// A handle that another thread can stop the engine through: what a
-    /// watchdog keeps.
-    pub fn handle(&self) -> v8::IsolateHandle {
-        self.handle.clone()
+    /// A way for another thread to stop the engine: what a watchdog
+    /// keeps, and the owner of a worker.
+    pub fn stopper(&self) -> Stopper {
+        Stopper(self.handle.clone())
     }
 
     /// Let JavaScript run again after [`Engine::terminate`].
@@ -156,6 +181,25 @@ impl Engine {
     /// The V8 version this engine was built against.
     pub fn v8_version() -> &'static str {
         v8::VERSION_STRING
+    }
+}
+
+/// What V8 said about errors nobody caught.
+#[derive(Default)]
+struct Uncaught(Vec<String>);
+
+/// V8's notice of an uncaught error.
+#[allow(unsafe_code)]
+unsafe extern "C" fn uncaught(message: Local<'_, v8::Message>, _value: Local<'_, v8::Value>) {
+    // SAFETY: the scope borrows `message`, which is alive for this whole
+    // function, and nothing that points into it leaves.
+    let scope = std::pin::pin!(unsafe { v8::CallbackScope::new(message) });
+    let scope: &mut PinScope<'_, '_> = &mut scope.init();
+    let text = message.get(scope).to_rust_string_lossy(scope);
+    if let Some(uncaught) = scope.get_slot_mut::<Uncaught>()
+        && uncaught.0.len() < 1000
+    {
+        uncaught.0.push(text);
     }
 }
 

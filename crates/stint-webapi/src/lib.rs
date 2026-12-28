@@ -12,9 +12,10 @@
 //! # fn main() {}
 //! ```
 
-mod accessor;
 pub mod bindings;
+pub mod blobs;
 mod builder;
+mod canvas;
 mod collection;
 pub mod cookies;
 mod dom_exception;
@@ -22,6 +23,7 @@ mod element_tag;
 pub mod evaluation;
 mod events;
 mod facets;
+pub mod frames;
 pub mod glue;
 pub mod interfaces;
 pub mod interop;
@@ -30,11 +32,14 @@ pub mod native;
 mod platform;
 pub mod realm;
 pub mod resources;
+mod socket;
 pub mod storage;
+pub mod structured_clone;
 mod window;
 pub mod world;
 
-pub use realm::{Realm, RealmError, RealmOptions, TimerRun};
+pub use realm::{Realm, RealmError, RealmOptions, TimerRun, WorkerError, WorkerEvent};
 pub use world::{
-    Collection, ConsoleEntry, Interface, Level, Listen, ReadyState, Script, Source, Target, World,
+    Collection, ConsoleEntry, Interface, Level, Listen, ReadyState, Script, Source, Target,
+    WorkerStart, World,
 };

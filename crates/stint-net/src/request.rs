@@ -20,7 +20,7 @@ impl std::fmt::Debug for Body {
 }
 
 /// Which of the session's cookies go with a request, and may come back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Credentials {
     /// All that match the address.
     #[default]

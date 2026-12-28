@@ -159,12 +159,12 @@ fn an_mcp_screenshot_waits_for_late_content() {
     assert_eq!(results[5]["content"][0]["text"], r#"["late"]"#);
 }
 
-/// WebKit knows the width `flex` gives, which the built-in layout guesses.
+/// Exercise WebKit feedback with a min() expression the native engine cannot resolve.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_picture_tells_the_page_its_real_sizes() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let page = "<style>body{margin:0} .row{display:flex} .row>div{flex:0 0 25%}</style>\
+    let page = "<style>body{margin:0} .row{display:flex} .row>div{width:min(25%,400px)}</style>\
         <div class=row><div id=a></div><div></div></div><p></p><script>\
         const say = () => document.querySelector('p').textContent += document.querySelector('#a').offsetWidth + ' ';\
         say(); addEventListener('resize', say)</script>";
@@ -223,6 +223,91 @@ fn layout_follows_the_document_and_picks_matching_rules() {
       </script>"#;
     assert_eq!(
         read(page, &[]),
-        json!(["300,70,20,120,70,0,2,40,24 undefined"])
+        json!(["300,50,20,120,50,0,2,40,24 undefined"])
     );
+}
+
+#[test]
+fn constructed_sheets_and_media_queries_update_layout() {
+    let html = r#"<style>#box{width:100px} div{width:10px}</style>
+    <div id="box"></div><p></p><script>
+    const box=document.querySelector('div'), sheet=new CSSStyleSheet();
+    const result=[box.offsetWidth];
+    sheet.replaceSync('@media screen and (min-width:1px) { div {width:90px !important} }');
+    document.adoptedStyleSheets=[sheet];
+    result.push(box.offsetWidth,getComputedStyle(box).getPropertyValue("width"));
+    sheet.replaceSync('@media print {div{width:30px!important}}');
+    result.push(box.offsetWidth);
+    document.styleSheets[0].insertRule('div {width:150px!important}');
+    result.push(box.offsetWidth);
+    document.querySelector('p').textContent=result.join();
+    </script>"#;
+    assert_eq!(read(html, &[]), json!(["100,90,90px,100,150"]));
+}
+
+#[test]
+fn indexeddb_persists_commits_by_origin_and_profile() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let serve = || {
+        runtime
+            .block_on(FixtureServer::start(vec![("/", Route::html("<body>db"))]))
+            .unwrap()
+    };
+    let first = serve();
+    let second = serve();
+    let profile = tempfile::tempdir().unwrap();
+    let run = |server: &FixtureServer, script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_stint"))
+            .env("STINT_IDB_DIR", profile.path())
+            .args(["eval", &server.url("/"), "--script", script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let save = r#"new Promise((resolve,reject)=>{
+      const request=indexedDB.open('example',1);
+      request.onupgradeneeded=()=>request.result.createObjectStore('items').put(new Uint8Array([1,255]),'item');
+      request.onsuccess=()=>resolve(request.result.version);
+      request.onerror=()=>reject(request.error);
+    })"#;
+    assert_eq!(run(&first, save), 1);
+    assert_eq!(run(&second, "indexedDB.databases()"), json!([]));
+    assert_eq!(
+        run(
+            &first,
+            r#"new Promise(resolve=>{
+      const request=indexedDB.open('example');
+      request.onsuccess=()=>{
+        const get=request.result.transaction('items').objectStore('items').get('item');
+        get.onsuccess=()=>resolve([...get.result]);
+      };
+    })"#
+        ),
+        json!([1, 255])
+    );
+    assert_eq!(
+        run(
+            &first,
+            "new Promise(ok=>indexedDB.deleteDatabase('example').onsuccess=()=>ok(true))"
+        ),
+        true
+    );
+    assert_eq!(run(&first, "indexedDB.databases()"), json!([]));
+}
+
+#[test]
+fn native_layout_resolves_mixed_tracks_and_flex_growth() {
+    let page = r#"<style>
+        body{margin:0} main{width:300px;display:grid;grid-template-columns:80px 1fr 2fr;gap:5px}
+        section{display:flex;width:calc(300px + 20px);padding:0 10px;box-sizing:border-box}
+        section i{flex:1}section b{flex:2}
+        footer{display:flex;width:1280px}footer i{flex:0 0 25%}
+        </style><main><i></i><b></b><span></span></main><section><i></i><b></b></section><footer><i></i><i></i></footer><p></p>
+        <script>document.querySelector('p').textContent=Array.from(document.querySelectorAll('i,b,span'),el=>el.offsetWidth).join()</script>"#;
+    assert_eq!(read(page, &[]), json!(["80,70,140,100,200,320,320"]));
 }

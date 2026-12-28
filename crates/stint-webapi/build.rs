@@ -11,7 +11,17 @@ fn cache_scripts() {
     if native {
         stint_js::platform::init(&stint_js::platform::headless_defaults());
     }
-    for name in ["observers.js", "web.js", "platform.js", "document.js"] {
+    for name in [
+        "observers.js",
+        "web.js",
+        "platform.js",
+        "document.js",
+        "capabilities.js",
+        "database.js",
+        "canvas.js",
+        "animation.js",
+        "subtle.js",
+    ] {
         println!("cargo:rerun-if-changed=src/{name}");
         let data = if native {
             let isolate = &mut v8::Isolate::new(Default::default());
@@ -56,9 +66,11 @@ fn main() {
         .iter()
         .map(|(file, text)| (file.as_str(), text.as_str()))
         .collect();
-    // What the IDL names without describing: `Node`, which every node
-    // interface descends from; an event; the elements, whose one
-    // interface stands for them all; and the objects the realm keeps.
+    // What the IDL names without describing, or holds in a way it does
+    // not say: `Node`, which every node interface descends from; the
+    // elements, whose one interface stands for them all; `EventTarget`,
+    // whose members a node or the window answer; the window, which a
+    // script is handed as it is; and the objects the realm keeps.
     let config = stint_codegen::Config {
         known: &[
             ("Node", stint_codegen::Wrapper::Node),
@@ -66,10 +78,16 @@ fn main() {
             ("Element", stint_codegen::Wrapper::Node),
             ("HTMLElement", stint_codegen::Wrapper::Node),
             ("DocumentFragment", stint_codegen::Wrapper::Node),
+            ("EventTarget", stint_codegen::Wrapper::Target),
+            // An event the realm keeps, by key.
             ("Event", stint_codegen::Wrapper::Event),
+            ("Window", stint_codegen::Wrapper::Kept),
             ("Location", stint_codegen::Wrapper::Kept),
             ("DOMImplementation", stint_codegen::Wrapper::Kept),
             ("WindowProxy", stint_codegen::Wrapper::Kept),
+            // The platform's own `Blob`, in `platform.js`, which keeps its
+            // bytes to itself: `URL.createObjectURL` asks it for them.
+            ("Blob", stint_codegen::Wrapper::Kept),
             ("CSSStyleSheet", stint_codegen::Wrapper::Object),
             // An `Attr` stands for an attribute the element holds, so it is
             // a platform object although the IDL has it descend from `Node`.

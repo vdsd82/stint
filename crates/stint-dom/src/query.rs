@@ -352,7 +352,15 @@ impl selectors::Element for Elem<'_> {
             NonTSPseudoClass::Hover
             | NonTSPseudoClass::Active
             | NonTSPseudoClass::Focus
-            | NonTSPseudoClass::Visited => false,
+            | NonTSPseudoClass::Visited
+            // Nor a fragment to target, a top layer or a full screen.
+            | NonTSPseudoClass::Target
+            | NonTSPseudoClass::FocusVisible
+            | NonTSPseudoClass::FocusWithin
+            | NonTSPseudoClass::PopoverOpen
+            | NonTSPseudoClass::Modal
+            | NonTSPseudoClass::Fullscreen => false,
+            NonTSPseudoClass::Defined => document.is_defined(key),
             NonTSPseudoClass::Link | NonTSPseudoClass::AnyLink => self.is_link(),
             NonTSPseudoClass::Checked => {
                 document.is_html_element(key, "option") && has("selected")
@@ -561,6 +569,13 @@ pub enum NonTSPseudoClass {
     Link,
     AnyLink,
     Visited,
+    Defined,
+    Target,
+    FocusVisible,
+    FocusWithin,
+    PopoverOpen,
+    Modal,
+    Fullscreen,
 }
 
 impl NonTSPseudoClass {
@@ -578,6 +593,13 @@ impl NonTSPseudoClass {
         ("link", Self::Link),
         ("any-link", Self::AnyLink),
         ("visited", Self::Visited),
+        ("defined", Self::Defined),
+        ("target", Self::Target),
+        ("focus-visible", Self::FocusVisible),
+        ("focus-within", Self::FocusWithin),
+        ("popover-open", Self::PopoverOpen),
+        ("modal", Self::Modal),
+        ("fullscreen", Self::Fullscreen),
     ];
 
     fn name(self) -> &'static str {

@@ -44,6 +44,9 @@ pub enum Wrapper {
     Event,
     /// Anything else the realm keeps, such as a `URL` or a storage area.
     Object,
+    /// An event target, whichever the receiver is: a node or the window.
+    /// `EventTarget`'s own members are the only ones.
+    Target,
     /// An object the realm made once and keeps by name, such as
     /// `location`: a script is handed it as it is.
     Kept,

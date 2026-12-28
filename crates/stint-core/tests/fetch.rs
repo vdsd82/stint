@@ -1238,3 +1238,309 @@ fn batch_keeps_cookies_but_starts_a_fresh_document() {
             .contains("batch=yes")
     );
 }
+
+#[test]
+fn script_redirects_recheck_cors_preserve_307_and_support_sync_xhr() {
+    let pages = Pages::new();
+    let remote = pages.server(vec![
+        (
+            "/ok",
+            Route::With {
+                content_type: "text/plain",
+                body: b"foreign".to_vec(),
+                headers: vec![("Access-Control-Allow-Origin", "*".into())],
+            },
+        ),
+        (
+            "/unchecked",
+            Route::Redirect {
+                status: 302,
+                location: "/ok".into(),
+            },
+        ),
+    ]);
+    let html = r#"<script>
+      const x=new XMLHttpRequest();
+      x.open('POST','/post',false); x.send('payload');
+      console.log('sync',x.status,x.readyState,x.responseURL.endsWith('/echo'),x.responseText.startsWith('POST /echo'),x.responseText.endsWith('payload'));
+      fetch('/go',{method:'POST',body:'drop'}).then(async r=>console.log('follow',r.redirected,r.url.endsWith('/echo'),(await r.text()).startsWith('GET /echo')));
+      fetch('/go',{redirect:'manual'}).then(r=>console.log('manual',r.status,r.type));
+      fetch('/go',{redirect:'error'}).catch(()=>console.log('refused'));
+      fetch('/remote').then(async r=>console.log(r.type,await r.text()));
+      fetch('/remote',{mode:'same-origin'}).catch(()=>console.log('local only'));
+      fetch('/unchecked').catch(()=>console.log('blocked intermediate'));
+    </script>"#;
+    let server = pages.server(vec![
+        ("/", Route::html(html)),
+        ("/echo", Route::EchoRequest),
+        (
+            "/go",
+            Route::Redirect {
+                status: 302,
+                location: "/echo".into(),
+            },
+        ),
+        (
+            "/post",
+            Route::Redirect {
+                status: 307,
+                location: "/echo".into(),
+            },
+        ),
+        (
+            "/remote",
+            Route::Redirect {
+                status: 302,
+                location: remote.url("/ok"),
+            },
+        ),
+        (
+            "/unchecked",
+            Route::Redirect {
+                status: 302,
+                location: remote.url("/unchecked"),
+            },
+        ),
+    ]);
+    let out = pages.load(&server.url("/"), Options::default());
+    let lines = said(&out);
+    for expected in [
+        "sync 200 4 true true true",
+        "follow true true true",
+        "manual 0 opaqueredirect",
+        "refused",
+        "cors foreign",
+        "local only",
+        "blocked intermediate",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "{expected} missing from {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn scripts_can_observe_the_first_binary_chunk_before_the_server_finishes() {
+    use std::io::{Read, Write};
+    let pages = Pages::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let html = r#"<script>
+      fetch('/data').then(async response=>{
+        const copy=response.clone(), reader=response.body.getReader();
+        const first=await reader.read();
+        if(first.value[0]===255) await fetch('/ack');
+        const rest=await reader.read();
+        console.log(first.value[0],rest.value[0],(await reader.read()).done,(await copy.bytes()).join());
+      });
+    </script>"#;
+    std::thread::spawn(move || {
+        let next = || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                data.push(byte[0]);
+            }
+            socket
+        };
+        write!(next(),"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",html.len(),html).unwrap();
+        let mut data = next();
+        data.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\xff")
+            .unwrap();
+        write!(
+            next(),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        data.write_all(&[0]).unwrap();
+    });
+    let out = pages.load(
+        &url,
+        Options::default().with_budget(Budget {
+            timeout: Duration::from_secs(4),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(said(&out), ["255 0 true 255,0"]);
+}
+
+#[test]
+fn websocket_round_trip_on_the_page_origin() {
+    use std::io::{Read, Write};
+    let pages = Pages::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let html = r#"<script>
+      const ws=new WebSocket('/echo');
+      ws.onopen=()=>ws.send('hello');
+      ws.onmessage=e=>{console.log(e.data);ws.close(1000,'done');};
+      ws.onclose=e=>console.log(e.code,e.reason,e.wasClean);
+    </script>"#;
+    std::thread::spawn(move || {
+        let (mut http, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        assert!(http.read(&mut buf).unwrap() > 0);
+        write!(http,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",html.len(),html).unwrap();
+        drop(http);
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let message = ws.read().unwrap();
+        ws.send(message).unwrap();
+        assert!(ws.read().unwrap().is_close());
+        let _ = ws.flush();
+    });
+    let out = pages.load(
+        &url,
+        Options {
+            settle: Duration::from_secs(2),
+            ..Options::default()
+        },
+    );
+    assert_eq!(said(&out), ["hello", "1000 done true"]);
+}
+
+#[test]
+fn window_capabilities_do_work_and_database_writes_roll_back() {
+    let pages = Pages::new();
+    let html = r#"<script>
+      const canvas=document.createElement('canvas');canvas.width=2;canvas.height=2;
+      const ctx=canvas.getContext('2d');ctx.fillStyle='red';ctx.fillRect(0,0,1,1);
+      console.log(ctx.getImageData(0,0,2,1).data.join(),canvas.toDataURL().startsWith('data:image/png;base64,iVBOR'));
+      crypto.subtle.digest('SHA-256',new TextEncoder().encode('abc')).then(data=>console.log(new Uint8Array(data).slice(0,4).join()));
+      const po=new PerformanceObserver(list=>console.log(list.getEntries()[0].name));
+      po.observe({type:'mark'});performance.mark('ready');
+      const face=new FontFace('Demo','local(Demo)');document.fonts.add(face);
+      document.fonts.load('12px Demo').then(()=>console.log('font',document.fonts.check('12px Demo')));
+      const anim=canvas.animate([{opacity:0},{opacity:1}],{duration:500,fill:'forwards'});
+      anim.finish();anim.finished.then(()=>console.log(anim.playState,canvas.style.opacity));
+      console.log('viewport',matchMedia('screen and (min-width: 1px)').matches,matchMedia('print').matches);
+      const open=indexedDB.open('items',2);
+      open.onupgradeneeded=()=>{
+        const store=open.result.createObjectStore('tea',{keyPath:'id',autoIncrement:true});
+        store.createIndex('label','name',{unique:true});
+        store.add({name:'green'});
+      };
+      open.onsuccess=()=>{
+        const db=open.result,tx=db.transaction('tea','readwrite');
+        const request=tx.objectStore('tea').put({name:'other',id:1});
+        request.onsuccess=()=>tx.abort();
+        tx.onabort=()=>{
+          const read=db.transaction('tea').objectStore('tea').index('label').get('green');
+          read.onsuccess=()=>console.log('saved',read.result.id,read.result.name);
+        };
+      };
+    </script>"#;
+    let server = pages.server(vec![("/", Route::html(html))]);
+    let out = pages.load(&server.url("/"), Options::default());
+    let lines = said(&out);
+    for line in [
+        "255,0,0,255,0,0,0,0 true",
+        "186,120,22,191",
+        "ready",
+        "font true",
+        "finished 1",
+        "viewport true false",
+        "saved 1 green",
+    ] {
+        assert!(lines.contains(&line), "{line} missing from {lines:?}");
+    }
+}
+
+#[test]
+fn cross_origin_websocket_sends_page_origin_and_binary_frames() {
+    let pages = Pages::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let html = format!(
+        r#"<script>
+      const ws=new WebSocket('ws://{}/echo');
+      ws.binaryType='arraybuffer';
+      ws.onopen=()=>ws.send(new Uint8Array([0,128,255]));
+      ws.onmessage=e=>{{console.log(new Uint8Array(e.data).join());ws.close();}};
+    </script>"#,
+        listener.local_addr().unwrap()
+    );
+    let server = pages.server(vec![("/", Route::html(&html))]);
+    let origin = server.url("/").trim_end_matches('/').to_string();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        #[allow(clippy::result_large_err)]
+        let verify = move |request: &tungstenite::handshake::server::Request, response| {
+            assert_eq!(request.headers()["origin"], origin);
+            Ok(response)
+        };
+        let mut socket = tungstenite::accept_hdr(stream, verify).unwrap();
+        let message = socket.read().unwrap();
+        assert!(message.is_binary());
+        socket.send(message).unwrap();
+        let _ = socket.read();
+        let _ = socket.flush();
+    });
+    let out = pages.load(
+        &server.url("/"),
+        Options {
+            settle: Duration::from_secs(2),
+            ..Options::default()
+        },
+    );
+    assert_eq!(said(&out), ["0,128,255"]);
+}
+
+#[test]
+fn native_canvas_paths_animations_and_webcrypto() {
+    let pages = Pages::new();
+    let server=pages.server(vec![("/",Route::html(r#"<body><canvas width=100 height=50></canvas>
+    <script>
+    const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+    ctx.save();ctx.translate(10,10);ctx.fillStyle='red';ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.fill();ctx.restore();
+    console.log(ctx.getImageData(10,10,1,1).data.join());
+    const gradient=ctx.createLinearGradient(0,0,100,0);
+    gradient.addColorStop(0,'red');gradient.addColorStop(1,'blue');
+    ctx.fillStyle=gradient;ctx.fillRect(0,20,100,10);
+    console.log('gradient',ctx.getImageData(1,21,1,1).data[0]>230,ctx.getImageData(98,21,1,1).data[2]>230);
+    ctx.fillStyle='black';ctx.fillText('Test',0,45);
+    console.log('text',ctx.measureText('Test').width>0,ctx.getImageData(0,32,50,18).data.some(Boolean));
+    const a=canvas.animate({opacity:[0,1],width:['10px','90px']},{duration:1000,fill:'both'});
+    a.pause();a.currentTime=250;console.log('frame',canvas.style.opacity,canvas.style.width);
+    a.finish();console.log('end',canvas.style.width);
+    (async()=>{
+      const subtle=crypto.subtle, bytes=new Uint8Array([42,73,15]);
+      const key=await subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+      const options={name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))};
+      const encrypted=await subtle.encrypt(options,key,bytes);
+      console.log('aes',new Uint8Array(await subtle.decrypt(options,key,encrypted)).join());
+      try {await subtle.exportKey('raw',key);}catch(e){console.log(e.name);}
+      const mac=await subtle.importKey('raw',bytes,{name:'HMAC',hash:'SHA-256'},true,['sign','verify']);
+      const signature=await subtle.sign('HMAC',mac,bytes);
+      console.log('hmac',await subtle.verify('HMAC',mac,signature,bytes),await subtle.verify('HMAC',mac,signature,new Uint8Array()));
+    })().catch(e=>console.log(e.message));
+    </script>"#))]);
+    let out = pages.load(&server.url("/"), Options::default());
+    let lines = said(&out);
+    for expected in [
+        "255,0,0,255",
+        "gradient true true",
+        "text true true",
+        "frame 0.25 30px",
+        "end 90px",
+        "aes 42,73,15",
+        "InvalidAccessError",
+        "hmac true false",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "{expected} missing from {lines:?}"
+        );
+    }
+}

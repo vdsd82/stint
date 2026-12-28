@@ -117,7 +117,11 @@ impl Target {
                 let keys = self.tab.run(move |page| {
                     page.with_document(|doc| {
                         SelectorList::parse(&selector)
-                            .map(|s| s.select_all(doc, key))
+                            .map(|s| {
+                                let mut found = s.select_all(doc, key);
+                                found.retain(|found| *found != key);
+                                found
+                            })
                             .map_err(|e| e.to_string())
                     })
                 })??;

@@ -534,7 +534,14 @@ pub fn create_event(
         "uievent" | "uievents" => Interface::UiEvent,
         "mouseevent" | "mouseevents" => Interface::MouseEvent,
         "keyboardevent" => Interface::KeyboardEvent,
-        _ => return Err(cx.throw("NotSupportedError: unknown event interface")),
+        _ => {
+            return Err(cx.error(
+                "NotSupportedError",
+                format!(
+                    "Failed to execute 'createEvent' on 'Document': The provided event type ('{interface_name}') does not exist."
+                ),
+            ));
+        }
     };
     crate::native::events::create(cx, interface)
 }

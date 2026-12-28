@@ -16,13 +16,18 @@
 //! # fn main() {}
 //! ```
 
+mod cache;
 mod client;
 mod cookies;
+mod date;
 mod destination;
 mod error;
+mod flights;
 mod identity;
+mod limiter;
 mod request;
 mod response;
+mod robots;
 
 pub use bytes::Bytes;
 pub use client::{Client, ClientOptions, ProxySetting};
@@ -32,3 +37,4 @@ pub use error::{ErrorKind, NetError};
 pub use identity::{Browser, HONEST_USER_AGENT, Identity, Platform};
 pub use request::{Credentials, Request};
 pub use response::{Body, Response};
+pub use robots::Rules;

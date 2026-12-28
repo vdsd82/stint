@@ -42,6 +42,14 @@ pub enum Route {
     EchoWith {
         headers: Vec<(&'static str, String)>,
     },
+    /// A body with a content type and more headers, sent with
+    /// `Content-Length`: a document that says of itself where it may be
+    /// shown, for one.
+    With {
+        content_type: &'static str,
+        body: Vec<u8>,
+        headers: Vec<(&'static str, String)>,
+    },
     /// Wait, then answer 200 with an empty body.
     Delay { milliseconds: u64 },
     /// The file at the request's path under `root`, typed by its
@@ -55,6 +63,15 @@ impl Route {
             content_type: "text/html; charset=utf-8",
             body: body.as_bytes().to_vec(),
             status: 200,
+        }
+    }
+
+    /// An HTML document sent with more headers.
+    pub fn html_with(body: &str, headers: &[(&'static str, String)]) -> Self {
+        Self::With {
+            content_type: "text/html; charset=utf-8",
+            body: body.as_bytes().to_vec(),
+            headers: headers.to_vec(),
         }
     }
 
@@ -335,6 +352,18 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                 )
                 .await
                 .is_ok()
+            }
+            Route::With {
+                content_type,
+                body,
+                headers: more,
+            } => {
+                let mut headers = vec![(("content-type").to_owned(), (*content_type).to_owned())];
+                headers.extend(
+                    more.iter()
+                        .map(|(name, value)| ((*name).to_owned(), value.clone())),
+                );
+                write(&mut stream, 200, &headers, body, false).await.is_ok()
             }
             Route::Delay { milliseconds } => {
                 tokio::time::sleep(std::time::Duration::from_millis(*milliseconds)).await;

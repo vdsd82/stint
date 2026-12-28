@@ -37,6 +37,10 @@ pub enum Object {
     Rect(Rect),
     /// A `DOMRectList`: the rectangles it holds, each an object already.
     Rects(Vec<NodeKey>),
+    /// A worker's `location`, which reads the realm's own URL.
+    WorkerLocation,
+    /// A worker's `navigator`, which reads what the realm says of itself.
+    WorkerNavigator,
 }
 
 /// What an `Attr` stands for. While it is on an element the element's
@@ -84,7 +88,9 @@ impl Object {
             | Object::Attributes(_)
             | Object::Attr(_)
             | Object::Rect(_)
-            | Object::Rects(_) => None,
+            | Object::Rects(_)
+            | Object::WorkerLocation
+            | Object::WorkerNavigator => None,
         }
     }
 
@@ -114,6 +120,8 @@ impl Object {
             Object::Attr(_) => Interface::Attr,
             Object::Rect(_) => Interface::DomRect,
             Object::Rects(_) => Interface::DomRectList,
+            Object::WorkerLocation => Interface::WorkerLocation,
+            Object::WorkerNavigator => Interface::WorkerNavigator,
         }
     }
 }
@@ -132,6 +140,8 @@ pub struct Store {
     attrs: HashMap<(NodeKey, String), NodeKey>,
     /// The document's style sheet list, once made.
     style_sheets: Option<NodeKey>,
+    /// The worker's `location` and `navigator`, once made.
+    singles: HashMap<Interface, NodeKey>,
 }
 
 impl Store {
@@ -171,6 +181,22 @@ impl Store {
         }
         let key = self.insert(Object::StyleSheetList);
         self.style_sheets = Some(key);
+        key
+    }
+
+    /// The one `location` or `navigator` a worker's global has: the same
+    /// object every time.
+    pub fn singleton(&mut self, interface: Interface) -> NodeKey {
+        if let Some(key) = self.singles.get(&interface) {
+            return *key;
+        }
+        let object = match interface {
+            Interface::WorkerLocation => Object::WorkerLocation,
+            Interface::WorkerNavigator => Object::WorkerNavigator,
+            other => panic!("{:?} is not a realm's single object", other.name()),
+        };
+        let key = self.insert(object);
+        self.singles.insert(interface, key);
         key
     }
 

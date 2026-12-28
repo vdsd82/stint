@@ -1,12 +1,36 @@
 //! A response whose body arrives in chunks.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::error::{ErrorKind, NetError};
+
+/// What became of a body that was read on someone's behalf.
+#[derive(Clone, Debug)]
+pub(crate) enum Kept {
+    /// The whole body, as it was read.
+    Whole(Bytes),
+    /// More came than was to be kept; nothing is.
+    TooLarge,
+    /// The body failed, or was abandoned before it ended.
+    Failed(NetError),
+}
+
+/// Whether a chunk of this length is still worth keeping for another,
+/// asked of each as it comes.
+pub(crate) type Keeping = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+/// What to do with what is read, for another.
+pub(crate) struct Reads {
+    /// The most that is kept; past it, nothing is.
+    pub limit: usize,
+    pub wanted: Keeping,
+    pub done: Box<dyn FnOnce(Kept) + Send>,
+}
 
 /// Chunks still on their way.
 ///
@@ -32,15 +56,66 @@ impl Body {
     where
         S: tokio_stream::Stream<Item = wreq::Result<Bytes>> + Send + 'static,
     {
+        Self::read(stream, None)
+    }
+
+    /// A body that is already whole, which needs no runtime to read.
+    pub(crate) fn whole(bytes: Bytes) -> Self {
+        let (sender, chunks) = mpsc::channel(1);
+        // The reader has it before it asks, and nothing after.
+        let _ = sender.try_send(Ok(bytes));
+        Self { chunks }
+    }
+
+    /// Read a transport stream into a new body, keeping what is read for
+    /// another as `reads` says, when it says.
+    fn read<S>(stream: S, mut keeping: Option<Reads>) -> Self
+    where
+        S: tokio_stream::Stream<Item = wreq::Result<Bytes>> + Send + 'static,
+    {
         let (sender, chunks) = mpsc::channel(Self::QUEUE);
         tokio::spawn(async move {
             let mut stream = std::pin::pin!(stream);
-            while let Some(chunk) = stream.next().await {
-                let failed = chunk.is_err();
+            // What is kept for another: all of it, or none.
+            let (mut kept, mut whole) = (Vec::new(), true);
+            loop {
+                let Some(chunk) = stream.next().await else {
+                    break;
+                };
                 let chunk = chunk.map_err(|error| NetError::from_wreq(&error));
-                if sender.send(chunk).await.is_err() || failed {
+                if let (Some(reads), Ok(data)) = (&keeping, &chunk)
+                    && whole
+                    && (reads.wanted)(data.len())
+                {
+                    if kept.len() + data.len() <= reads.limit {
+                        kept.extend_from_slice(data);
+                    } else {
+                        whole = false;
+                        kept.clear();
+                    }
+                }
+                let abandoned = sender.send(chunk.clone()).await.is_err();
+                let ended = if abandoned {
+                    // Nobody reads the rest, so there is no rest.
+                    Some(NetError::new(ErrorKind::Body, "the response was abandoned"))
+                } else if let Err(error) = &chunk {
+                    Some(error.clone())
+                } else {
+                    None
+                };
+                if let Some(ended) = ended {
+                    if let Some(reads) = keeping.take() {
+                        (reads.done)(Kept::Failed(ended));
+                    }
                     return;
                 }
+            }
+            if let Some(reads) = keeping.take() {
+                (reads.done)(if whole {
+                    Kept::Whole(Bytes::from(kept))
+                } else {
+                    Kept::TooLarge
+                });
             }
         });
         Self { chunks }
@@ -52,7 +127,7 @@ impl Body {
     }
 
     /// The rest of the body, refusing more than `limit` bytes.
-    pub async fn read_to_end(mut self, limit: Option<usize>) -> Result<Vec<u8>, NetError> {
+    pub async fn read_to_end(&mut self, limit: Option<usize>) -> Result<Vec<u8>, NetError> {
         let mut out = Vec::new();
         while let Some(chunk) = self.chunks.recv().await {
             let chunk = chunk?;
@@ -70,27 +145,55 @@ impl Body {
     }
 }
 
+/// A response head: what there is of a response before its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub url: String,
+    pub http_version: &'static str,
+}
+
+impl Head {
+    /// The first value of `name`.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Replace every value of `name` with `value`.
+    pub fn set_header(&mut self, name: &str, value: impl Into<String>) {
+        self.headers
+            .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        self.headers.push((name.to_owned(), value.into()));
+    }
+}
+
 /// A response head and its body.
 pub struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    url: String,
-    http_version: &'static str,
+    head: Head,
     body: Body,
 }
 
 impl fmt::Debug for Response {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
-            .field("status", &self.status)
-            .field("url", &self.url)
-            .field("http_version", &self.http_version)
+            .field("status", &self.head.status)
+            .field("url", &self.head.url)
+            .field("http_version", &self.head.http_version)
             .finish_non_exhaustive()
     }
 }
 
 impl Response {
-    pub(crate) fn from_wreq(response: wreq::Response) -> Self {
+    /// The response the transport gave, keeping what its body reads for
+    /// another as `reads` says of its head.
+    pub(crate) fn from_wreq(
+        response: wreq::Response,
+        reads: impl FnOnce(&Head) -> Option<Reads>,
+    ) -> Self {
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -110,46 +213,54 @@ impl Response {
             wreq::Version::HTTP_09 => "0.9",
             _ => "1.1",
         };
-        let body = Body::pump(response.bytes_stream());
-        Self {
+        let head = Head {
             status,
             headers,
             url,
             http_version,
-            body,
+        };
+        let body = match reads(&head) {
+            None => Body::pump(response.bytes_stream()),
+            Some(reads) => Body::read(response.bytes_stream(), Some(reads)),
+        };
+        Self { head, body }
+    }
+
+    /// A response as it was kept: the head, and a body that is whole.
+    pub(crate) fn from_kept(head: Head, body: Bytes) -> Self {
+        Self {
+            head,
+            body: Body::whole(body),
         }
     }
 
     pub fn status(&self) -> u16 {
-        self.status
+        self.head.status
     }
 
     /// `true` for 2xx.
     pub fn is_ok(&self) -> bool {
-        (200..300).contains(&self.status)
+        (200..300).contains(&self.status())
     }
 
     /// Every header, by lower-cased name, in the order they arrived.
     pub fn headers(&self) -> &[(String, String)] {
-        &self.headers
+        &self.head.headers
     }
 
     /// The first value of `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        self.head.header(name)
     }
 
     /// The URL the response came from, after redirects.
     pub fn url(&self) -> &str {
-        &self.url
+        &self.head.url
     }
 
     /// `"1.1"`, `"2"` or `"3"`.
     pub fn http_version(&self) -> &'static str {
-        self.http_version
+        self.head.http_version
     }
 
     pub fn content_type(&self) -> Option<&str> {
@@ -187,7 +298,7 @@ impl Response {
     }
 
     /// Read the whole body, refusing more than `limit` bytes.
-    pub async fn bytes(self, limit: Option<usize>) -> Result<Vec<u8>, NetError> {
+    pub async fn bytes(mut self, limit: Option<usize>) -> Result<Vec<u8>, NetError> {
         self.body.read_to_end(limit).await
     }
 }

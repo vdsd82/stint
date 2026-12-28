@@ -79,7 +79,16 @@ enum Command {
         settle: u64,
     },
     /// Serve MCP tools over standard input and output.
-    Mcp,
+    Mcp {
+        /// Show what the pages' `iframe` elements show, as frames of their
+        /// own: text and HTML then hold it where the page shows it.
+        #[arg(long)]
+        frames: bool,
+        /// Obey each host's `robots.txt`: do not ask for what it refuses a
+        /// crawler, and leave between requests the wait it asks for.
+        #[arg(long)]
+        obey_robots: bool,
+    },
     /// Extract structured data or Markdown from the rendered document.
     Query {
         url: String,
@@ -91,6 +100,14 @@ enum Command {
         /// A page with none left does not wait.
         #[arg(long, value_name = "MS", default_value_t = 0)]
         settle: u64,
+        /// Show what the pages' `iframe` elements show, as frames of their
+        /// own: text and HTML then hold it where the page shows it.
+        #[arg(long)]
+        frames: bool,
+        /// Obey each host's `robots.txt`: do not ask for what it refuses a
+        /// crawler, and leave between requests the wait it asks for.
+        #[arg(long)]
+        obey_robots: bool,
     },
     /// Run a local JavaScript file inside a page and print its JSON result.
     Run {
@@ -109,11 +126,27 @@ enum Command {
     Serve {
         #[arg(long, default_value_t = 4444)]
         port: u16,
+        /// Show what the pages' `iframe` elements show, as frames of their
+        /// own: text and HTML then hold it where the page shows it.
+        #[arg(long)]
+        frames: bool,
+        /// Obey each host's `robots.txt`: do not ask for what it refuses a
+        /// crawler, and leave between requests the wait it asks for.
+        #[arg(long)]
+        obey_robots: bool,
     },
     /// Serve local DevTools and WebDriver BiDi endpoints on 127.0.0.1.
     Cdp {
         #[arg(long, default_value_t = 9222)]
         port: u16,
+        /// Show what the pages' `iframe` elements show, as frames of their
+        /// own: text and HTML then hold it where the page shows it.
+        #[arg(long)]
+        frames: bool,
+        /// Obey each host's `robots.txt`: do not ask for what it refuses a
+        /// crawler, and leave between requests the wait it asks for.
+        #[arg(long)]
+        obey_robots: bool,
     },
 }
 
@@ -144,14 +177,35 @@ fn main() -> ExitCode {
             output,
             settle,
         } => render::run(url, output, "pdf", settle),
-        Command::Serve { port } => http::serve(port),
-        Command::Mcp => mcp::serve(),
+        Command::Serve {
+            port,
+            frames,
+            obey_robots,
+        } => {
+            tab::Tab::show_frames(frames);
+            tab::Tab::obey_robots(obey_robots);
+            http::serve(port)
+        }
+        Command::Mcp {
+            frames,
+            obey_robots,
+        } => {
+            tab::Tab::show_frames(frames);
+            tab::Tab::obey_robots(obey_robots);
+            mcp::serve()
+        }
         Command::Query {
             url,
             format,
             selector,
             settle,
-        } => query::run(url, &format, selector.as_deref(), None, settle),
+            frames,
+            obey_robots,
+        } => {
+            tab::Tab::show_frames(frames);
+            tab::Tab::obey_robots(obey_robots);
+            query::run(url, &format, selector.as_deref(), None, settle)
+        }
         Command::Run { file, url } => match std::fs::read_to_string(&file) {
             Ok(source) => query::run(url, "", None, Some(source), 0),
             Err(e) => {
@@ -160,6 +214,14 @@ fn main() -> ExitCode {
             }
         },
         Command::Eval { url, script } => query::run(url, "", None, Some(script), 0),
-        Command::Cdp { port } => cdp::serve(port),
+        Command::Cdp {
+            port,
+            frames,
+            obey_robots,
+        } => {
+            tab::Tab::show_frames(frames);
+            tab::Tab::obey_robots(obey_robots);
+            cdp::serve(port)
+        }
     }
 }

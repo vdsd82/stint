@@ -24,13 +24,13 @@ use crate::world::{Collection, Interface};
 pub fn decorate(template: Local<'_, ObjectTemplate>) {
     template.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
-            .getter(length)
+            .getter(interop::asked(length))
             .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
     );
     template.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new()
-            .getter(at)
-            .enumerator(indices),
+            .getter(interop::item(at))
+            .enumerator(interop::named(indices)),
     );
 }
 

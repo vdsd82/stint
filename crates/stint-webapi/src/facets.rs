@@ -1,5 +1,4 @@
-//! What hangs off an element: `style`, `dataset` and `classList`, and the
-//! plain wrapper events are made from.
+//! What hangs off an element: `style`, `dataset` and `classList`.
 //!
 //! Each of the three is a platform object ([`crate::platform`]) whose
 //! members are generated from the IDL. What no IDL member says is what a
@@ -8,32 +7,15 @@
 //! answers, here. A name the prototype holds is left to it.
 
 use v8::{
-    Global, IndexedPropertyHandlerConfiguration, Local, MapFnTo, NamedPropertyDeleterCallback,
-    NamedPropertyEnumeratorCallback, NamedPropertyGetterCallback,
-    NamedPropertyHandlerConfiguration, NamedPropertySetterCallback, ObjectTemplate, PinScope,
-    PropertyCallbackArguments, ReturnValue, Value,
+    IndexedPropertyHandlerConfiguration, Intercepted, Local, NamedPropertyHandlerConfiguration,
+    ObjectTemplate, PinScope, PropertyCallbackArguments, ReturnValue, Value,
 };
 
 use crate::glue::Cx;
-use crate::interop::{self, Thrown};
+use crate::interop::{self, PropArgs, Thrown};
 use crate::native::style::{self, Declaration};
 use crate::platform::Object as Kept;
 use crate::world::Interface;
-
-/// The template of the plain wrapper events are made from.
-pub struct Facets {
-    pub wrapper: Global<ObjectTemplate>,
-}
-
-impl Facets {
-    pub fn build(scope: &PinScope<'_, '_, ()>) -> Facets {
-        let wrapper = v8::ObjectTemplate::new(scope);
-        wrapper.set_internal_field_count(interop::FIELDS);
-        Facets {
-            wrapper: Global::new(scope, wrapper),
-        }
-    }
-}
 
 /// Give the instance template of `interface` what answers the property
 /// names or indices that are not members.
@@ -49,7 +31,7 @@ pub fn decorate(interface: Interface, template: Local<'_, ObjectTemplate>) {
             );
             // A declaration by its position, as `style[0]`.
             template.set_indexed_property_handler(
-                IndexedPropertyHandlerConfiguration::new().getter(style_at),
+                IndexedPropertyHandlerConfiguration::new().getter(interop::item(style_at)),
             );
         }
         Interface::DomStringMap => named(
@@ -63,16 +45,16 @@ pub fn decorate(interface: Interface, template: Local<'_, ObjectTemplate>) {
         Interface::DomTokenList => {
             template.set_indexed_property_handler(
                 IndexedPropertyHandlerConfiguration::new()
-                    .getter(class_list_at)
-                    .enumerator(class_list_enumerate),
+                    .getter(interop::item(class_list_at))
+                    .enumerator(interop::named(class_list_enumerate)),
             );
         }
         _ => {}
     }
 }
 
-/// Answer names on `template` through the four callbacks.
-#[allow(clippy::too_many_arguments)]
+/// Answer names on `template` through the four callbacks, each in the
+/// realm of the element it hangs off.
 fn named<G, S, D, E>(
     template: Local<'_, ObjectTemplate>,
     getter: G,
@@ -80,17 +62,36 @@ fn named<G, S, D, E>(
     deleter: D,
     enumerator: E,
 ) where
-    G: MapFnTo<NamedPropertyGetterCallback>,
-    S: MapFnTo<NamedPropertySetterCallback>,
-    D: MapFnTo<NamedPropertyDeleterCallback>,
-    E: MapFnTo<NamedPropertyEnumeratorCallback>,
+    G: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            PropArgs<'a>,
+            ReturnValue<'r, Value>,
+        ) -> Intercepted,
+    S: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            Local<'a, Value>,
+            PropArgs<'a>,
+            ReturnValue<'r, v8::Boolean>,
+        ) -> Intercepted,
+    D: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            PropArgs<'a>,
+            ReturnValue<'r, v8::Boolean>,
+        ) -> Intercepted,
+    E: Copy + for<'a, 'b, 'r> Fn(&mut PinScope<'a, 'b>, PropArgs<'a>, ReturnValue<'r, v8::Array>),
 {
     template.set_named_property_handler(
         NamedPropertyHandlerConfiguration::new()
-            .getter(getter)
-            .setter(setter)
-            .deleter(deleter)
-            .enumerator(enumerator)
+            .getter(interop::asked(getter))
+            .setter(interop::given(setter))
+            .deleter(interop::removed(deleter))
+            .enumerator(interop::named(enumerator))
             .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
     );
 }

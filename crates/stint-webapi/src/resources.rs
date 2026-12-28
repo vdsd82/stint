@@ -30,6 +30,15 @@ impl Include {
     }
 }
 
+/// What a request for a `blob:` URL is answered with: the realm holds it,
+/// or never did.
+#[derive(Clone, Debug)]
+pub enum Kept {
+    Blob(crate::blobs::Blob),
+    /// Revoked, or never made: a network error, as a browser says.
+    Missing,
+}
+
 /// A request a script made.
 #[derive(Clone, Debug)]
 pub struct Call {
@@ -41,11 +50,21 @@ pub struct Call {
     pub headers: Vec<(String, String)>,
     /// Whether it goes to another origin than the page's.
     pub cross_origin: bool,
+    pub same_origin_only: bool,
+    pub redirect: String,
     pub mode: Mode,
     pub credentials: Include,
+    /// Set for a `blob:` URL, which never reaches the network.
+    pub stored: Option<Kept>,
 }
 
+pub type SyncRequest = std::sync::Arc<dyn Fn(Call, String, String) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Pending {
+    pub stage: &'static str,
+    pub bytes: Vec<u8>,
+    pub redirected: bool,
     pub call: Call,
     callback: Global<v8::Function>,
 }
@@ -108,7 +127,7 @@ fn depth(url: &url::Url) -> u8 {
 }
 
 /// Why a page at `base` may not even ask `url`.
-fn refused(base: &url::Url, url: &url::Url) -> Option<&'static str> {
+pub fn refused(base: &url::Url, url: &url::Url) -> Option<&'static str> {
     if !matches!(url.scheme(), "http" | "https") {
         Some("Only http and https requests are supported")
     } else if !url.username().is_empty() || url.password().is_some() {
@@ -167,13 +186,30 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
         let mut url = base
             .join(&input)
             .map_err(|_| interop::throw(scope, "Invalid URL"))?;
-        if let Some(why) = refused(&base, &url) {
-            return Err(interop::throw(scope, why));
-        }
+        url.set_fragment(None);
+        // A blob URL is answered from what the page holds, looked up as the
+        // request is made: revoked after that, it still answers, as in a
+        // browser. Nothing else is asked of it.
+        let stored = if url.scheme() == "blob" {
+            Some(
+                interop::world(scope)
+                    .blobs
+                    .get(url.as_str())
+                    .cloned()
+                    .map_or(Kept::Missing, Kept::Blob),
+            )
+        } else {
+            if let Some(why) = refused(&base, &url) {
+                return Err(interop::throw(scope, why));
+            }
+            None
+        };
         let cross_origin = base.origin() != url.origin();
         if cross_origin && mode == "same-origin" {
             return Err(interop::throw(scope, "The request is not same-origin"));
         }
+        let same_origin_only = mode == "same-origin";
+        let redirect = interop::string_arg(scope, &args, 8)?;
         let mode = if mode == "no-cors" {
             if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
                 return Err(interop::throw(scope, "The method needs CORS"));
@@ -183,35 +219,40 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
         } else {
             Mode::Cors
         };
-        url.set_fragment(None);
         if interop::world(scope).requests.len() >= 256 {
             return Err(interop::throw(scope, "Too many pending requests"));
         }
+        let call = Call {
+            same_origin_only,
+            redirect,
+            url: url.into(),
+            xhr,
+            method,
+            body,
+            headers,
+            cross_origin,
+            mode,
+            credentials,
+            stored,
+        };
+        if xhr && args.get(9).is_true() {
+            let world = interop::world(scope);
+            let answer = world
+                .sync_request
+                .clone()
+                .and_then(|run| run(call, world.url.clone(), world.origin()));
+            return answer
+                .map(|s| interop::string(scope, &s))
+                .ok_or_else(|| interop::throw(scope, "Failed to load"));
+        }
         interop::world_mut(scope).requests.push_back(Pending {
-            call: Call {
-                url: url.into(),
-                xhr,
-                method,
-                body,
-                headers,
-                cross_origin,
-                mode,
-                credentials,
-            },
+            call,
+            stage: "",
+            bytes: Vec::new(),
+            redirected: false,
             callback,
         });
         Ok(interop::undefined(scope))
-    });
-}
-
-/// Compile the classes a page asked for by name. They share the realm.
-fn platform<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
-    interop::run(scope, &mut rv, |scope| {
-        Ok(bundled(
-            scope,
-            include_str!("platform.js"),
-            include_bytes!(concat!(env!("OUT_DIR"), "/platform.js.bin")),
-        ))
     });
 }
 
@@ -225,6 +266,121 @@ fn template_content<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv
             .and_then(|key| interop::wrap_node(scope, key))
             .map_or_else(|| interop::undefined(scope), Into::into))
     });
+}
+
+/// A custom element name has been defined, which `:defined` asks about.
+fn define_element<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let name = args.get(0).to_rust_string_lossy(scope);
+        interop::world_mut(scope).with_document_mut(|document| document.define_element(name));
+        Ok(interop::undefined(scope))
+    });
+}
+
+/// `new Worker(url, {type, name})`: the object is kept for what the
+/// worker's thread will say, and the start is the loader's to make.
+fn start_worker<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let url = interop::string_arg(scope, &args, 0)?;
+        let module = args.get(1).is_true();
+        let name = interop::string_arg(scope, &args, 2)?;
+        let object = args
+            .get(3)
+            .to_object(scope)
+            .ok_or_else(|| interop::illegal(scope))?;
+        let id = interop::world_mut(scope).workers.start(
+            url.clone(),
+            module,
+            name,
+            Global::new(scope, object),
+        );
+        Ok(interop::number(scope, id as f64))
+    });
+}
+
+/// `worker.postMessage(message, transfer)`: serialized at once, as the
+/// value is now, for the loader to pass on.
+fn post_worker<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let id = interop::number_arg(scope, &args, 0, 0.0)? as u64;
+        if !interop::world(scope).workers.objects.contains_key(&id) {
+            return Ok(interop::undefined(scope));
+        }
+        let said = "Failed to execute 'postMessage' on 'Worker': ";
+        let sent = crate::structured_clone::write(scope, args.get(1), args.get(2), said)?;
+        interop::world_mut(scope).workers.post(id, sent);
+        Ok(interop::undefined(scope))
+    });
+}
+
+/// `worker.terminate()`: nothing more is posted to it, and the loader
+/// ends its thread.
+fn end_worker<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let id = interop::number_arg(scope, &args, 0, 0.0)? as u64;
+        interop::world_mut(scope).workers.end(id);
+        Ok(interop::undefined(scope))
+    });
+}
+
+/// Compile the classes a page asked for by name. They share the realm. The
+/// answer is the factory behind [`made`], which keeps one thing of what
+/// it makes.
+fn platform<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let factory = bundled(
+            scope,
+            include_str!("platform.js"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/platform.js.bin")),
+        );
+        Ok(v8::Function::builder(made)
+            .data(factory)
+            .build(scope)
+            .map_or_else(|| interop::undefined(scope), |made| made.cast()))
+    });
+}
+
+/// Call the platform's factory, after its arguments and then what only
+/// the engine can do for it, which workers need. Note how a `Blob` gives
+/// up its bytes, which `URL.createObjectURL` asks with. The callback's
+/// data is the factory.
+fn made<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    let Ok(factory) = v8::Local::<v8::Function>::try_from(args.data()) else {
+        return;
+    };
+    let mut passed: Vec<_> = (0..args.length()).map(|i| args.get(i)).collect();
+    let engine = v8::Object::new(scope);
+    let socket = v8::Function::new(scope, crate::socket::bridge).unwrap();
+    engine
+        .set(scope, interop::name(scope, "socket").cast(), socket.cast())
+        .unwrap();
+    let start = v8::Function::new(scope, start_worker).unwrap();
+    let post = v8::Function::new(scope, post_worker).unwrap();
+    let end = v8::Function::new(scope, end_worker).unwrap();
+    engine
+        .set(scope, interop::name(scope, "start").cast(), start.cast())
+        .unwrap();
+    engine
+        .set(scope, interop::name(scope, "post").cast(), post.cast())
+        .unwrap();
+    engine
+        .set(scope, interop::name(scope, "end").cast(), end.cast())
+        .unwrap();
+    passed.push(engine.into());
+    let Some(result) = factory.call(scope, args.this().into(), &passed) else {
+        return;
+    };
+    if let Ok(result) = v8::Local::<v8::Object>::try_from(result) {
+        if let Some(reader) = result.get(scope, interop::name(scope, "blobOf").cast())
+            && let Ok(reader) = v8::Local::<v8::Function>::try_from(reader)
+        {
+            interop::world_mut(scope).set_blob_reader(Global::new(scope, reader));
+        }
+        if !interop::world(scope).workers_allowed {
+            let _ = result.delete(scope, interop::name(scope, "Worker").cast());
+        }
+    }
+    rv.set(result);
 }
 
 /// Parse HTML without running loaders or connecting any imported nodes.
@@ -297,17 +453,165 @@ fn bundled<'s>(
     script.unwrap().run(scope).expect("install web bindings")
 }
 
-pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
-    // Keep the document wrapper, including its expandos, for the whole realm.
-    let key = interop::world(scope).document_node();
-    let doc = interop::wrap_node(scope, key).unwrap();
-    interop::world_mut(scope).set_object("document", Global::new(scope, doc));
-    let storage = v8::Function::new(scope, crate::storage::access).unwrap();
-    bundled(
+// Keep the large drawing, animation and crypto bindings off the page load path.
+fn load_extra<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        macro_rules! script {
+            ($name:literal) => {
+                bundled(
+                    scope,
+                    include_str!(concat!($name, ".js")),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".js.bin")),
+                )
+            };
+        }
+        Ok(match interop::string_arg(scope, &args, 0)?.as_str() {
+            "canvas" => script!("canvas"),
+            "animation" => script!("animation"),
+            "subtle" => script!("subtle"),
+            _ => return Err(interop::illegal(scope)),
+        })
+    });
+}
+
+fn load_database<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
+    let init = bundled(
         scope,
-        include_str!("observers.js"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/observers.js.bin")),
+        include_str!("database.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/database.js.bin")),
     );
+    let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+    let exchange = v8::Function::new(scope, crate::storage::database).unwrap();
+    if let Some(value) = init.call(scope, interop::undefined(scope), &[exchange.cast()]) {
+        rv.set(value);
+    }
+}
+
+fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, buffer, 0, len).unwrap().cast()
+}
+
+// Binary APIs keep typed-array slices intact at the V8 boundary.
+fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ring::digest;
+    interop::run(scope, &mut rv, |scope| {
+        let op = interop::string_arg(scope, &args, 0)?;
+        let data = body(scope, &args, 1)?.ok_or_else(|| interop::illegal(scope))?;
+        if op == "draw" {
+            let spec = interop::string_arg(scope, &args, 2)?;
+            let pixels = crate::canvas::draw(data, &spec)
+                .ok_or_else(|| interop::throw(scope, "Invalid drawing"))?;
+            return Ok(array(scope, pixels));
+        }
+        if op == "glyph" {
+            let text = interop::string_arg(scope, &args, 2)?;
+            let size = interop::number_arg(scope, &args, 3, 10.)? as f32;
+            let glyph = crate::canvas::glyph(&text, size)
+                .ok_or_else(|| interop::throw(scope, "No system font available"))?;
+            return Ok(interop::string(scope, &glyph));
+        }
+        if matches!(op.as_str(), "encrypt" | "decrypt" | "sign" | "verify") {
+            let key = body(scope, &args, 2)?.ok_or_else(|| interop::illegal(scope))?;
+            if op == "sign" || op == "verify" {
+                use ring::hmac;
+                let alg = match interop::string_arg(scope, &args, 3)?.as_str() {
+                    "SHA-256" => hmac::HMAC_SHA256,
+                    "SHA-384" => hmac::HMAC_SHA384,
+                    "SHA-512" => hmac::HMAC_SHA512,
+                    _ => return Err(interop::illegal(scope)),
+                };
+                let key = hmac::Key::new(alg, &key);
+                if op == "verify" {
+                    let tag = body(scope, &args, 4)?.ok_or_else(|| interop::illegal(scope))?;
+                    return Ok(interop::boolean(
+                        scope,
+                        hmac::verify(&key, &data, &tag).is_ok(),
+                    ));
+                }
+                return Ok(array(scope, hmac::sign(&key, &data).as_ref().to_vec()));
+            }
+            use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+            let alg = match key.len() {
+                16 => &aead::AES_128_GCM,
+                32 => &aead::AES_256_GCM,
+                _ => return Err(interop::illegal(scope)),
+            };
+            let key =
+                LessSafeKey::new(UnboundKey::new(alg, &key).map_err(|_| interop::illegal(scope))?);
+            let iv = body(scope, &args, 3)?.ok_or_else(|| interop::illegal(scope))?;
+            let nonce =
+                Nonce::try_assume_unique_for_key(&iv).map_err(|_| interop::illegal(scope))?;
+            let aad = Aad::from(body(scope, &args, 4)?.unwrap_or_default());
+            let mut bytes = data;
+            if op == "encrypt" {
+                key.seal_in_place_append_tag(nonce, aad, &mut bytes)
+                    .map_err(|_| interop::illegal(scope))?;
+            } else {
+                let size = key
+                    .open_in_place(nonce, aad, &mut bytes)
+                    .map_err(|_| interop::illegal(scope))?
+                    .len();
+                bytes.truncate(size);
+            }
+            return Ok(array(scope, bytes));
+        }
+        if op == "png" {
+            let width = interop::number_arg(scope, &args, 2, 0.)? as u32;
+            let height = interop::number_arg(scope, &args, 3, 0.)? as u32;
+            if width == 0
+                || height == 0
+                || u64::from(width) * u64::from(height) > 4_194_304
+                || width as usize * height as usize * 4 != data.len()
+            {
+                return Err(interop::illegal(scope));
+            }
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .and_then(|mut writer| writer.write_image_data(&data))
+                .map_err(|_| interop::throw(scope, "PNG encoding failed"))?;
+            return Ok(interop::string(scope, &STANDARD.encode(bytes)));
+        }
+        let alg = match op.as_str() {
+            "SHA-1" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            "SHA-256" => &digest::SHA256,
+            "SHA-384" => &digest::SHA384,
+            "SHA-512" => &digest::SHA512,
+            _ => return Err(interop::throw(scope, "Unknown digest")),
+        };
+        Ok(interop::string(
+            scope,
+            &STANDARD.encode(digest::digest(alg, &data).as_ref()),
+        ))
+    });
+}
+
+pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
+    let storage = v8::Function::new(scope, crate::storage::access).unwrap();
+    if !worker {
+        // Keep the document wrapper, including its expandos, for the whole
+        // realm, and the observers, which all watch a document.
+        let key = interop::world(scope).document_node();
+        let doc = interop::wrap_node(scope, key).unwrap();
+        interop::world_mut(scope).set_object("document", Global::new(scope, doc));
+        let observers = bundled(
+            scope,
+            include_str!("observers.js"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/observers.js.bin")),
+        );
+        let observers = v8::Local::<v8::Function>::try_from(observers).unwrap();
+        let defined = v8::Function::new(scope, define_element).unwrap();
+        observers
+            .call(scope, interop::undefined(scope), &[defined.cast()])
+            .expect("install observers");
+    }
     let factory = bundled(
         scope,
         include_str!("web.js"),
@@ -318,7 +622,7 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
     let platform = v8::Function::new(scope, platform).unwrap();
     let retarget = v8::Function::new(scope, crate::events::retarget).unwrap();
     let content = v8::Function::new(scope, template_content).unwrap();
-    factory
+    let made = factory
         .call(
             scope,
             interop::undefined(scope),
@@ -331,7 +635,16 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
             ],
         )
         .expect("install web APIs");
+    // How another origin's window is stood in for, which only web.js says.
+    if let Ok(made) = v8::Local::<v8::Object>::try_from(made)
+        && let Some(stand_in) = made.get(scope, interop::name(scope, "foreignWindow").cast())
+        && let Ok(stand_in) = stand_in.try_cast::<v8::Function>()
     {
+        interop::world_mut(scope)
+            .frames
+            .set_stand_in(Global::new(scope, stand_in));
+    }
+    if !worker {
         let init = bundled(
             scope,
             include_str!("document.js"),
@@ -347,6 +660,21 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
         )
         .expect("install document APIs");
     }
+    let init = bundled(
+        scope,
+        include_str!("capabilities.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/capabilities.js.bin")),
+    );
+    let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+    let binary = v8::Function::new(scope, binary).unwrap();
+    let database = v8::Function::new(scope, load_database).unwrap();
+    let load = v8::Function::new(scope, load_extra).unwrap();
+    init.call(
+        scope,
+        interop::undefined(scope),
+        &[binary.cast(), database.cast(), load.cast()],
+    )
+    .expect("install capabilities");
 }
 
 /// A number that changes whenever the document does.
@@ -383,12 +711,25 @@ impl crate::Realm {
                 .iter()
                 .map(|(name, value)| format!("{name}:{}\n", value.replace(['\r', '\n'], " ")))
                 .collect();
+            let data = if request.bytes.is_empty() {
+                interop::undefined(tc)
+            } else {
+                let len = request.bytes.len();
+                let store =
+                    v8::ArrayBuffer::new_backing_store_from_vec(request.bytes).make_shared();
+                let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
+                v8::Uint8Array::new(tc, buffer, 0, len).unwrap().cast()
+            };
             let args = [
                 interop::number(tc, status.into()),
-                interop::string(tc, body),
+                interop::string(tc, if request.stage == "end" { "" } else { body }),
                 interop::string(tc, &request.call.url),
                 interop::string(tc, &headers),
                 v8::Boolean::new(tc, opaque).cast(),
+                interop::string(tc, request.stage),
+                data,
+                v8::Boolean::new(tc, request.redirected).cast(),
+                v8::Boolean::new(tc, request.call.cross_origin).cast(),
             ];
             if callback.call(tc, interop::undefined(tc), &args).is_none() {
                 return Err(stint_js::caught!(tc));

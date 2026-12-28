@@ -142,6 +142,29 @@ stint fetch --settle 1000 http://127.0.0.1:3000/
 The output now ends with `Fresh stock`. If a page looks incomplete, try
 `--settle` first.
 
+### Frames
+
+An `iframe` stays empty unless you ask for what it shows:
+
+```sh
+stint fetch --frames --dump html https://example.com/
+```
+
+Each `iframe` then loads its document as a frame of its own, and the text
+and HTML hold it inside the `<iframe>`. A page shows at most 24 frames,
+four deep. See [Frames](README.md#frames).
+
+### Obey robots.txt, and do not hurry
+
+```sh
+stint fetch --obey-robots --rate-limit 500 https://example.com/
+```
+
+With `--obey-robots`, a page a host's `robots.txt` refuses is not asked
+for, and the exit code says the load could not happen. `--rate-limit` waits
+at least that many milliseconds between requests to one host. Both are off
+by default. See [the cache, robots.txt and pacing](README.md#the-cache-robotstxt-and-pacing).
+
 ### Without scripts or timers
 
 ```sh
@@ -506,7 +529,7 @@ The page made no request that Stint can see. The usual reasons are:
 - the request comes later: try `--settle 5000`;
 - a script stopped with an error: `stint fetch --console URL` shows it;
 - the page uses `POST` or another domain, which the report leaves out, or a
-  WebSocket, which Stint does not support;
+  WebSocket, which the endpoint report also excludes;
 - the site wants a login or answered with a check for robots.
 
 ### Write a client
@@ -1172,9 +1195,9 @@ It prints `Account` and `Sign in`.
 
 ### What does not work yet
 
-- Logins that go on by clicking a link or by a script changing `location`.
+- Logins that require a script to change `location` or open another tab.
   Navigate to the address yourself.
-- Uploading files in a form.
+- Opening a native file picker. Use the MCP `set_files` tool with inline base64 data.
 - Playwright's `addCookies`, `cookies`, `storageState` and
   `setExtraHTTPHeaders`.
 - One-time codes, passkeys and robot checks. Do those in your browser.
@@ -1231,8 +1254,8 @@ cargo run --release -p stint-core --example read
   Forms are sent only by [live sessions](#with-the-login-form).
 - Some sites, search engines among them, answer an unknown browser with a
   check page that has no text. Stint does not try to get past those.
-- A WebSocket a page opens never connects, so prices or messages that
-  arrive only that way stay as they were when the page loaded.
+- WebSockets support same-origin and cross-origin connections. Use `--settle` to wait for messages
+  and timer callbacks after the initial load.
 - `serve` and `cdp` have no password. Keep their ports on this machine.
 - Load and automate only sites you are allowed to.
 

@@ -9,6 +9,7 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
     crate::events::install(scope, templates);
     crate::element_tag::install(scope, templates);
     crate::window::install(scope, templates);
+    crate::window::install_shared(scope, templates);
     // What the Web IDL describes. See `bindings.rs`.
     crate::bindings::install(scope, templates);
 }

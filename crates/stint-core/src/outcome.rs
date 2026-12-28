@@ -57,6 +57,9 @@ pub struct LoadOutcome {
     pub challenge: bool,
     /// How many timer callbacks ran.
     pub timers: usize,
+    /// The addresses of the frames the page showed, in the order they were
+    /// attached, when it showed any.
+    pub frames: Vec<String>,
 }
 
 impl LoadOutcome {
@@ -76,6 +79,7 @@ impl LoadOutcome {
             api_calls: Vec::new(),
             challenge: false,
             timers: 0,
+            frames: Vec::new(),
         }
     }
 
@@ -115,6 +119,7 @@ impl fmt::Debug for LoadOutcome {
             .field("timings", &self.timings)
             .field("scripts", &self.scripts)
             .field("timers", &self.timers)
+            .field("frames", &self.frames)
             .finish()
     }
 }

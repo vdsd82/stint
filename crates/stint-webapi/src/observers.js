@@ -1,6 +1,6 @@
 // Non-rendering observers. Geometry uses the same rectangles as the rest
 // of the engine, so it cannot infer visibility from a CSS layout.
-(() => {
+(defined => {
   const expose = (name, value) => Object.defineProperty(globalThis, name,
     {value, writable:true, configurable:true});
   class IntersectionObserver {
@@ -50,15 +50,28 @@
   // the style node's text and do not imply layout or a full cascade.
   const sheets = new WeakMap();
   const inline = () => document.getElementsByTagName('style');
+  let revision = 0;
+  Object.defineProperty(document,'adoptedStyleSheets',{value:[],configurable:true,writable:true});
+  Object.defineProperty(document,'__stintCSSVersion',{get:()=>revision});
   class CSSStyleSheet {
+    replaceSync(text) {
+      if(this.ownerNode) throw new DOMException('Not a constructed sheet','NotAllowedError');
+      this.cssRules.length=0;
+      for(const match of String(text).replace(/\/\*[\s\S]*?\*\//g,'').replace(/@import[^;]*;/gi,'').matchAll(/[^{}]+\{(?:[^{}]|\{[^{}]*\})*\}/g))
+        this.cssRules.push({cssText:match[0].trim()});
+      revision++;
+    }
+    async replace(text) { this.replaceSync(text); return this; }
     constructor() { this.cssRules = []; }
     insertRule(rule, index = 0) {
       if (index < 0 || index > this.cssRules.length) throw new DOMException('Index out of range','IndexSizeError');
+      revision++;
       this.cssRules.splice(index,0,{cssText:String(rule)});
       return index;
     }
     deleteRule(index) {
       if (index < 0 || index >= this.cssRules.length) throw new DOMException('Index out of range','IndexSizeError');
+      revision++;
       this.cssRules.splice(index,1);
     }
   }
@@ -70,9 +83,9 @@
     const text = owner.textContent;
     if (!sheet || sheet.source !== text) {
       sheet = new CSSStyleSheet();
+      sheet.replaceSync(text);
       sheet.ownerNode = owner;
       sheet.source = text;
-      for (const rule of text.match(/[^{}]+\{[^{}]*\}/g) ?? []) sheet.insertRule(rule.trim(),sheet.cssRules.length);
       sheets.set(owner,sheet);
     }
     return sheet;
@@ -84,6 +97,157 @@
     return Reflect.get(target,key);
   }});
   Object.defineProperty(document, 'styleSheets', {configurable:true, get:()=>list});
+
+  // Custom elements. Only a page that defines one pays for them.
+  const NativeElement = HTMLElement;
+  const definitions = new Map(), constructors = new Map(), waiting = new Map();
+  // Wrappers are otherwise dropped when unused, and their class with them.
+  const upgraded = new Map();
+  let upgrading = null, make = null;
+  function Base() {
+    const made = new.target;
+    let element = upgrading;
+    upgrading = null;
+    if (!element) {
+      const name = constructors.get(made);
+      if (!name) throw new TypeError('Illegal constructor');
+      element = make.call(document, name);
+      upgraded.set(element, false);
+    }
+    Object.setPrototypeOf(element, made.prototype);
+    return element;
+  }
+  Object.defineProperty(Base, 'name', {value: 'HTMLElement'});
+  Object.setPrototypeOf(Base, Object.getPrototypeOf(NativeElement));
+  Object.defineProperty(Base, 'prototype', {value: NativeElement.prototype, writable: false});
+  Object.defineProperty(NativeElement.prototype, 'constructor', {value: Base, writable: true, configurable: true});
+  expose('HTMLElement', Base);
+
+  // An error in a page's callback is reported, and stops nothing else.
+  const report = error => queueMicrotask(() => { throw error; });
+  const react = (element, callback, ...args) => {
+    try { element[callback]?.(...args); } catch (error) { report(error); }
+  };
+  function connect(element) {
+    const connected = element.isConnected;
+    if (upgraded.get(element) === connected) return;
+    upgraded.set(element, connected);
+    react(element, connected ? 'connectedCallback' : 'disconnectedCallback');
+  }
+  function upgrade(element) {
+    const definition = definitions.get(element.localName);
+    if (!definition || upgraded.has(element) || element.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;
+    upgraded.set(element, false);
+    upgrading = element;
+    try { new definition.constructor(); }
+    catch (error) { report(error); return; }
+    finally { upgrading = null; }
+    for (const name of definition.observed)
+      if (element.hasAttribute(name)) react(element, 'attributeChangedCallback', name, null, element.getAttribute(name), null);
+    connect(element);
+  }
+  const tree = node => node.nodeType === 1 ? [node, ...node.querySelectorAll('*')]
+    : node.querySelectorAll ? [...node.querySelectorAll('*')] : [];
+  function added(node) {
+    for (const element of tree(node)) {
+      if (!upgraded.has(element)) { if (element.isConnected) upgrade(element); }
+      else {
+        // Moved: it leaves where it was before it arrives.
+        if (upgraded.get(element) && element.isConnected) { upgraded.set(element, false); react(element, 'disconnectedCallback'); }
+        connect(element);
+      }
+    }
+  }
+  const removed = node => { for (const element of tree(node)) if (upgraded.has(element)) connect(element); };
+  // Some of these methods are built on others; only the outermost reports.
+  let changing = false;
+  function hook() {
+    // `where` names the node whose children the call changes.
+    function wrap(proto, name, where, setter = false) {
+      const desc = Object.getOwnPropertyDescriptor(proto, name);
+      const field = setter ? 'set' : 'value';
+      const original = desc?.[field];
+      if (!original || !desc.configurable) return;
+      desc[field] = new Proxy(original, {apply(fn, target, args) {
+        if (changing) return Reflect.apply(fn, target, args);
+        const parents = where(target).filter(Boolean);
+        const before = parents.map(parent => new Set(parent.childNodes));
+        let value;
+        changing = true;
+        try { value = Reflect.apply(fn, target, args); }
+        finally { changing = false; }
+        parents.forEach((parent, i) => {
+          const after = new Set(parent.childNodes);
+          for (const node of before[i]) if (!after.has(node)) removed(node);
+          for (const node of after) if (!before[i].has(node)) added(node);
+        });
+        // A child moved to another place among the same children.
+        if (/^(appendChild|insertBefore|append|prepend)$/.test(name))
+          for (const node of args) if (node?.nodeType === 1 && before.some(set => set.has(node))) added(node);
+        return value;
+      }});
+      Object.defineProperty(proto, name, desc);
+    }
+    const self = target => [target], parent = target => [target.parentNode];
+    for (const key of ['appendChild','insertBefore','removeChild','replaceChild']) wrap(Node.prototype, key, self);
+    wrap(Node.prototype, 'textContent', self, true);
+    for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype])
+      for (const key of ['append','prepend','replaceChildren']) wrap(proto, key, self);
+    for (const proto of [Element.prototype, CharacterData.prototype])
+      for (const key of ['before','after','replaceWith','remove']) wrap(proto, key, parent);
+    wrap(Element.prototype, 'innerHTML', self, true);
+    wrap(Element.prototype, 'outerHTML', parent, true);
+    for (const key of ['insertAdjacentHTML','insertAdjacentElement']) wrap(Element.prototype, key, target => [target, target.parentNode]);
+    for (const key of ['setAttribute','removeAttribute','toggleAttribute']) {
+      const original = Element.prototype[key];
+      Object.defineProperty(Element.prototype, key, {configurable: true, writable: true, enumerable: true, value: new Proxy(original, {apply(fn, target, args) {
+        const definition = upgraded.has(target) && definitions.get(target.localName);
+        const name = String(args[0]).toLowerCase();
+        if (!definition || !definition.observed.includes(name)) return Reflect.apply(fn, target, args);
+        const old = target.getAttribute(name);
+        const value = Reflect.apply(fn, target, args);
+        const now = target.getAttribute(name);
+        if (old !== null || now !== null) react(target, 'attributeChangedCallback', name, old, now, null);
+        return value;
+      }})});
+    }
+    make = Document.prototype.createElement;
+    Object.defineProperty(Document.prototype, 'createElement', {configurable: true, writable: true, enumerable: true, value: new Proxy(make, {apply(fn, target, args) {
+      const element = Reflect.apply(fn, target, args);
+      upgrade(element);
+      return element;
+    }})});
+    // What the parser adds after a definition is upgraded once it is done.
+    if (document.readyState === 'loading')
+      document.addEventListener('DOMContentLoaded', () => { for (const element of tree(document)) upgrade(element); });
+  }
+  const validName = /^[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/;
+  expose('customElements', {
+    define(name, constructor) {
+      name = String(name);
+      if (typeof constructor !== 'function') throw new TypeError('Expected a constructor');
+      if (!validName.test(name)) throw new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError');
+      if (definitions.has(name) || constructors.has(constructor)) throw new DOMException(`"${name}" is already defined`, 'NotSupportedError');
+      if (!make) hook();
+      definitions.set(name, {constructor, observed: Array.from(constructor.observedAttributes ?? [], String)});
+      constructors.set(constructor, name);
+      defined(name);
+      for (const element of document.querySelectorAll('*')) if (element.localName === name) upgrade(element);
+      waiting.get(name)?.resolve(constructor);
+      waiting.delete(name);
+    },
+    get(name) { return definitions.get(name)?.constructor; },
+    getName(constructor) { return constructors.get(constructor) ?? null; },
+    whenDefined(name) {
+      if (definitions.has(name)) return Promise.resolve(definitions.get(name).constructor);
+      if (!waiting.has(name)) {
+        let resolve;
+        waiting.set(name, {promise: new Promise(done => resolve = done), resolve});
+      }
+      return waiting.get(name).promise;
+    },
+    upgrade(root) { for (const element of tree(root)) upgrade(element); },
+  });
 
   // Install mutation instrumentation only in documents using observers.
   const registrations = new Map();
@@ -201,4 +365,4 @@
         return null;
       }};
     }});
-})();
+})

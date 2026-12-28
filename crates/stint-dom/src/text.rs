@@ -58,7 +58,9 @@ const BLOCKS: &[&str] = &[
 /// Elements that end a table cell, whose text sits beside the next cell's.
 const CELLS: &[&str] = &["td", "th"];
 
-/// Elements whose text is never shown.
+/// Elements whose text is never shown. An `iframe` is one of them, unless
+/// what it showed was put inside it, as a page with its frames shown is
+/// handed back: then that is its text, where the page shows it.
 const HIDDEN: &[&str] = &[
     "base", "canvas", "datalist", "embed", "head", "iframe", "img", "input", "link", "meta",
     "noscript", "object", "script", "style", "template",
@@ -134,7 +136,11 @@ impl Lines {
             Some(NodeKind::Document) | Some(NodeKind::Fragment) => {}
             Some(NodeKind::Element) => {
                 let name = document.local_name(key).map_or("", |name| &**name);
-                if HIDDEN.contains(&name) || is_hidden(document, key) {
+                let shown = name == "iframe"
+                    && document
+                        .children(key)
+                        .any(|child| document.element(child).is_some());
+                if (HIDDEN.contains(&name) && !shown) || is_hidden(document, key) {
                     return false;
                 }
                 if PREFORMATTED.contains(&name) {

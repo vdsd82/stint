@@ -101,6 +101,8 @@ pub struct Document {
     document: NodeKey,
     /// Each `<template>` that has contents, to the fragment holding them.
     templates: std::collections::HashMap<NodeKey, NodeKey>,
+    /// The custom element names a script has defined.
+    defined: std::collections::HashSet<String>,
 }
 
 impl Default for Document {
@@ -169,6 +171,7 @@ impl Document {
             instructions: Arena::new(),
             doctypes: Arena::new(),
             templates: Default::default(),
+            defined: Default::default(),
             quirks_mode: QuirksMode::NoQuirks,
             version: 0,
             document,
@@ -217,6 +220,22 @@ impl Document {
         let contents = self.create_document_fragment();
         self.templates.insert(key, contents);
         Some(contents)
+    }
+
+    // --------------------------------------------------------- custom elements
+
+    /// Record that a script has defined the custom element `name`.
+    pub fn define_element(&mut self, name: String) {
+        self.defined.insert(name);
+    }
+
+    /// What `:defined` matches: every element but a custom one that is still
+    /// waiting for its definition.
+    pub fn is_defined(&self, key: NodeKey) -> bool {
+        self.element(key).is_some_and(|element| {
+            let name: &str = &element.name.local;
+            !name.contains('-') || self.defined.contains(name)
+        })
     }
 
     // ---------------------------------------------------------------- queries

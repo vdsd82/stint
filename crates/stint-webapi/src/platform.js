@@ -1,6 +1,6 @@
 // Platform classes many applications need and simple pages do not. Compiled
 // the first time a page reads one of these names. See `lazy` in web.js.
-(retarget => {
+((retarget, engine) => {
   'use strict';
   const bytesOf = data => {
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -141,7 +141,10 @@
         if (this.#queue.length + this.#waiting.length !== before) this.#pull();
       }, reason => this.#controller.error(reason));
     }
+    #disturbed = false;
+    get disturbed() { return this.#disturbed; }
     #read() {
+      this.#disturbed = true;
       if (this.#queue.length) {
         const value = this.#queue.shift();
         if (this.#closing && !this.#queue.length) this.#finish('closed');
@@ -153,6 +156,7 @@
       return new Promise((resolve, reject) => { this.#waiting.push({resolve, reject}); this.#pull(); });
     }
     async #cancel(reason) {
+      this.#disturbed = true;
       if (this.#state === 'errored') throw this.#error;
       if (this.#state === 'closed') return;
       this.#queue = [];
@@ -347,6 +351,10 @@
     AnimationEvent: [Event, {animationName: '', elapsedTime: 0, pseudoElement: ''}],
     TransitionEvent: [Event, {propertyName: '', elapsedTime: 0, pseudoElement: ''}],
     ClipboardEvent: [Event, {clipboardData: null}],
+  };
+  // Those of a window's user interface descend from its `UIEvent` and
+  // `MouseEvent`, which a worker's global scope does not have.
+  if (typeof UIEvent !== 'undefined') Object.assign(events, {
     FocusEvent: [UIEvent, {relatedTarget: null}],
     InputEvent: [UIEvent, {data: null, inputType: '', isComposing: false}],
     CompositionEvent: [UIEvent, {data: ''}],
@@ -354,7 +362,7 @@
     PointerEvent: [MouseEvent, {pointerId: 0, width: 1, height: 1, pressure: 0, pointerType: '', isPrimary: false}],
     WheelEvent: [MouseEvent, {deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0}],
     DragEvent: [MouseEvent, {dataTransfer: null}],
-  };
+  });
   const eventClasses = Object.fromEntries(Object.entries(events)
     .map(([name, [base, fields]]) => [name, eventClass(name, base, fields)]));
 
@@ -453,24 +461,83 @@
     binaryType = 'blob';
     extensions = '';
     protocol = '';
-    constructor(address) {
-      super();
-      const url = new URL(address, document.URL);
-      const scheme = {'http:': 'ws:', 'https:': 'wss:'}[url.protocol] ?? url.protocol;
-      if (!/^wss?:$/.test(scheme) || url.hash) throw new DOMException('Invalid WebSocket address', 'SyntaxError');
-      this.url = scheme + url.href.slice(url.protocol.length);
-      setTimeout(() => {
-        this.readyState = 3;
-        console.warn('WebSocket connections are not supported');
-        this.dispatchEvent(new Event('error'));
-        this.dispatchEvent(new eventClasses.CloseEvent('close', {code: 1006}));
-      }, 0);
+    #id;
+    #poll() {
+      const raw = engine.socket('poll', this.#id, '');
+      if (raw) {
+        const [kind,value,reason] = JSON.parse(raw);
+        if (kind === 'error' || kind === 'close') {
+          this.readyState = 3;
+          if (kind === 'error') this.dispatchEvent(new Event('error'));
+          this.dispatchEvent(new eventClasses.CloseEvent('close', {code:value??1006, reason:reason??'', wasClean:kind==='close'}));
+          return;
+        }
+        if (kind === 'open') {
+          if (this.readyState === 0) {
+            this.readyState = 1;
+            this.protocol = value;
+            this.dispatchEvent(new Event('open'));
+          }
+        } else {
+          let data = value;
+          if (kind === 'binary') {
+            const bytes = Uint8Array.from(atob(value), ch=>ch.charCodeAt(0));
+            data = this.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
+          }
+          this.dispatchEvent(new eventClasses.MessageEvent('message', {data,origin:new URL(this.url).origin}));
+        }
+      }
+      setTimeout(()=>this.#poll(),raw ? 0 : 10);
     }
-    send() { if (this.readyState === 0) throw new DOMException('Still connecting', 'InvalidStateError'); }
-    close() { if (this.readyState < 2) this.readyState = 2; }
+    constructor(address, protocols=[]) {
+      super();
+      const url = new URL(address, typeof document === 'undefined' ? location.href : document.URL);
+      const scheme = {'http:': 'ws:', 'https:': 'wss:'}[url.protocol] ?? url.protocol;
+      protocols = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+      if (!/^wss?:$/.test(scheme) || url.href.includes('#') || new Set(protocols).size !== protocols.length ||
+          protocols.some(p=>!/^[!#$%&'*+.^_\x60|~0-9a-z-]+$/i.test(p))) throw new DOMException('Invalid WebSocket address or protocol', 'SyntaxError');
+      this.url = scheme + url.href.slice(url.protocol.length);
+      this.#id = engine.socket('open', this.url, protocols.join(', '));
+      setTimeout(()=>this.#poll(),0);
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException('Still connecting', 'InvalidStateError');
+      if (this.readyState !== 1) return;
+      if (data instanceof Blob || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        const bytes = data instanceof Blob ? blobBytes(data) : bytesOf(data);
+        let raw = '';
+        for(let i=0;i<bytes.length;i+=8192) raw+=String.fromCharCode(...bytes.subarray(i,i+8192));
+        engine.socket('binary',this.#id,btoa(raw));
+      } else engine.socket('text',this.#id,String(data));
+    }
+    close(code=1000,reason='') {
+      if (code!==1000 && !(code>=3000 && code<=4999)) throw new DOMException('Invalid close code','InvalidAccessError');
+      if (new TextEncoder().encode(reason).length>123) throw new DOMException('Reason too long','SyntaxError');
+      if (this.readyState<2) {
+        engine.socket('close',this.#id,JSON.stringify([code,String(reason)]));
+        this.readyState=2;
+      }
+    }
   }
   for (const [i, name] of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].entries())
     for (const at of [WebSocket, WebSocket.prototype]) Object.defineProperty(at, name, {value: i, enumerable: true});
+
+  // A dedicated worker: the engine runs its thread, and what the thread
+  // says back is an event here.
+  class Worker extends EventTarget {
+    onmessage = null;
+    onmessageerror = null;
+    onerror = null;
+    #id;
+    constructor(address, {type = 'classic', name = ''} = {}) {
+      super();
+      if (type !== 'classic' && type !== 'module')
+        throw new TypeError(`Failed to construct 'Worker': Unknown worker type '${type}'.`);
+      this.#id = engine.start(new URL(address, document.baseURI).href, type === 'module', String(name), this);
+    }
+    postMessage(message, transfer = []) { engine.post(this.#id, message, transfer); }
+    terminate() { engine.end(this.#id); }
+  }
 
   function structuredClone(value) {
     const seen = new Map();
@@ -489,7 +556,7 @@
       if (v instanceof Map) { const m = keep(new Map()); for (const [k, x] of v) m.set(copy(k), copy(x)); return m; }
       if (v instanceof Set) { const s = keep(new Set()); for (const x of v) s.add(copy(x)); return s; }
       if (v instanceof Error) return keep(Object.assign(new (globalThis[v.name] ?? Error)(v.message), {stack: v.stack}));
-      if (v instanceof Node || v === globalThis) throw new DOMException('The value could not be cloned', 'DataCloneError');
+      if ((typeof Node !== 'undefined' && v instanceof Node) || v === globalThis) throw new DOMException('The value could not be cloned', 'DataCloneError');
       const made = keep(Array.isArray(v) ? new Array(v.length) : {});
       for (const key of Object.keys(v)) made[key] = copy(v[key]);
       return made;
@@ -527,13 +594,6 @@
     port2 = new MessagePort();
     constructor() { MessagePort.link(this.port1, this.port2); }
   }
-  function postMessage(data, options) {
-    const wanted = typeof options === 'object' ? options?.targetOrigin ?? '/' : options ?? '/';
-    if (wanted !== '*' && wanted !== '/' && new URL(wanted).origin !== origin) return;
-    const copy = structuredClone(data);
-    setTimeout(() => dispatchEvent(new eventClasses.MessageEvent('message', {data: copy, origin, source: globalThis})), 0);
-  }
-
   let blobBytes;
   class Blob {
     #bytes;
@@ -556,6 +616,9 @@
       return new ReadableStream({start(c) { if (bytes.length) c.enqueue(bytes.slice()); c.close(); }});
     }
   }
+  // What `URL.createObjectURL` keeps of a `Blob`: its bytes and its type,
+  // or nothing for what is not one. The native `URL` asks with it.
+  const blobOf = blob => blob instanceof Blob ? [blobBytes(blob), blob.type] : null;
   class File extends Blob {
     constructor(parts, name, options = {}) {
       super(parts, options);
@@ -585,19 +648,73 @@
       });
     }
   }
+  const fileToken = {};
+  class FileList {
+    constructor(token, files) {
+      if (token !== fileToken) throw new TypeError('Illegal constructor');
+      files.forEach((file, i) => Object.defineProperty(this, i, {value:file, enumerable:true}));
+      Object.defineProperty(this, 'length', {value:files.length});
+      Object.freeze(this);
+    }
+    item(index) { return this[index] ?? null; }
+    [Symbol.iterator]() { return Array.prototype.values.call(this); }
+  }
+  class DataTransfer {
+    #files = [];
+    get files() { return new FileList(fileToken, this.#files); }
+    constructor() {
+      const files = this.#files;
+      this.items = {
+        get length() { return files.length; },
+        add(file) {
+          if (!(file instanceof File)) throw new TypeError('Expected a File');
+          files.push(file);
+          return {kind:'file', type:file.type, getAsFile:()=>file};
+        },
+        remove(i) { files.splice(i, 1); },
+        clear() { files.length = 0; },
+      };
+    }
+  }
   class FormData {
     #entries = [];
-    constructor(form) {
-      if (form) for (const el of form.querySelectorAll('input[name],select[name],textarea[name]'))
-        if (!el.disabled && !(/^(checkbox|radio)$/.test(el.type) && !el.checked) && !/^(submit|button|reset|image|file)$/.test(el.type))
-          this.append(el.getAttribute('name'), el.value);
+    constructor(form, submitter) {
+      if (form) for (const el of form.elements) {
+        const name = el.getAttribute('name');
+        if (!name || el.disabled || el.closest('fieldset[disabled]') || el.closest('datalist')) continue;
+        if (el === submitter) this.append(name, el.value);
+        else if (el.localName === 'select') {
+          for (const option of el.selectedOptions) if (!option.disabled) this.append(name, option.value);
+        } else if (el.files) {
+          if (!el.files.length) this.append(name, new File([], '', {type:'application/octet-stream'}));
+          for (const file of el.files) this.append(name, file);
+        } else if (/^(checkbox|radio)$/.test(el.type)) {
+          if (el.checked) this.append(name, el.getAttribute('value') ?? 'on');
+        } else if (/^(input|textarea)$/.test(el.localName) && !/^(submit|button|reset|image)$/.test(el.type)) this.append(name, el.value);
+      }
     }
-    append(name, value) { this.#entries.push([String(name), value instanceof Blob ? value : String(value)]); }
+    append(name, value, filename) {
+      if (value instanceof Blob) {
+        if (!(value instanceof File) || filename !== undefined)
+          value = new File([value], filename ?? 'blob', {type:value.type, lastModified:value.lastModified});
+      } else {
+        if (filename !== undefined) throw new TypeError('Expected a Blob');
+        value = String(value);
+      }
+      this.#entries.push([String(name), value]);
+    }
+    // The controlled tab passes JSON to its navigation driver.
+    __stintMultipart() {
+      const [bytes, mime] = bodyOf(this);
+      let raw = '';
+      for (let i=0; i<bytes.length; i+=8192) raw += String.fromCharCode(...bytes.subarray(i,i+8192));
+      return {mime, base64:btoa(raw)};
+    }
     delete(name) { this.#entries = this.#entries.filter(([k]) => k !== String(name)); }
     get(name) { return this.#entries.find(([k]) => k === String(name))?.[1] ?? null; }
     getAll(name) { return this.#entries.filter(([k]) => k === String(name)).map(([, v]) => v); }
     has(name) { return this.#entries.some(([k]) => k === String(name)); }
-    set(name, value) { this.delete(name); this.append(name, value); }
+    set(name, value, filename) { this.delete(name); this.append(name, value, filename); }
     forEach(fn, receiver) { for (const [k, v] of this) fn.call(receiver, v, k, this); }
     *entries() { yield* this.#entries; }
     *keys() { for (const [k] of this.#entries) yield k; }
@@ -617,7 +734,7 @@
     for (const [name, value] of body) {
       const head = `--${line}\r\nContent-Disposition: form-data; name="${quoted(name)}"`;
       if (value instanceof Blob)
-        parts.push(`${head}; filename="${quoted(value.name ?? 'blob')}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`, value, '\r\n');
+        parts.push(`${head}; filename="${quoted(value.name ?? 'blob')}"\r\nContent-Type: ${/^[\x20-\x7e]+$/.test(value.type) ? value.type : 'application/octet-stream'}\r\n\r\n`, value, '\r\n');
       else parts.push(`${head}\r\n\r\n${value.replace(/\r\n?|\n/g, '\r\n')}\r\n`);
     }
     parts.push(`--${line}--\r\n`);
@@ -658,7 +775,7 @@
     if (height !== undefined) image.setAttribute('height', height);
     return image;
   }
-  Image.prototype = HTMLImageElement.prototype;
+  if (typeof HTMLElement !== 'undefined') Image.prototype = HTMLImageElement.prototype;
   function Option(text = '', value, selected = false) {
     const option = document.createElement('option');
     option.textContent = text;
@@ -666,11 +783,11 @@
     if (selected) option.setAttribute('selected', '');
     return option;
   }
-  Option.prototype = HTMLOptionElement.prototype;
+  if (typeof HTMLElement !== 'undefined') Option.prototype = HTMLOptionElement.prototype;
 
   return {
-    bodyOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
-    AbortController, AbortSignal, MessageChannel, MessagePort, postMessage, structuredClone, reportError,
-    Blob, File, FileReader, FormData, ResizeObserver, WebSocket, Image, Option, ...eventClasses,
+    bodyOf, blobOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
+    AbortController, AbortSignal, MessageChannel, MessagePort, structuredClone, reportError,
+    Blob, File, FileReader, FileList, DataTransfer, FormData, ResizeObserver, WebSocket, Worker, Image, Option, ...eventClasses,
   };
 })

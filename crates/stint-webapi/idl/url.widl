@@ -1,6 +1,7 @@
 // The URL Standard's `URL`, from https://url.spec.whatwg.org/#api, as
-// Stint implements it. `searchParams` is in `web.js`, and
-// `href` is on the prototype here, not unforgeable.
+// Stint implements it, with the two statics the File API puts on it.
+// `searchParams` is in `web.js`, and `href` is on the prototype here, not
+// unforgeable.
 
 [Exposed=*]
 interface URL {
@@ -8,6 +9,11 @@ interface URL {
 
   static URL? parse(USVString url, optional USVString base);
   static boolean canParse(USVString url, optional USVString base);
+
+  // Browsers take a `MediaSource` here too, which has no picture to show.
+  // A `Blob` is the platform's own class, so the native function reads it.
+  static DOMString createObjectURL(Blob blob);
+  static undefined revokeObjectURL(USVString url);
 
   stringifier attribute USVString href;
   readonly attribute USVString origin;

@@ -219,3 +219,64 @@ fn a_script_cannot_send_a_form_to_another_site() {
     assert!(said[2].contains("POST /echo"), "{}", said[2]);
     assert!(said[2].contains("sec-fetch-site:cross-site"), "{}", said[2]);
 }
+
+#[test]
+fn link_activation_respects_cancellation_and_nested_targets() {
+    let (_runtime, server) = serve(vec![
+        (
+            "/",
+            Route::html(
+                r#"<a href="/other" id="cancel">stay</a><a href="/next"><span>go</span></a>
+        <script>document.querySelector('#cancel').addEventListener('click',e=>e.preventDefault())</script>"#,
+            ),
+        ),
+        ("/next", Route::html("<body>arrived</body>")),
+    ]);
+    let said = session(&server, "/", &[click("#cancel"), click("span"), read()]);
+    assert_eq!(said[0], "ok", "{said:?}");
+    assert!(said[1].contains("/next"), "{said:?}");
+    assert_eq!(said[2], r#""arrived""#);
+}
+
+#[test]
+fn selected_files_reach_formdata_and_multipart_navigation() {
+    let (_runtime, server) = serve(vec![
+        (
+            "/",
+            Route::html(
+                r#"<form action="/echo" method="post" enctype="multipart/form-data">
+        <input type="file" name="docs" multiple required><button>go</button></form>"#,
+            ),
+        ),
+        ("/echo", Route::EchoRequest),
+    ]);
+    let said = session(
+        &server,
+        "/",
+        &[
+            (
+                "set_files",
+                json!({"selector":"input","files":[{"name":"a.txt","type":"text/plain","base64":"aGVsbG8="},{"name":"b.txt","base64":"d29ybGQ="}]}),
+            ),
+            (
+                "evaluate",
+                json!({"script":"new FormData(document.querySelector('form')).getAll('docs').map(f=>[f.name,f.size])"}),
+            ),
+            click("button"),
+            read(),
+        ],
+    );
+    assert_eq!(said[1], r#"[["a.txt",5],["b.txt",5]]"#, "{said:?}");
+    let sent: String = serde_json::from_str(&said[3]).unwrap();
+    for part in [
+        "POST /echo",
+        "multipart/form-data; boundary=",
+        "filename=\"a.txt\"",
+        "text/plain",
+        "hello",
+        "filename=\"b.txt\"",
+        "world",
+    ] {
+        assert!(sent.contains(part), "{part} missing from {said:?}");
+    }
+}

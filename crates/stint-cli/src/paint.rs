@@ -142,7 +142,21 @@ pub fn snapshot(tab: &Tab, format: &str, size: (u32, u32)) -> Result<Vec<u8>, St
                 }
             }
         }
-        if let Some(img) = b.image.as_ref().and_then(|src| images.get(src)) {
+        let bitmap = b.image.as_deref().and_then(|src| {
+            use base64::Engine;
+            let data = src.strip_prefix("data:image/png;base64,")?;
+            if data.len() > 24 << 20 {
+                return None;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
+            decode(bytes, &mut memory)
+        });
+        if let Some(img) = bitmap
+            .as_ref()
+            .or_else(|| b.image.as_ref().and_then(|src| images.get(src)))
+        {
             budget = budget
                 .checked_sub((right - left) * (bottom - top))
                 .ok_or("Paint limit exceeded")?;
@@ -255,6 +269,22 @@ fn pdf(w: usize, h: usize, jpeg: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paints_live_canvas_pixels_over_the_css_background() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut tab = Tab::new(rt.handle(), Default::default());
+        tab.load("about:blank").unwrap();
+        query::evaluate(&tab,r#"(()=>{
+            document.body.innerHTML='<style>body{margin:0}canvas{background:blue}</style><canvas width=2 height=1></canvas>';
+            const ctx=document.querySelector('canvas').getContext('2d');
+            ctx.fillStyle='red';
+            ctx.fillRect(0,0,1,1);
+        })()"#.into()).unwrap();
+        let png = snapshot(&tab, "png", (4, 4)).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(img.get_pixel(1, 0).0, [0, 0, 255]);
+    }
     #[test]
     fn renders_external_css_and_translucent_image() {
         use stint_testing::{FixtureServer, Route};

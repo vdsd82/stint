@@ -27,6 +27,8 @@
 
 pub mod budget;
 mod cors;
+mod frames;
+mod framing;
 pub mod loader;
 pub mod options;
 pub mod outcome;
@@ -34,6 +36,7 @@ mod page;
 pub mod resources;
 mod scripts;
 pub mod shape;
+mod worker;
 
 pub use budget::Budget;
 pub use loader::load;

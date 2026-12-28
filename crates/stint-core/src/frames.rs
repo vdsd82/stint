@@ -1,0 +1,69 @@
+//! The frames of a page: how many it may show and how deep, and where
+//! what they show goes in the document the page hands back.
+
+use std::collections::HashMap;
+
+use stint_dom::{Document, NodeKey, import_subtree, import_subtree_as};
+
+use crate::page::Shown;
+
+/// How many frames one page may show, the top-level one aside. Each is a
+/// realm with a document of its own, all on the one isolate.
+pub const MAX_FRAMES: usize = 24;
+
+/// How deep frames may nest: a frame the top-level document shows is one
+/// deep.
+pub const MAX_DEPTH: u8 = 4;
+
+/// A copy of a document, as it is while the page is live: what a reader
+/// of the page is given, where the page's own document stays where it is.
+/// With which node of the copy is which node of the original.
+pub(crate) fn copy_of(document: &Document) -> (Document, HashMap<NodeKey, NodeKey>) {
+    let mut copy = Document::new();
+    let mut keys = HashMap::new();
+    for child in document
+        .children(document.document_node())
+        .collect::<Vec<_>>()
+    {
+        if let Some(imported) = import_subtree_as(&mut copy, document, child, &mut keys) {
+            copy.append_child(copy.document_node(), imported);
+        }
+    }
+    (copy, keys)
+}
+
+/// Put what each frame shows inside the `iframe` that shows it, so that a
+/// reader of the page's document reads the frames where they are. A
+/// frame's own frames go into the frame first, so the deepest come first.
+/// An `iframe` that has left its document shows nothing.
+pub(crate) fn inline(document: &mut Document, shown: &mut [Shown]) {
+    for at in (0..shown.len()).rev() {
+        let Some((parent, element)) = shown[at].shown_by else {
+            continue;
+        };
+        let (frames, over) = shown.split_at_mut(at);
+        let into: &mut Document = if parent == 0 {
+            document
+        } else {
+            &mut frames[parent - 1].document
+        };
+        let from = &over[0].document;
+        if !into.contains(element) {
+            continue;
+        }
+        // What the frame shows is what is in its body.
+        let root = from
+            .elements_by_tag_name(from.document_node(), "body")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                from.document_element()
+                    .unwrap_or_else(|| from.document_node())
+            });
+        for child in from.children(root).collect::<Vec<_>>() {
+            if let Some(copy) = import_subtree(into, from, child) {
+                into.append_child(element, copy);
+            }
+        }
+    }
+}

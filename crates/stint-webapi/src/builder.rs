@@ -1,22 +1,18 @@
 //! Building a realm's interface templates.
 //!
-//! Each interface is one `FunctionTemplate`. Its prototype template gets the
-//! methods and the accessor descriptors; its instance template gets three
-//! internal fields for the wrapper key and, for nodes and events, the
-//! property interceptor that answers the accessors. The window is the
-//! global object, and its accessors are its own properties, as a browser's
-//! are.
-
-use std::sync::Arc;
+//! Each interface is one `FunctionTemplate`. Its prototype template gets
+//! the methods and the accessor descriptors; its instance template gets
+//! three internal fields for the wrapper key and, where an interface
+//! answers names or indices that are not members, the property handler
+//! that answers them. The window is the global object, and its accessors
+//! are its own properties, as a browser's are.
 
 use v8::{
-    AccessorConfiguration, AccessorNameGetterCallback, AccessorNameSetterCallback,
-    FunctionCallback, FunctionTemplate, Local, Object, ObjectTemplate, PinScope, PropertyAttribute,
-    ReturnValue,
+    AccessorConfiguration, FunctionTemplate, Local, Object, ObjectTemplate, PinScope,
+    PropertyAttribute, ReturnValue, Value,
 };
 
-use crate::accessor;
-use crate::interop::{self, FIELDS};
+use crate::interop::{self, Args, FIELDS, PropArgs, Rv};
 use crate::world::Interface;
 
 /// Every interface template of a realm, in the order they were built:
@@ -64,19 +60,6 @@ impl<'s> Templates<'s> {
     }
 }
 
-/// Whether JavaScript may build one with `new`: the events. Everything
-/// else is only ever made by the engine.
-fn constructible(interface: Interface) -> bool {
-    matches!(
-        interface,
-        Interface::Event
-            | Interface::CustomEvent
-            | Interface::UiEvent
-            | Interface::MouseEvent
-            | Interface::KeyboardEvent
-    )
-}
-
 /// The constructor of an interface no script may build, as a browser
 /// has it: `Illegal constructor`.
 fn refuse_construction(
@@ -111,8 +94,6 @@ fn bare<'s>(
     } else if interface == Interface::DomException {
         // An `Error` in its own right, which the generator does not make.
         crate::dom_exception::constructor_template(scope)
-    } else if constructible(interface) {
-        crate::events::constructor_template(scope, interface)
     } else {
         // Not one a script may build. A template with no callback would
         // make an empty instance when a script tried.
@@ -151,67 +132,17 @@ fn bare<'s>(
     template
 }
 
-/// Declare a read-and-write accessor of `interface`: on its prototype for
-/// scripts to find, and answered on its instances. See [`crate::accessor`].
-#[allow(clippy::too_many_arguments)]
-pub fn accessor_on<G, S>(
-    scope: &PinScope<'_, '_, ()>,
-    templates: &Templates<'_>,
-    interface: Interface,
-    name: &str,
-    getter: G,
-    setter: S,
-) where
-    G: for<'s, 'i, 'a, 'r> Fn(
-            &mut PinScope<'s, 'i>,
-            Local<'a, v8::Name>,
-            v8::PropertyCallbackArguments<'a>,
-            ReturnValue<'r, v8::Value>,
-        ) + 'static,
-    S: for<'s, 'i, 'a> Fn(
-            &mut PinScope<'s, 'i>,
-            Local<'a, v8::Name>,
-            Local<'a, v8::Value>,
-            v8::PropertyCallbackArguments<'a>,
-        ) + 'static,
-{
-    accessor::declare(
-        scope,
-        interface,
-        name,
-        Arc::new(getter),
-        Some(Arc::new(setter)),
-    );
-    accessor::describe(scope, templates, interface, name, true);
-}
-
-/// Declare a read-only accessor of `interface`.
-pub fn readonly_on<G>(
-    scope: &PinScope<'_, '_, ()>,
-    templates: &Templates<'_>,
-    interface: Interface,
-    name: &str,
-    getter: G,
-) where
-    G: for<'s, 'i, 'a, 'r> Fn(
-            &mut PinScope<'s, 'i>,
-            Local<'a, v8::Name>,
-            v8::PropertyCallbackArguments<'a>,
-            ReturnValue<'r, v8::Value>,
-        ) + 'static,
-{
-    accessor::declare(scope, interface, name, Arc::new(getter), None);
-    accessor::describe(scope, templates, interface, name, false);
-}
-
-/// Add a method to a prototype.
-pub fn method<'s>(
+/// Add a method to a prototype. It answers for the window it was called
+/// on, which may be another frame's.
+pub fn method<'s, F>(
     scope: &PinScope<'s, '_, ()>,
     prototype: Local<'s, ObjectTemplate>,
     name: &str,
-    callback: impl v8::MapFnTo<FunctionCallback>,
-) {
-    let function = v8::FunctionTemplate::new(scope, callback);
+    callback: F,
+) where
+    F: Copy + for<'a, 'b> Fn(&mut PinScope<'a, 'b>, Args<'a>, Rv<'a>),
+{
+    let function = v8::FunctionTemplate::new(scope, interop::called(callback));
     // As in a browser, an interface's members are not enumerable.
     prototype.set_with_attr(
         interop::name(scope, name),
@@ -220,44 +151,95 @@ pub fn method<'s>(
     );
 }
 
-/// Add a read-and-write accessor to an instance template.
-pub fn accessor<'s>(
+/// Add a method that says it takes `length` arguments, as the platform's
+/// own do: `setTimeout` is of length 1. It answers for the window it was
+/// called on, which may be another frame's.
+pub fn method_taking<'s, F>(
+    scope: &PinScope<'s, '_, ()>,
+    prototype: Local<'s, ObjectTemplate>,
+    name: &str,
+    length: i32,
+    callback: F,
+) where
+    F: Copy + for<'a, 'b> Fn(&mut PinScope<'a, 'b>, Args<'a>, Rv<'a>),
+{
+    let function = v8::FunctionTemplate::builder(interop::called(callback))
+        .length(length)
+        .build(scope);
+    prototype.set_with_attr(
+        interop::name(scope, name),
+        function.cast(),
+        PropertyAttribute::DONT_ENUM,
+    );
+}
+
+/// Add a read-and-write accessor to an instance template. Each answers
+/// for the window it was read from or written to, which may be another
+/// frame's.
+pub fn accessor<'s, G, S>(
     scope: &PinScope<'s, '_, ()>,
     instance: Local<'s, ObjectTemplate>,
     name: &str,
-    getter: impl v8::MapFnTo<AccessorNameGetterCallback>,
-    setter: impl v8::MapFnTo<AccessorNameSetterCallback>,
-) {
+    getter: G,
+    setter: S,
+) where
+    G: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            PropArgs<'a>,
+            ReturnValue<'r, Value>,
+        ),
+    S: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            Local<'a, Value>,
+            PropArgs<'a>,
+            ReturnValue<'r, ()>,
+        ),
+{
     instance.set_accessor_with_configuration(
         interop::name(scope, name),
-        AccessorConfiguration::new(getter)
-            .setter(setter)
+        AccessorConfiguration::new(interop::read(getter))
+            .setter(interop::written(setter))
             .property_attribute(PropertyAttribute::DONT_ENUM),
     );
 }
 
-/// Add a read-only accessor to an instance template.
-pub fn readonly<'s>(
+/// Add a read-only accessor to an instance template, answering for the
+/// window it was read from.
+pub fn readonly<'s, G>(
     scope: &PinScope<'s, '_, ()>,
     instance: Local<'s, ObjectTemplate>,
     name: &str,
-    getter: impl v8::MapFnTo<AccessorNameGetterCallback>,
-) {
+    getter: G,
+) where
+    G: Copy
+        + for<'a, 'b, 'r> Fn(
+            &mut PinScope<'a, 'b>,
+            Local<'a, v8::Name>,
+            PropArgs<'a>,
+            ReturnValue<'r, Value>,
+        ),
+{
     instance.set_accessor_with_configuration(
         interop::name(scope, name),
-        AccessorConfiguration::new(getter)
+        AccessorConfiguration::new(interop::read(getter))
             .property_attribute(PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM),
     );
 }
 
-/// Add a method to an object.
-pub fn object_method<'s>(
+/// Add a method to an object, answering for the window that keeps it.
+pub fn object_method<'s, F>(
     scope: &PinScope<'s, '_>,
     object: Local<'s, Object>,
     name: &str,
-    callback: impl v8::MapFnTo<FunctionCallback>,
-) {
-    let function = v8::FunctionTemplate::new(scope, callback)
+    callback: F,
+) where
+    F: Copy + for<'a, 'b> Fn(&mut PinScope<'a, 'b>, Args<'a>, Rv<'a>),
+{
+    let function = v8::FunctionTemplate::new(scope, interop::called(callback))
         .get_function(scope)
         .expect("function");
     let _ = object.define_own_property(
@@ -266,17 +248,6 @@ pub fn object_method<'s>(
         function.cast(),
         PropertyAttribute::DONT_ENUM,
     );
-}
-
-/// Put a constant on a constructor and its prototype.
-pub fn constant<'s>(
-    scope: &PinScope<'s, '_>,
-    constructor: Local<'s, v8::Function>,
-    name: &str,
-    value: u32,
-) {
-    let value = v8::Integer::new_from_unsigned(scope, value).cast::<v8::Value>();
-    fixed(scope, constructor, name, value);
 }
 
 /// Put a value on a constructor and its prototype as a constant is: not

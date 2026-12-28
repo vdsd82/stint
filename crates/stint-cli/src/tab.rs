@@ -2,6 +2,7 @@
 //! the channel, never V8 handles. Dropping the last sender closes a tab.
 use std::sync::{
     Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Sender},
 };
 use std::time::Duration;
@@ -25,6 +26,14 @@ enum Job {
     ),
     Run(Action),
 }
+
+/// Whether pages opened from now on show what their `iframe`s show, as a
+/// browser started with `--frames` has it.
+static FRAMES: AtomicBool = AtomicBool::new(false);
+
+/// Whether pages opened from now on obey `robots.txt`, as a browser started
+/// with `--obey-robots` has it.
+static ROBOTS: AtomicBool = AtomicBool::new(false);
 
 /// What the tabs of one browser context share, and a login lives in: local
 /// storage, and the client with its cookies and connections.
@@ -92,6 +101,10 @@ fn control(
 impl Tab {
     pub fn new(io: &tokio::runtime::Handle, session: Shared) -> Self {
         let (tx, rx) = mpsc::channel();
+        // Pages this tab opens show their frames and obey `robots.txt` as
+        // the browser was told.
+        let frames = FRAMES.load(Ordering::Relaxed);
+        let robots = ROBOTS.load(Ordering::Relaxed);
         let io = io.clone();
         std::thread::spawn(move || {
             let mut options = Options {
@@ -110,6 +123,8 @@ impl Tab {
                 options.viewport = Some(size);
                 options.trace_api = trace;
                 options.settle = settle;
+                options.frames = frames;
+                options.network.robots = robots;
                 let mut loaded = false;
                 next = Err(mpsc::RecvError);
                 let outcome = control(&io, &request, &options, &session, |page| {
@@ -144,6 +159,15 @@ impl Tab {
             settle: Duration::ZERO,
         }
     }
+    /// Say whether pages opened from now on, in any tab, show what their
+    /// `iframe`s show.
+    pub fn show_frames(from_now_on: bool) {
+        FRAMES.store(from_now_on, Ordering::Relaxed);
+    }
+    /// Say whether pages opened from now on, in any tab, obey `robots.txt`.
+    pub fn obey_robots(from_now_on: bool) {
+        ROBOTS.store(from_now_on, Ordering::Relaxed);
+    }
     pub fn load(&mut self, url: &str) -> Result<(), String> {
         self.open(Request::new(url, Destination::Document))
     }
@@ -177,7 +201,13 @@ impl Tab {
             ));
         }
         let mut request = Request::new(url, Destination::Document).with_referrer(&self.url);
-        if let (Some(mime), Some(body)) = (form["mime"].as_str(), form["body"].as_str()) {
+        if let (Some(mime), Some(encoded)) = (form["mime"].as_str(), form["base64"].as_str()) {
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| e.to_string())?;
+            request = request.with_header("content-type", mime).with_body(data);
+        } else if let (Some(mime), Some(body)) = (form["mime"].as_str(), form["body"].as_str()) {
             request = request.with_form(mime, body);
         }
         Ok(Submitted::Form(request))

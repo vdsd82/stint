@@ -33,6 +33,9 @@ pub enum ErrorKind {
     /// The body was larger than the caller allows.
     #[error("body too large")]
     TooLarge,
+    /// The host's `robots.txt` does not allow the request.
+    #[error("not allowed by robots.txt")]
+    Robots,
     /// Anything else.
     #[error("network error")]
     Other,

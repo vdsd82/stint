@@ -166,7 +166,8 @@ dictionary DOMRectInit {
     unrestricted double height = 0;
 };
 
-[Exposed=Window]
+// Geometry is a worker's too, as the Geometry Interfaces say.
+[Exposed=(Window,Worker)]
 interface DOMRect {
     constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
     attribute unrestricted double x;
@@ -230,6 +231,13 @@ interface HTMLElement : Element {
     undefined click();
     undefined focus(optional FocusOptions options = {});
     undefined blur();
+
+    // From `HTMLIFrameElement`: every element is an `HTMLElement` here, and
+    // one that is not an `iframe` shows no frame, so it answers `null`. The
+    // document is `any`, as it is a node of another frame, which that
+    // frame wraps as its own.
+    readonly attribute WindowProxy? contentWindow;
+    readonly attribute any contentDocument;
 
     // Reflected from the element interfaces.
     [CEReactions] attribute DOMString alt;

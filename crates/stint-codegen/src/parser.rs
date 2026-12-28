@@ -152,7 +152,7 @@ impl Parser<'_> {
                 idl.typedefs.push(Typedef { name, type_ });
             } else if self.eat_ident("callback") {
                 if self.eat_ident("interface") {
-                    self.interface(ext, false, false, &mut idl)?;
+                    self.interface(ext, false, true, &mut idl)?;
                     continue;
                 }
                 let name = self.expect_ident()?;
@@ -203,6 +203,7 @@ impl Parser<'_> {
             members,
             partial,
             mixin,
+            callback,
         });
         Ok(())
     }
@@ -244,6 +245,9 @@ impl Parser<'_> {
         }
         let inherit = self.eat_ident("inherit");
         let stringifier = self.eat_ident("stringifier");
+        // A stringifier comes first in what the standards write:
+        // `stringifier readonly attribute USVString href`.
+        let readonly = readonly || (stringifier && self.eat_ident("readonly"));
         let attribute = self.eat_ident("attribute");
         if attribute {
             return Ok(Member::Attribute(self.attribute(

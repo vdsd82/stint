@@ -71,7 +71,13 @@ pub fn query_selector(
     selectors: String,
 ) -> Result<Option<NodeKey>, Thrown> {
     let list = selectors_of(cx, &selectors)?;
-    Ok(cx.read(|_, document| list.select_first(document, this)))
+    // The selector may match `this` too, but only what is below it counts.
+    Ok(
+        cx.read(|_, document| match list.select_first(document, this) {
+            Some(first) if first == this => list.select_all(document, this).get(1).copied(),
+            first => first,
+        }),
+    )
 }
 
 pub fn query_selector_all(
@@ -80,7 +86,8 @@ pub fn query_selector_all(
     selectors: String,
 ) -> Result<Platform, Thrown> {
     let list = selectors_of(cx, &selectors)?;
-    let found = cx.read(|_, document| list.select_all(document, this));
+    let mut found = cx.read(|_, document| list.select_all(document, this));
+    found.retain(|node| *node != this);
     fresh(cx, Interface::NodeList, Collection::Fixed(found))
 }
 

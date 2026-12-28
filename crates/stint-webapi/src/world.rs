@@ -122,7 +122,12 @@ pub struct Listen {
 #[derive(Debug, Clone)]
 pub struct Listener {
     pub id: u64,
+    /// What is called: the function, or for an object a function that
+    /// calls its `handleEvent`.
     pub callback: Global<Function>,
+    /// The function, or the object, the script registered: what says a
+    /// listener is the same one as another.
+    pub original: Global<Value>,
     /// The flags it was registered with.
     pub how: Listen,
 }
@@ -259,6 +264,11 @@ pub struct Input {
     pub shift_key: bool,
     pub alt_key: bool,
     pub meta_key: bool,
+    /// Whether there is a window the event is for: a browser gives its own
+    /// UI events one, and a script gives one to those it makes.
+    pub view: bool,
+    pub repeat: bool,
+    pub location: u32,
 }
 
 /// One event, from its creation to the end of its dispatch.
@@ -268,8 +278,18 @@ pub struct EventData {
     pub kind: String,
     pub bubbles: bool,
     pub cancelable: bool,
+    /// Whether the event would cross into a shadow tree. There are none,
+    /// so scripts only see what they set.
+    pub composed: bool,
+    /// Whether a constructor or `initEvent` gave the event its type: what
+    /// `dispatchEvent` insists on.
+    pub initialized: bool,
     pub detail: Option<Global<Value>>,
+    /// What `relatedTarget` was told to be.
+    pub related: Option<Global<Value>>,
     pub input: Input,
+    /// From the target up to the window, while the event is dispatched.
+    pub path: Vec<Target>,
     /// Milliseconds since the realm was created.
     pub time_stamp: f64,
     pub target: Option<Target>,
@@ -278,7 +298,10 @@ pub struct EventData {
     pub phase: u8,
     pub stopped: bool,
     pub stopped_immediately: bool,
+    /// The canceled flag: `preventDefault` was called and could take.
     pub default_prevented: bool,
+    /// A passive listener is running, whose `preventDefault` cannot take.
+    pub in_passive_listener: bool,
     pub in_dispatch: bool,
     /// Whether the engine, rather than a script, made it.
     pub trusted: bool,
@@ -298,8 +321,12 @@ impl EventData {
             kind,
             bubbles,
             cancelable,
+            composed: false,
+            initialized: true,
             detail: None,
+            related: None,
             input: Input::default(),
+            path: Vec::new(),
             time_stamp,
             target: None,
             current_target: None,
@@ -307,8 +334,17 @@ impl EventData {
             stopped: false,
             stopped_immediately: false,
             default_prevented: false,
+            in_passive_listener: false,
             in_dispatch: false,
             trusted: false,
+        }
+    }
+
+    /// Set the canceled flag: `preventDefault`, a handler that returned
+    /// `false`, or `returnValue` set to `false`. A passive listener cannot.
+    pub fn cancel(&mut self) {
+        if self.cancelable && !self.in_passive_listener {
+            self.default_prevented = true;
         }
     }
 }
@@ -347,11 +383,15 @@ pub enum Interface {
     DomRect,
     DomRectList,
     DomException,
+    WorkerLocation,
+    WorkerNavigator,
+    WorkerGlobalScope,
+    DedicatedWorkerGlobalScope,
 }
 
 impl Interface {
     /// Every interface, in a stable order that matches a realm's tables.
-    pub const ALL: [Interface; 30] = [
+    pub const ALL: [Interface; 34] = [
         Interface::EventTarget,
         Interface::Node,
         Interface::Document,
@@ -382,6 +422,10 @@ impl Interface {
         Interface::DomRect,
         Interface::DomRectList,
         Interface::DomException,
+        Interface::WorkerLocation,
+        Interface::WorkerNavigator,
+        Interface::WorkerGlobalScope,
+        Interface::DedicatedWorkerGlobalScope,
     ];
 
     /// Its position in [`Interface::ALL`].
@@ -425,7 +469,25 @@ impl Interface {
             Self::DomRect => "DOMRect",
             Self::DomRectList => "DOMRectList",
             Self::DomException => "DOMException",
+            Self::WorkerLocation => "WorkerLocation",
+            Self::WorkerNavigator => "WorkerNavigator",
+            Self::WorkerGlobalScope => "WorkerGlobalScope",
+            Self::DedicatedWorkerGlobalScope => "DedicatedWorkerGlobalScope",
         }
+    }
+
+    /// Whether the IDL exposes the interface to the global scope `global`,
+    /// a `Window` or a `Worker`. An interface the IDL says nothing about
+    /// is on every global; so are the two bound by hand.
+    pub fn exposed_to(self, global: &str) -> bool {
+        if self == Self::Window {
+            return global == "Window";
+        }
+        let said = crate::bindings::INTERFACES
+            .iter()
+            .find(|info| info.name == self.name())
+            .map_or(&[][..], |info| info.exposed);
+        said.is_empty() || said.contains(&"*") || said.contains(&global)
     }
 
     /// The interface it inherits from.
@@ -456,7 +518,11 @@ impl Interface {
             | Self::NamedNodeMap
             | Self::DomRect
             | Self::DomRectList
-            | Self::DomException => None,
+            | Self::DomException
+            | Self::WorkerLocation
+            | Self::WorkerNavigator => None,
+            Self::WorkerGlobalScope => Some(Self::EventTarget),
+            Self::DedicatedWorkerGlobalScope => Some(Self::WorkerGlobalScope),
         }
     }
 
@@ -487,10 +553,8 @@ impl Interface {
 pub struct Interfaces {
     prototypes: Vec<Global<Object>>,
     constructors: Vec<Global<Function>>,
-    /// The instance templates, which carry each interface's accessors.
+    /// The instance templates, which carry each interface's property handlers.
     instances: Vec<Global<ObjectTemplate>>,
-    /// Makes the plain part of a wrapper: three internal fields, nothing else.
-    wrapper: Global<ObjectTemplate>,
 }
 
 impl Interfaces {
@@ -499,17 +563,14 @@ impl Interfaces {
         prototypes: Vec<Global<Object>>,
         constructors: Vec<Global<Function>>,
         instances: Vec<Global<ObjectTemplate>>,
-        facets: crate::facets::Facets,
     ) -> Self {
         assert_eq!(prototypes.len(), Interface::ALL.len());
         assert_eq!(constructors.len(), Interface::ALL.len());
         assert_eq!(instances.len(), Interface::ALL.len());
-        let crate::facets::Facets { wrapper } = facets;
         Self {
             prototypes,
             constructors,
             instances,
-            wrapper,
         }
     }
 
@@ -526,10 +587,6 @@ impl Interfaces {
     pub fn instance(&self, interface: Interface) -> Global<ObjectTemplate> {
         self.instances[interface.index()].clone()
     }
-
-    pub fn wrapper(&self) -> Global<ObjectTemplate> {
-        self.wrapper.clone()
-    }
 }
 
 /// The document, and what is still making it. There is one per realm,
@@ -543,14 +600,104 @@ enum Dom {
 /// The most console entries kept; older ones are dropped.
 const CONSOLE_LIMIT: usize = 5_000;
 
+/// Fetches a classic script for `importScripts`, in place: its code, or
+/// why it could not be had.
+pub type Import = Box<dyn FnMut(&str) -> Result<String, String>>;
+
+/// What a dedicated worker's global scope queues for the thread that
+/// runs it. A window's realm has one too, and never uses it.
+#[derive(Default)]
+pub struct WorkerSide {
+    /// The messages `postMessage` sent, serialized, oldest first.
+    pub outbox: std::collections::VecDeque<crate::structured_clone::Sent>,
+    /// `close()` was called: nothing more runs once the task at hand is
+    /// done.
+    pub closing: bool,
+    /// A module worker, which has no `importScripts`.
+    pub module: bool,
+    /// Fetches a classic script for `importScripts`, in place.
+    pub import: Option<Import>,
+}
+
+/// `new Worker(...)`, which only the loader can start.
+pub struct WorkerStart {
+    pub id: u64,
+    pub url: String,
+    /// Whether the script is a module.
+    pub module: bool,
+    pub name: String,
+}
+
+/// What a window's scripts ask of workers, which only the loader can do.
+/// A worker's realm has one too, and never uses it.
+#[derive(Default)]
+pub struct Workers {
+    /// `new Worker(...)`, oldest first.
+    pub starts: std::collections::VecDeque<WorkerStart>,
+    /// The `Worker` objects scripts made, by id: what a worker's thread
+    /// says back is an event at one of them.
+    pub objects: HashMap<u64, v8::Global<v8::Object>>,
+    /// `postMessage`, serialized when it was made, oldest first.
+    pub posts: std::collections::VecDeque<(u64, crate::structured_clone::Sent)>,
+    /// `terminate()`, for the loader to end the thread.
+    pub ends: std::collections::VecDeque<u64>,
+    next_id: u64,
+}
+
+impl Workers {
+    /// Note the `Worker` object a script made, and what it asks for. The
+    /// worker is given an id, which what it says comes back under.
+    pub(crate) fn start(
+        &mut self,
+        url: String,
+        module: bool,
+        name: String,
+        object: v8::Global<v8::Object>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.objects.insert(id, object);
+        self.starts.push_back(WorkerStart {
+            id,
+            url,
+            module,
+            name,
+        });
+        id
+    }
+
+    /// `postMessage` to the worker `id`, if the page still has it.
+    pub(crate) fn post(&mut self, id: u64, sent: crate::structured_clone::Sent) {
+        if self.objects.contains_key(&id) {
+            self.posts.push_back((id, sent));
+        }
+    }
+
+    /// `terminate()`: nothing more reaches the worker from here on, and
+    /// the loader ends its thread.
+    pub(crate) fn end(&mut self, id: u64) {
+        self.objects.remove(&id);
+        self.ends.push_back(id);
+    }
+}
+
 /// Everything one realm's scripts can reach.
 pub struct World {
+    pub sockets_allowed: bool,
+    pub(crate) sockets: std::collections::HashMap<usize, crate::socket::Socket>,
+    pub sync_request: Option<crate::resources::SyncRequest>,
     pub handles: HashMap<String, v8::Global<v8::Value>>,
     pub modules: crate::modules::Graph,
     pub storage: crate::storage::Storage,
     /// The session's cookies, if it keeps any.
     pub cookies: Option<std::sync::Arc<dyn crate::cookies::Cookies>>,
     pub requests: std::collections::VecDeque<crate::resources::Pending>,
+    /// What `URL.createObjectURL` put under a `blob:` URL.
+    pub blobs: crate::blobs::Store,
+    pub worker: WorkerSide,
+    pub workers: Workers,
+    /// Whether scripts may make workers, which is the loader's to say.
+    pub workers_allowed: bool,
     /// The document's URL.
     pub url: String,
     pub referrer: String,
@@ -565,6 +712,11 @@ pub struct World {
     pub viewport: (u32, u32),
     /// What `window.name` holds.
     pub window_name: String,
+    /// The other frames of the page, as this realm knows them.
+    pub frames: crate::frames::Frames,
+    /// The origin and the base URL of the frame that shows this one,
+    /// which an `about:blank` document takes as its own.
+    inherited: Option<(String, String)>,
     started_at: Instant,
     /// The same moment on the wall clock, for `performance.timeOrigin`.
     created: SystemTime,
@@ -586,6 +738,13 @@ pub struct World {
     external: HashMap<NodeKey, String>,
     listeners: HashMap<(Target, String), Vec<Listener>>,
     next_listener: u64,
+    /// The listeners an `AbortSignal` is to remove when it aborts, by
+    /// listener id.
+    signals: HashMap<u64, (Target, String)>,
+    /// How a `Blob` a script made gives up its bytes: `[bytes, type]`, or
+    /// nothing for what is not one. The platform says when it is installed;
+    /// until then nothing is a `Blob`.
+    blob_reader: Option<Global<Function>>,
     timers: Vec<Timer>,
     next_timer: u32,
     events: Arena<EventData>,
@@ -596,8 +755,6 @@ pub struct World {
     objects: HashMap<String, Global<v8::Object>>,
     /// The live collections scripts read, by what each lists.
     collections: std::cell::RefCell<HashMap<Collection, Live>>,
-    /// What each interface's accessors do. See [`crate::accessor`].
-    pub(crate) accessors: crate::accessor::Table,
 }
 
 impl World {
@@ -608,6 +765,16 @@ impl World {
             modules: Default::default(),
             url: options.url.clone(),
             requests: Default::default(),
+            sync_request: None,
+            sockets: Default::default(),
+            sockets_allowed: false,
+            blobs: Default::default(),
+            worker: WorkerSide {
+                module: options.module_worker,
+                ..WorkerSide::default()
+            },
+            workers: Default::default(),
+            workers_allowed: true,
             storage: Default::default(),
             cookies: None,
             referrer: options.referrer.clone(),
@@ -618,6 +785,8 @@ impl World {
             webdriver: options.webdriver,
             viewport: options.viewport,
             window_name: String::new(),
+            frames: Default::default(),
+            inherited: options.inherited.clone(),
             started_at: Instant::now(),
             created: SystemTime::now(),
             dom: Dom::Parsing(Box::new(HtmlParser::new())),
@@ -633,10 +802,11 @@ impl World {
             external: HashMap::new(),
             listeners: HashMap::new(),
             next_listener: 1,
+            signals: HashMap::new(),
+            blob_reader: None,
             timers: Vec::new(),
             next_timer: 1,
             collections: std::cell::RefCell::new(HashMap::new()),
-            accessors: crate::accessor::Table::default(),
             events: Arena::new(),
             platform_objects: crate::platform::Store::default(),
             console: Vec::new(),
@@ -662,6 +832,17 @@ impl World {
     /// A kept window object by name.
     pub fn object(&self, name: &str) -> Option<Global<v8::Object>> {
         self.objects.get(name).cloned()
+    }
+
+    /// Note how a `Blob` gives up its bytes, which the platform answers
+    /// with when it is installed.
+    pub(crate) fn set_blob_reader(&mut self, reader: Global<Function>) {
+        self.blob_reader = Some(reader);
+    }
+
+    /// How a `Blob` gives up its bytes, once the platform is installed.
+    pub(crate) fn blob_reader(&self) -> Option<Global<Function>> {
+        self.blob_reader.clone()
     }
 
     /// Milliseconds since the realm was created.
@@ -922,14 +1103,25 @@ impl World {
 
     /// The document's origin, as `window.origin` spells it.
     pub fn origin(&self) -> String {
+        if let Some((origin, _)) = &self.inherited {
+            return origin.clone();
+        }
         url::Url::parse(&self.url)
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_default()
     }
 
+    /// What relative URLs in the document are resolved against: its own
+    /// address, or the one it inherited.
+    pub fn base(&self) -> &str {
+        self.inherited
+            .as_ref()
+            .map_or(self.url.as_str(), |(_, base)| base.as_str())
+    }
+
     /// Resolve `url` against the document's.
     pub fn resolve(&self, url: &str) -> Option<String> {
-        let base = url::Url::parse(&self.url).ok()?;
+        let base = url::Url::parse(self.base()).ok()?;
         base.join(url).ok().map(|joined| joined.to_string())
     }
 
@@ -970,7 +1162,7 @@ impl World {
 
     /// The prototype a wrapper of `tag` for `key` shows.
     pub fn wrapper_interface(&self, tag: u32, key: NodeKey) -> Interface {
-        match tag {
+        match crate::interop::kind_of(tag) {
             crate::interop::NODE => self
                 .with_document(|document| Interface::for_node(document, key))
                 .unwrap_or(Interface::Node),
@@ -986,12 +1178,14 @@ impl World {
 
     // ---- Listeners ----
 
-    /// Register `callback` for `kind` on `target`. Returns its id.
+    /// Register `callback` for `kind` on `target`, which the script gave as
+    /// `original`. Returns its id.
     pub fn add_listener(
         &mut self,
         target: Target,
         kind: &str,
         callback: Global<Function>,
+        original: Global<Value>,
         how: Listen,
     ) -> u64 {
         let id = self.next_listener;
@@ -1001,26 +1195,45 @@ impl World {
             // An `on*` handler replaces the one before it.
             listeners.retain(|listener| !listener.how.handler);
         }
-        listeners.push(Listener { id, callback, how });
+        listeners.push(Listener {
+            id,
+            callback,
+            original,
+            how,
+        });
         id
     }
 
     /// What is registered for `kind` on `target`, as id, capture flag and
-    /// callback. Ids are what [`World::remove_listeners`] takes.
+    /// what the script gave as the listener. Ids are what
+    /// [`World::remove_listeners`] takes.
     pub fn listeners_with_ids(
         &self,
         target: Target,
         kind: &str,
-    ) -> Vec<(u64, bool, Global<Function>)> {
+    ) -> Vec<(u64, bool, Global<Value>)> {
         self.listeners
             .get(&(target, kind.to_owned()))
             .map(|listeners| {
                 listeners
                     .iter()
-                    .map(|listener| (listener.id, listener.how.capture, listener.callback.clone()))
+                    .map(|listener| (listener.id, listener.how.capture, listener.original.clone()))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Have the listener `id` removed when the signal it was registered
+    /// with aborts.
+    pub fn arm_signal(&mut self, id: u64, target: Target, kind: &str) {
+        self.signals.insert(id, (target, kind.to_owned()));
+    }
+
+    /// The signal of listener `id` aborted: remove the listener.
+    pub fn released(&mut self, id: u64) {
+        if let Some((target, kind)) = self.signals.remove(&id) {
+            self.remove_listeners(target, &kind, &[id]);
+        }
     }
 
     /// Copies of the listeners for `kind` on `target` with this capture
@@ -1035,6 +1248,16 @@ impl World {
                     .cloned()
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    /// Copies of every listener for `kind` on `target`, in the order they
+    /// were registered: what runs at the target, whatever their capture
+    /// flag, as the DOM Standard says.
+    pub fn listeners_in_order(&self, target: Target, kind: &str) -> Vec<Listener> {
+        self.listeners
+            .get(&(target, kind.to_owned()))
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -1209,6 +1432,11 @@ impl World {
     /// How many timers are pending, animation frames included.
     pub fn pending_timers(&self) -> usize {
         self.timers.len()
+    }
+
+    /// When the next timer falls due, if any is pending.
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.timers.iter().map(|timer| timer.due).min()
     }
 }
 

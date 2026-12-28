@@ -26,11 +26,162 @@ const READABLE: [&str; 7] = [
 pub(crate) async fn send(
     client: &Client,
     outside: Option<&Client>,
-    call: Call,
+    mut call: Call,
+    page: &str,
+    mut origin: &str,
+    limit: usize,
+    events: Option<(usize, &crate::resources::Sender, bool)>,
+) -> Result<Reply, String> {
+    let base = url::Url::parse(page).map_err(|_| String::new())?;
+    let mut anonymous = outside.cloned();
+    let max_hops = client.options().max_redirects.min(20);
+    for hop in 0..=max_hops {
+        if call.cross_origin && anonymous.is_none() {
+            anonymous = Some(client.anonymous().map_err(|_| String::new())?);
+        }
+        let (mut response, exposed) = one(client, anonymous.as_ref(), &call, page, origin).await?;
+        let status = response.status();
+        let opaque = call.cross_origin && call.mode == Mode::NoCors;
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response.header("location")
+        {
+            if call.redirect == "manual" {
+                return Ok(Reply {
+                    status,
+                    opaque: true,
+                    stage: "manual",
+                    ..Reply::default()
+                });
+            }
+            if hop == max_hops || call.redirect == "error" {
+                return Err(String::new());
+            }
+            let current = url::Url::parse(&call.url).map_err(|_| String::new())?;
+            let mut next = current.join(location).map_err(|_| String::new())?;
+            next.set_fragment(None);
+            if let Some(why) = stint_webapi::resources::refused(&base, &next) {
+                return Err(why.into());
+            }
+            if current.origin() != next.origin() {
+                if call.same_origin_only {
+                    return Err(String::new());
+                }
+                if call.cross_origin {
+                    origin = "null";
+                }
+                call.cross_origin = true;
+                call.headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            }
+            if (matches!(status, 301 | 302) && call.method == "POST")
+                || (status == 303 && !matches!(call.method.as_str(), "GET" | "HEAD"))
+            {
+                call.method = "GET".into();
+                call.body = None;
+                call.headers.retain(|(name, _)| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "content-length"
+                            | "content-type"
+                            | "content-encoding"
+                            | "content-language"
+                            | "content-location"
+                    )
+                });
+            }
+            call.url = next.into();
+            continue;
+        }
+        let mut reply = Reply {
+            status,
+            opaque,
+            url: call.url,
+            redirected: hop > 0,
+            foreign: call.cross_origin,
+            ..Reply::default()
+        };
+        if opaque {
+            return Ok(reply);
+        }
+        let all = !call.cross_origin
+            || (!call.credentials.other_origins() && exposed.iter().any(|name| name == "*"));
+        reply.headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .filter(|(name, _)| {
+                !name.starts_with("set-cookie")
+                    && (all
+                        || READABLE.contains(&name.as_str())
+                        || exposed.iter().any(|item| item.eq_ignore_ascii_case(name)))
+            })
+            .collect();
+        reply.mime = response.mime().unwrap_or_default().to_owned();
+        if call.method != "HEAD" && response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(String::new());
+        }
+        if let Some((id, sender, trace)) = events
+            .filter(|_| !call.xhr && call.method != "HEAD" && !matches!(status, 204 | 205 | 304))
+        {
+            let head = Reply {
+                status,
+                stage: "headers",
+                url: reply.url.clone(),
+                headers: reply.headers.clone(),
+                foreign: reply.foreign,
+                redirected: reply.redirected,
+                ..Reply::default()
+            };
+            sender.send((id, head)).await.map_err(|_| String::new())?;
+            let mut size = 0;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.body_mut().chunk().await {
+                let chunk = chunk.map_err(|_| String::new())?;
+                if chunk.len() > limit - size {
+                    return Err(String::new());
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+                size += chunk.len();
+                if trace && !call.cross_origin {
+                    bytes.extend_from_slice(&chunk);
+                }
+                sender
+                    .send((
+                        id,
+                        Reply {
+                            status,
+                            stage: "chunk",
+                            bytes: chunk.to_vec(),
+                            ..Reply::default()
+                        },
+                    ))
+                    .await
+                    .map_err(|_| String::new())?;
+            }
+            reply.stage = "end";
+            reply.text = decode(&bytes);
+        } else {
+            reply.text = decode(
+                &response
+                    .bytes(Some(limit))
+                    .await
+                    .map_err(|_| String::new())?,
+            );
+        }
+        return Ok(reply);
+    }
+    Err(String::new())
+}
+
+async fn one(
+    client: &Client,
+    outside: Option<&Client>,
+    call: &Call,
     page: &str,
     origin: &str,
-    limit: usize,
-) -> Result<Reply, String> {
+) -> Result<(Response, Vec<String>), String> {
     let kind = if call.xhr {
         Destination::Xhr
     } else {
@@ -42,15 +193,15 @@ pub(crate) async fn send(
     for (name, value) in &call.headers {
         request = request.with_header(name, value);
     }
-    if let Some(body) = call.body {
+    if let Some(body) = call.body.clone() {
         request = request.with_body(body);
     }
-    let Some(outside) = outside else {
+    let Some(outside) = outside.filter(|_| call.cross_origin) else {
         if !call.credentials.same_origin() {
             request = request.with_credentials(Credentials::None);
         }
         let response = client.send(&request).await.map_err(|_| String::new())?;
-        return read(response, limit, |name, _| !name.starts_with("set-cookie")).await;
+        return Ok((response, Vec::new()));
     };
 
     let credentials = call.credentials.other_origins();
@@ -62,14 +213,7 @@ pub(crate) async fn send(
     if call.mode == Mode::NoCors {
         let request = request.with_header("sec-fetch-mode", "no-cors");
         let response = outside.send(&request).await.map_err(|_| String::new())?;
-        // The page learns that there was an answer, and nothing about it.
-        return (!(300..400).contains(&response.status()))
-            .then(|| Reply {
-                status: response.status(),
-                opaque: true,
-                ..Reply::default()
-            })
-            .ok_or_else(String::new);
+        return Ok((response, Vec::new()));
     }
 
     let blocked = |why: &str| {
@@ -110,44 +254,7 @@ pub(crate) async fn send(
     let response = outside.send(&request).await.map_err(|_| String::new())?;
     readable(response.headers(), origin, credentials).map_err(|why| blocked(&why))?;
     let exposed = list(response.headers(), "access-control-expose-headers");
-    let all = !credentials && exposed.iter().any(|name| name == "*");
-    read(response, limit, |name, _| {
-        !name.starts_with("set-cookie")
-            && (all
-                || READABLE.contains(&name)
-                || exposed.iter().any(|shown| shown.eq_ignore_ascii_case(name)))
-    })
-    .await
-}
-
-async fn read(
-    response: Response,
-    limit: usize,
-    shows: impl Fn(&str, &str) -> bool,
-) -> Result<Reply, String> {
-    let status = response.status();
-    // Redirects are not followed, since each hop would need these checks.
-    if (300..400).contains(&status) {
-        return Err(String::new());
-    }
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-        .filter(|(name, value)| shows(name, value))
-        .collect();
-    let mime = response.mime().unwrap_or_default().to_owned();
-    let bytes = response
-        .bytes(Some(limit))
-        .await
-        .map_err(|_| String::new())?;
-    Ok(Reply {
-        status,
-        mime,
-        headers,
-        text: decode(&bytes),
-        ..Reply::default()
-    })
+    Ok((response, exposed))
 }
 
 fn simple_method(method: &str) -> bool {

@@ -399,3 +399,93 @@ fn stream_reports_each_page_before_eof() {
     assert!(child.wait().unwrap().success());
     assert!(!stint(&["fetch", "--stdin"]).status.success());
 }
+
+#[test]
+fn frames_are_shown_when_asked_for() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/page",
+            Route::html(r#"<body><h1>Top</h1><iframe src="/child"></iframe><p>After</p></body>"#),
+        ),
+        ("/child", Route::html("<body><h2>Child</h2></body>")),
+    ]);
+    // Off, an `iframe` is an empty element and its document is not asked for.
+    let without = stint(&["fetch", "--dump", "none", "--json", &server.url("/page")]);
+    let report: Value = serde_json::from_str(&text(&without)).expect("a JSON object");
+    assert_eq!(report["frames"], Value::Null);
+    let plain = stint(&["fetch", &server.url("/page")]);
+    assert_eq!(text(&plain), "Top\nAfter\n");
+
+    let output = stint(&["fetch", "--frames", &server.url("/page")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "Top\nChild\nAfter\n");
+    let with = stint(&[
+        "fetch",
+        "--frames",
+        "--dump",
+        "none",
+        "--json",
+        &server.url("/page"),
+    ]);
+    let report: Value = serde_json::from_str(&text(&with)).expect("a JSON object");
+    assert_eq!(report["frames"], serde_json::json!([server.url("/child")]));
+
+    // The same from a page kept live, as the service commands read it.
+    let queried = stint(&[
+        "query",
+        "--frames",
+        "--format",
+        "text",
+        &server.url("/page"),
+    ]);
+    assert_eq!(code(&queried), 0, "{}", err(&queried));
+    assert_eq!(text(&queried), "Top\nChild\nAfter\n\n");
+    let html = stint(&[
+        "query",
+        "--frames",
+        "--format",
+        "html",
+        &server.url("/page"),
+    ]);
+    assert!(
+        text(&html).contains("<iframe src=\"/child\"><h2>Child</h2></iframe>"),
+        "{}",
+        text(&html)
+    );
+}
+
+#[test]
+fn robots_txt_is_obeyed_when_asked() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/robots.txt",
+            Route::text("text/plain", "User-agent: *\nDisallow: /private\n"),
+        ),
+        ("/page", Route::html("<body><h1>Public</h1></body>")),
+        ("/private", Route::html("<body><h1>Secret</h1></body>")),
+    ]);
+    // A browser by default: the file is not even read.
+    let plain = stint(&["fetch", "--dump", "none", "--json", &server.url("/private")]);
+    let report: Value = serde_json::from_str(&text(&plain)).expect("a JSON object");
+    assert_eq!(report["state"], "loaded", "{report}");
+
+    let public = stint(&["fetch", "--obey-robots", &server.url("/page")]);
+    assert_eq!(code(&public), 0, "{}", err(&public));
+    assert_eq!(text(&public), "Public\n");
+
+    let refused = stint(&[
+        "fetch",
+        "--obey-robots",
+        "--dump",
+        "none",
+        "--json",
+        &server.url("/private"),
+    ]);
+    assert_eq!(code(&refused), 1, "{}", err(&refused));
+    let report: Value = serde_json::from_str(&text(&refused)).expect("a JSON object");
+    assert_eq!(report["state"], "failed");
+    let error = report["error"].as_str().expect("why");
+    assert!(error.contains("robots.txt does not allow"), "{error}");
+}

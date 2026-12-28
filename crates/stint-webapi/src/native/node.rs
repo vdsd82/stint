@@ -5,7 +5,7 @@ use v8::PinScope;
 
 use crate::glue::{Cx, Js, Platform, Thrown};
 use crate::interop;
-use crate::world::{Collection, Interface, Target};
+use crate::world::{Collection, Interface};
 
 pub fn get_node_type(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<u16, Thrown> {
     Ok(cx.read(|_, document| u16::from(document.kind(this).map_or(0, NodeKind::node_type))))
@@ -16,7 +16,7 @@ pub fn get_node_name(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, T
 }
 
 pub fn get_base_uri(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<String, Thrown> {
-    Ok(cx.world().url.clone())
+    Ok(cx.world().base().to_owned())
 }
 
 pub fn get_is_connected(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<bool, Thrown> {
@@ -554,13 +554,13 @@ pub fn compare(document: &Document, this: NodeKey, other: NodeKey) -> u32 {
     }
 }
 
-/// Fire a bubbling, cancelable event of `kind` on the node, the way
-/// `click()` and its kind do.
+/// Fire a bubbling, cancelable event of `kind` on the node for the
+/// script, the way `click()` and its kind do.
 pub(crate) fn fire_on(
     scope: &mut PinScope<'_, '_>,
     target: NodeKey,
     kind: &str,
     interface: Interface,
 ) -> Result<(), Thrown> {
-    crate::events::fire(scope, Target::Node(target), interface, kind, true, true).map(|_| ())
+    crate::events::synthesize(scope, target, interface, kind, true, true)
 }

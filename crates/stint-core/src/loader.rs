@@ -9,15 +9,26 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use stint_dom::{Document, split_at_script_end};
+use stint_dom::{Document, NodeKey, split_at_script_end};
 use stint_js::JsError;
 use stint_net::{Client, Destination, Request, Response};
-use stint_webapi::{Level, ReadyState, Target};
+use stint_webapi::{Level, ReadyState, Target, WorkerError, WorkerEvent};
+
+use crate::frames::{MAX_DEPTH, MAX_FRAMES};
+use crate::page::{Asked, Page};
+use crate::worker::{Pool, Said, Start};
 
 use crate::options::Options;
 use crate::outcome::{LoadOutcome, LoadState, Timings};
-use crate::page::Page;
 use crate::scripts::{Scripts, Stop, decode};
+
+/// What a frame is to show, as its `iframe` asks for it.
+enum ToLoad {
+    /// The document its `srcdoc` holds.
+    Written { html: String },
+    /// The document at its `src`.
+    At { url: String, referrer: String },
+}
 
 /// Load `url` and hand back the document its scripts left behind.
 ///
@@ -115,7 +126,7 @@ fn load_inner(
             Ok(page) => page,
             Err(e) => return LoadOutcome::failed(url, e.to_string()),
         };
-        configure(&mut page, options, &client);
+        configure(&mut page, options, &client, io, started);
         page.world(|w| w.feed(b"<html><head></head><body></body></html>"));
         return LivePage {
             page,
@@ -127,6 +138,9 @@ fn load_inner(
             response_headers: Vec::new(),
             response_body: None,
             stopped: None,
+            frames_changed: false,
+            late_loads: Vec::new(),
+            workers: Pool::default(),
         }
         .finish(controller);
     }
@@ -162,6 +176,7 @@ fn load_inner(
             Some("challenge" | "captcha")
         ) || response.header("cf-mitigated") == Some("challenge"),
         timers: 0,
+        frames: Vec::new(),
     };
     // Skip isolate and binding setup only for complete, script-free documents.
     // Carry the first chunk forward unchanged on a miss, keeping parser order.
@@ -187,6 +202,9 @@ fn load_inner(
                 if bytes.len() as u64 == len
                     && (!options.scripts
                         || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<script")))
+                    // A document with an `iframe` has frames to show.
+                    && (!options.frames
+                        || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<iframe")))
                 {
                     let parsed = stint_dom::parse_html(&bytes);
                     if (parsed.scripts.is_empty() || !options.scripts)
@@ -223,7 +241,7 @@ fn load_inner(
         Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()),
     };
     page.preload = preload;
-    configure(&mut page, options, &client);
+    configure(&mut page, options, &client, io, started);
     if response.status() >= 400 {
         let status = response.status();
         page.log(
@@ -245,6 +263,9 @@ fn load_inner(
         },
         response_body: live.then(Vec::new),
         stopped: None,
+        frames_changed: false,
+        late_loads: Vec::new(),
+        workers: Pool::default(),
     };
     // A document whose type the server left out says what it is itself.
     let (way, first) = match is_html(response.mime()) {
@@ -266,9 +287,10 @@ fn load_inner(
         },
     };
     loading.read_document(
-        &mut response,
+        0,
         way,
         prefetched.or_else(|| first.map(Read::Data)),
+        |page| page.read(&mut response),
     );
     loading.finish(controller)
 }
@@ -285,8 +307,53 @@ impl stint_webapi::cookies::Cookies for ScriptCookies {
     }
 }
 
-fn configure(page: &mut Page, options: &Options, client: &Client) {
+pub(crate) fn configure_network(
+    world: &mut stint_webapi::World,
+    client: &Client,
+    io: &tokio::runtime::Handle,
+    budget: crate::Budget,
+    started: Instant,
+) {
+    let settings = client.options();
+    // A direct transport cannot honor a required proxy or host policy.
+    world.sockets_allowed = !matches!(settings.proxy, stint_net::ProxySetting::Url(_))
+        && !settings.robots
+        && settings.rate_limit.is_none();
+    let network = client.clone();
+    let runtime = io.clone();
+
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    world.sync_request = Some(std::sync::Arc::new(move |mut call, page, origin| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= budget.max_scripts {
+            return None;
+        }
+        let timeout = budget.remaining(started.elapsed()).min(budget.script_time);
+        let reply = if let Some(kept) = call.stored.take() {
+            crate::resources::answer(kept, &call.url).ok()?
+        } else {
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    timeout,
+                    crate::cors::send(&network, None, call, &page, &origin, budget.max_bytes, None),
+                )
+                .await
+                .ok()?
+                .ok()
+            })?
+        };
+        Some(serde_json::json!([reply.status, reply.text, reply.url, reply.headers]).to_string())
+    }));
+}
+fn configure(
+    page: &mut Page,
+    options: &Options,
+    client: &Client,
+    io: &tokio::runtime::Handle,
+    started: Instant,
+) {
+    page.world(|world| configure_network(world, client, io, options.budget, started));
     page.start_watchdog();
+    page.world(|w| w.workers_allowed = options.workers);
     if let Some(jar) = client.cookies() {
         let cookies = std::sync::Arc::new(ScriptCookies(jar.clone()));
         page.world(|w| w.cookies = Some(cookies));
@@ -363,6 +430,15 @@ pub struct LivePage<'a> {
     response_body: Option<Vec<u8>>,
     /// Set once scripts no longer run.
     stopped: Option<Stop>,
+    /// Whether a frame may have come to show another since they were last
+    /// looked after.
+    frames_changed: bool,
+    /// The `iframe`s that were refused a frame, in the frame showing each,
+    /// whose `load` is still to fire: once the script that made them is
+    /// done, as a browser's does.
+    late_loads: Vec<(usize, NodeKey)>,
+    /// The dedicated workers its scripts made, each on a thread of its own.
+    workers: Pool,
 }
 
 impl LivePage<'_> {
@@ -438,9 +514,43 @@ impl LivePage<'_> {
     pub fn api_calls(&self) -> &[crate::resources::ApiCall] {
         &self.outcome.api_calls
     }
+    /// The page's text, with what its frames show where it shows them.
     pub fn text(&mut self) -> String {
-        self.page
-            .world(|w| w.with_document(|d| stint_dom::to_text(d, None)))
+        stint_dom::to_text(&self.shown_document(), None)
+    }
+    /// The page's document as it stands, with what the frames show put
+    /// where the page shows them, as the page hands it back when it is
+    /// done.
+    fn shown_document(&mut self) -> Document {
+        let (mut whole, keys) = self.page.world(|w| w.with_document(crate::frames::copy_of));
+        if !self.options.frames {
+            return whole;
+        }
+        let mut shown = Vec::new();
+        // Which node of each copy is which node of the original, the
+        // top-level document's first: an `iframe` is a node of the frame
+        // that shows the frame under it, as that frame's copy has it.
+        let mut copies = vec![keys];
+        for frame in 1..self.page.frame_count() {
+            let url = self.page.world_in(frame, |w| w.url.clone());
+            let (document, keys) = self
+                .page
+                .world_in(frame, |w| w.with_document(crate::frames::copy_of));
+            let shown_by = self.page.shown_by(frame).and_then(|(over, element)| {
+                copies[over]
+                    .get(&element)
+                    .copied()
+                    .map(|element| (over, element))
+            });
+            copies.push(keys);
+            shown.push(crate::page::Shown {
+                url,
+                shown_by,
+                document,
+            });
+        }
+        crate::frames::inline(&mut whole, &mut shown);
+        whole
     }
     /// Inspect a consistent DOM on its isolate thread.
     pub fn with_document<R>(&mut self, inspect: impl FnOnce(&Document) -> R) -> R {
@@ -457,9 +567,10 @@ impl LivePage<'_> {
             w.handles.remove(id);
         });
     }
+    /// The page's document as HTML, with what its frames show where it
+    /// shows them.
     pub fn html(&mut self) -> String {
-        self.page
-            .world(|w| w.with_document(|doc| stint_dom::to_html(doc, None)))
+        stint_dom::to_html(&self.shown_document(), None)
     }
     /// The document with its elements numbered, for a renderer to measure.
     pub fn marked_html(&mut self) -> String {
@@ -509,23 +620,33 @@ impl LivePage<'_> {
         self.page.restart_watchdog(self.started);
         self.run_timers(None, time);
     }
-    fn scripts(&mut self) -> Scripts<'_> {
-        Scripts::new(&mut self.page, self.client, self.io)
+    fn scripts(&mut self, frame: usize) -> Scripts<'_> {
+        Scripts::new(&mut self.page, self.client, self.io, frame)
     }
 
-    /// Run scripts until there are none ready, unless the load runs none
-    /// or they were stopped.
-    fn run(&mut self, run: impl FnOnce(&mut Scripts<'_>) -> Result<(), Stop>) {
+    /// Run scripts in a frame until there are none ready, unless the load
+    /// runs none or they were stopped.
+    fn run(&mut self, frame: usize, run: impl FnOnce(&mut Scripts<'_>) -> Result<(), Stop>) {
+        let before = self.page.scripts;
         if self.options.scripts
             && self.stopped.is_none()
-            && let Err(stop) = run(&mut self.scripts())
+            && let Err(stop) = run(&mut self.scripts(frame))
         {
             self.stopped = Some(stop);
+        }
+        // What ran may have shown a frame, or posted to one.
+        self.frames_changed |= self.page.scripts != before;
+    }
+
+    /// Run in every frame what scripts inserted or deferred.
+    fn run_queued(&mut self) {
+        for frame in 0..self.page.frame_count() {
+            self.run(frame, |scripts| scripts.queued(true));
         }
     }
 
     /// Note that V8 stopped a listener, when it did.
-    fn note(&mut self, fired: Result<bool, JsError>) {
+    fn note<T>(&mut self, fired: Result<T, JsError>) {
         if fired.is_err_and(|error| error.terminated) {
             self.stopped = Some(Stop::Terminated);
         }
@@ -555,46 +676,75 @@ impl LivePage<'_> {
         self.outcome.error = Some(error);
     }
 
-    /// Read the rest of the document until it has all arrived or the budget
-    /// ran out, doing with it as `way` says. `first` is bytes already read.
-    fn read_document(&mut self, response: &mut Response, way: Way, first: Option<Read>) {
+    /// The same, said on the console of a frame: the page's own load is
+    /// whole when a frame's document is not.
+    fn cut_short_in(&mut self, frame: usize, error: String) {
+        if frame == 0 {
+            self.cut_short(error);
+        } else {
+            self.page.log_in(
+                frame,
+                Level::Error,
+                format!("The document was cut short: {error}"),
+            );
+        }
+    }
+
+    /// Read the rest of a document until it has all arrived or the budget
+    /// ran out, doing with it as `way` says, into the frame `frame`.
+    /// `first` is bytes already read, and `read` brings more.
+    fn read_document(
+        &mut self,
+        frame: usize,
+        way: Way,
+        first: Option<Read>,
+        mut read: impl FnMut(&mut Self) -> Read,
+    ) {
         let max_bytes = self.options.budget.max_bytes;
         let mut pending = Vec::new();
         let mut first = first;
         let mut eof = false;
         loop {
             if self.started.elapsed() >= self.options.budget.timeout {
-                if self.outcome.error.is_none() {
-                    self.cut_short("timed out while parsing the document".into());
+                if frame > 0 || self.outcome.error.is_none() {
+                    self.cut_short_in(frame, "timed out while parsing the document".into());
                 }
                 return;
             }
             if matches!(way, Way::Parse) {
                 // Parser scripts run where they are, and hold the parser up.
-                self.run(|scripts| scripts.parser().and_then(|()| scripts.queued(false)));
+                self.run(frame, |scripts| {
+                    scripts.parser().and_then(|()| scripts.queued(false))
+                });
+                // A worker one of them made starts now, and works while
+                // the rest of the document arrives.
+                self.start_workers();
                 if eof && pending.is_empty() {
                     return;
                 }
             }
             if !eof {
-                match first.take().unwrap_or_else(|| self.read(response)) {
+                match first.take().unwrap_or_else(|| read(self)) {
                     Read::Data(bytes) => {
                         let fits = (max_bytes - self.outcome.bytes).min(bytes.len());
-                        if let Some(body) = &mut self.response_body {
+                        if let Some(body) = &mut self.response_body
+                            && frame == 0
+                        {
                             body.extend_from_slice(&bytes[..fits]);
                         }
                         pending.extend_from_slice(&bytes[..fits]);
                         self.outcome.bytes += fits;
                         if fits < bytes.len() {
-                            self.cut_short(format!(
-                                "more than the {max_bytes} bytes one page may read"
-                            ));
+                            self.cut_short_in(
+                                frame,
+                                format!("more than the {max_bytes} bytes one page may read"),
+                            );
                             eof = true;
                         }
                     }
                     Read::End => eof = true,
                     Read::Failed(error) => {
-                        self.cut_short(error);
+                        self.cut_short_in(frame, error);
                         eof = true;
                     }
                 }
@@ -616,21 +766,297 @@ impl LivePage<'_> {
                     }
                     if feed > 0 {
                         let chunk: Vec<u8> = pending.drain(..feed).collect();
-                        self.page.world(|world| world.feed(&chunk));
+                        self.page.world_in(frame, |world| world.feed(&chunk));
+                        // An `iframe` the parser makes here shows a frame
+                        // from now on, for the scripts after it to reach.
+                        if self.options.frames {
+                            self.frames_changed |=
+                                chunk.windows(7).any(|w| w.eq_ignore_ascii_case(b"<iframe"));
+                            self.attach_frames();
+                        }
                     }
                     // What scripts inserted runs once the parser has moved
                     // past where it was inserted, as a browser's does.
-                    self.run(|scripts| scripts.queued(true));
+                    self.run(frame, |scripts| scripts.queued(true));
                 }
                 Way::Show => {
                     if eof {
                         let html = plain_document(&decode(&pending));
-                        self.page.world(|world| world.feed(html.as_bytes()));
+                        self.page
+                            .world_in(frame, |world| world.feed(html.as_bytes()));
                         return;
                     }
                 }
             }
         }
+    }
+
+    // ---- Frames: what the `iframe` elements show ----
+
+    /// Look after the frames: note those the documents have come to show
+    /// since the last look, then show what the frames ask for. Nothing
+    /// when the page shows no frames, or once scripts were stopped.
+    fn look_after_frames(&mut self) {
+        if !self.options.frames || self.stopped.is_some() {
+            return;
+        }
+        self.attach_frames();
+        self.show_frames(None);
+    }
+
+    /// The `iframe` elements of a frame's document that show no frame.
+    fn unshown(&mut self, frame: usize) -> Vec<NodeKey> {
+        self.page.world_in(frame, |world| {
+            let shown: Vec<NodeKey> = world
+                .frames
+                .children
+                .iter()
+                .map(|child| child.element)
+                .collect();
+            world.with_document(|document| {
+                document
+                    .elements_by_tag_name(document.document_node(), "iframe")
+                    .into_iter()
+                    .filter(|element| {
+                        !shown.contains(element) && !world.frames.was_refused(*element)
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    /// Note each `iframe` a document has come to show without a frame, so
+    /// that it shows one: an empty document, of the origin of the frame
+    /// that shows it, which that frame reaches as a browser's does.
+    fn attach_frames(&mut self) {
+        if !self.frames_changed || !self.options.frames || self.stopped.is_some() {
+            return;
+        }
+        self.frames_changed = false;
+        let count = self.page.frame_count();
+        for shown_by in 0..count {
+            for element in self.unshown(shown_by) {
+                let too_many = self.page.frame_count() > MAX_FRAMES;
+                let too_deep = self.page.depth(shown_by) >= MAX_DEPTH;
+                if too_many || too_deep {
+                    let why = if too_many {
+                        format!("Stopped: a page may show at most {MAX_FRAMES} frames")
+                    } else {
+                        format!("Stopped: a page may nest frames at most {MAX_DEPTH} deep")
+                    };
+                    self.page
+                        .world_in(shown_by, |world| world.frames.refuse(element));
+                    self.page.log_in(shown_by, Level::Error, why);
+                    self.late_loads.push((shown_by, element));
+                    continue;
+                }
+                if let Err(error) = self.page.add_frame(shown_by, element, true) {
+                    self.page.log_in(shown_by, Level::Error, error.to_string());
+                    self.loaded_at(shown_by, element);
+                }
+            }
+        }
+    }
+
+    /// Show what the frames that were attached ask for, in the order they
+    /// were attached: those the frame `shown_by` shows, or every frame's
+    /// when `None`. A frame shows its own frames before it says it has
+    /// loaded, and no others, so that frames beside one another load in
+    /// the order they come.
+    fn show_frames(&mut self, shown_by: Option<usize>) {
+        while self.stopped.is_none()
+            && self.started.elapsed() < self.options.budget.timeout
+            && let Some(frame) = self.page.next_to_load(shown_by)
+        {
+            if shown_by.is_none() {
+                for (shown_by, element) in std::mem::take(&mut self.late_loads) {
+                    self.loaded_at(shown_by, element);
+                }
+            }
+            self.page.clear_to_load(frame);
+            match self.asked(frame) {
+                Some(ToLoad::Written { html }) => {
+                    if let Err(error) = self.page.move_frame_to(frame, "about:srcdoc") {
+                        return self.frame_failed(frame, &error.to_string());
+                    }
+                    self.read_document(
+                        frame,
+                        Way::Parse,
+                        Some(Read::Data(Bytes::from(html))),
+                        |_| Read::End,
+                    );
+                    self.shown(frame);
+                }
+                Some(ToLoad::At { url, referrer }) => self.fetch_frame(frame, &url, &referrer),
+                // Nothing to show: the frame says it has loaded all the
+                // same, as a browser's does for an empty `iframe`.
+                None => self.loaded(frame),
+            }
+        }
+    }
+
+    /// What the `iframe` showing the frame asks for now: its `srcdoc`, or
+    /// the document its `src` names, resolved as the showing frame would;
+    /// nothing for an address that is not shown in a frame here.
+    fn asked(&mut self, frame: usize) -> Option<ToLoad> {
+        let (shown_by, element) = self.page.shown_by(frame)?;
+        let (srcdoc, src, base, referrer) = self.page.world_in(shown_by, |world| {
+            let (srcdoc, src) = world.with_document(|document| {
+                (
+                    document.attribute(element, "srcdoc").map(str::to_owned),
+                    document.attribute(element, "src").map(str::to_owned),
+                )
+            });
+            (srcdoc, src, world.base().to_owned(), world.url.clone())
+        });
+        if let Some(html) = srcdoc.filter(|html| !html.is_empty()) {
+            return Some(ToLoad::Written { html });
+        }
+        let src = src.map(|src| src.trim().to_owned())?;
+        if src.is_empty() || src == "about:blank" {
+            return None;
+        }
+        let url = url::Url::parse(&base).ok()?.join(&src).ok()?.to_string();
+        (url.starts_with("http://") || url.starts_with("https://"))
+            .then_some(ToLoad::At { url, referrer })
+    }
+
+    /// Show in the frame the document at `url`, as the frame showing it
+    /// asked.
+    fn fetch_frame(&mut self, frame: usize, url: &str, referrer: &str) {
+        let request = Request::new(url, Destination::Iframe).with_referrer(referrer);
+        let remaining = self.options.budget.remaining(self.started.elapsed());
+        let response = self
+            .io
+            .block_on(async { tokio::time::timeout(remaining, self.client.send(&request)).await });
+        let mut response = match response {
+            Err(_) => return self.frame_failed(frame, "timed out waiting for the document"),
+            Ok(Err(error)) => return self.frame_failed(frame, &error.to_string()),
+            Ok(Ok(response)) => response,
+        };
+        // Whether the document may be shown under these frames, as it
+        // says itself.
+        let ancestors = self.ancestors(frame);
+        if let Some(why) = crate::framing::refused(response.headers(), response.url(), &ancestors) {
+            let shown_by = self.page.shown_by(frame).map_or(0, |(over, _)| over);
+            self.page.log_in(shown_by, Level::Error, why);
+            self.loaded(frame);
+            return;
+        }
+        // The frame showing it asked for the document, so its console
+        // says what came of that.
+        if response.status() >= 400 {
+            let status = response.status();
+            self.page.log_in(
+                self.page.shown_by(frame).map_or(0, |(over, _)| over),
+                Level::Error,
+                format!("Failed to load resource: the server responded with a status of {status}"),
+            );
+        }
+        if let Err(error) = self.page.move_frame_to(frame, response.url()) {
+            return self.frame_failed(frame, &error.to_string());
+        }
+        let (way, first) = match is_html(response.mime()) {
+            Some(html) => (if html { Way::Parse } else { Way::Show }, None),
+            None => match self.read(&mut response) {
+                Read::Data(bytes) => (
+                    if sniffs_html(&bytes) {
+                        Way::Parse
+                    } else {
+                        Way::Show
+                    },
+                    Some(bytes),
+                ),
+                Read::End => (Way::Show, None),
+                Read::Failed(error) => {
+                    self.cut_short_in(frame, error);
+                    (Way::Show, None)
+                }
+            },
+        };
+        self.read_document(frame, way, first.map(Read::Data), |page| {
+            page.read(&mut response)
+        });
+        self.shown(frame);
+    }
+
+    /// The origins of the frames over a frame, the one showing it first.
+    fn ancestors(&mut self, frame: usize) -> Vec<String> {
+        let mut ancestors = Vec::new();
+        let mut over = self.page.shown_by(frame);
+        while let Some((shown_by, _)) = over {
+            ancestors.push(self.page.world_in(shown_by, |world| world.origin()));
+            over = self.page.shown_by(shown_by);
+        }
+        ancestors
+    }
+
+    /// A frame's document did not come: the console of the frame that
+    /// asked for it says why, and its `iframe` has loaded all the same.
+    fn frame_failed(&mut self, frame: usize, error: &str) {
+        let shown_by = self.page.shown_by(frame).map_or(0, |(over, _)| over);
+        self.page.log_in(
+            shown_by,
+            Level::Error,
+            format!("Failed to load resource: {error}"),
+        );
+        self.loaded(frame);
+    }
+
+    /// A frame's document has arrived: finish it as the top-level one is,
+    /// show the frames it shows, and say it has loaded, at its window and
+    /// then at its `iframe`.
+    fn shown(&mut self, frame: usize) {
+        self.page.world_in(frame, |world| {
+            world.finish_parsing();
+            world.set_ready_state(ReadyState::Interactive);
+        });
+        if self.options.scripts {
+            self.run(frame, |scripts| {
+                scripts.parser().and_then(|()| scripts.queued(true))
+            });
+        }
+        // The frames it shows load before it says it has.
+        self.attach_frames();
+        self.show_frames(Some(frame));
+        if self.stopped.is_none() && self.started.elapsed() < self.options.budget.timeout {
+            let document = Target::Node(self.page.world_in(frame, |world| world.document_node()));
+            let fired = self.page.fire_in(frame, document, "DOMContentLoaded", true);
+            self.note(fired);
+            self.page
+                .world_in(frame, |world| world.set_ready_state(ReadyState::Complete));
+            if self.stopped.is_none() {
+                let fired = self.page.fire_in(frame, Target::Window, "load", false);
+                self.note(fired);
+            }
+        }
+        self.page
+            .world_in(frame, |world| world.set_ready_state(ReadyState::Complete));
+        self.loaded(frame);
+    }
+
+    /// Say that the `iframe` showing the frame has loaded, as a browser
+    /// does whether or not the frame's document did.
+    fn loaded(&mut self, frame: usize) {
+        if let Some((shown_by, element)) = self.page.shown_by(frame) {
+            self.loaded_at(shown_by, element);
+        }
+    }
+
+    /// Fire `load` at an `iframe` in a frame's document, if it is still
+    /// there. What hears it may show a frame or post to one.
+    fn loaded_at(&mut self, shown_by: usize, element: NodeKey) {
+        let there = self.page.world_in(shown_by, |world| {
+            world.with_document(|document| document.contains(element))
+        });
+        if !there {
+            return;
+        }
+        let fired = self
+            .page
+            .fire_in(shown_by, Target::Node(element), "load", false);
+        self.note(fired);
+        self.frames_changed = true;
     }
 
     /// Parse what is left, run what waited for the document, fire the load
@@ -641,8 +1067,13 @@ impl LivePage<'_> {
             world.set_ready_state(ReadyState::Interactive);
         });
         if self.options.scripts {
-            self.run(|scripts| scripts.parser().and_then(|()| scripts.queued(true)));
+            self.run(0, |scripts| {
+                scripts.parser().and_then(|()| scripts.queued(true))
+            });
         }
+        // What the document's `iframe`s show loads before the page says it
+        // has.
+        self.look_after_frames();
         self.settle();
 
         // Once scripts were stopped, nothing else of the page runs: not
@@ -672,13 +1103,19 @@ impl LivePage<'_> {
         };
         self.outcome.scripts = self.page.scripts;
         controller(&mut self);
-        let (document, console) = self.page.into_parts();
+        let (document, console, mut shown) = self.page.into_all();
+        self.outcome.frames = shown.iter().map(|frame| frame.url.clone()).collect();
         self.outcome.document = document;
+        if self.options.frames {
+            // What the frames show goes where the page shows them.
+            crate::frames::inline(&mut self.outcome.document, &mut shown);
+        }
         self.outcome.console = console;
         tracing::debug!(
             url = %self.outcome.url,
             state = ?self.outcome.state,
             scripts = self.outcome.scripts,
+            frames = self.outcome.frames.len(),
             "loaded"
         );
         self.outcome
@@ -718,8 +1155,107 @@ impl LivePage<'_> {
         self.outcome.error = Some(why);
     }
 
+    /// Start the workers scripts asked for since last asked, and then pass
+    /// on what was posted to them, and which were ended: in that order, as a
+    /// message posted by the script that made the worker is for it. A
+    /// worker's thread fetches its own script, so the page's thread is not
+    /// held up by it; only what the page holds, under a blob URL, is read
+    /// here, where the store is.
+    fn start_workers(&mut self) {
+        let (starts, posted, ended) = self.page.take_workers();
+        for Asked { id, frame, start } in starts {
+            let origin = self.page.world_in(frame, |world| world.origin());
+            let address = url::Url::parse(&start.url).ok();
+            let cross = address
+                .as_ref()
+                .is_some_and(|url| url.origin().ascii_serialization() != origin);
+            // A module worker's script is same-origin, as the HTML
+            // standard has it.
+            let module = start.module && !cross;
+            let held = address
+                .as_ref()
+                .is_some_and(|url| url.scheme() == "blob")
+                .then(|| self.scripts(frame).fetch(&start.url, start.module).ok())
+                .flatten();
+            let allowed = address.as_ref().is_some_and(|url| match url.scheme() {
+                "http" | "https" => !start.module || module,
+                "blob" => held.is_some(),
+                _ => false,
+            });
+            if !allowed {
+                let failed = self.page.worker_event(id, WorkerEvent::Failed);
+                self.note(failed);
+                continue;
+            }
+            let mut options = self.page.said_of(frame);
+            // The frame that made the worker is where it came from.
+            options.referrer = self.page.url_in(frame);
+            let spawned = Start {
+                id,
+                url: start.url,
+                name: start.name,
+                module: start.module,
+                code: held,
+                options,
+                budget: self.options.budget,
+                started: self.started,
+                cookies: self.page.world_in(frame, |world| world.cookies.clone()),
+                timers: self.options.timers,
+                client: self.client.clone(),
+                io: self.io.clone(),
+            };
+            self.workers.spawn(spawned);
+        }
+        for (id, sent) in posted {
+            self.workers.post(id, sent);
+        }
+        for id in ended {
+            self.workers.end(id);
+        }
+    }
+
+    /// What the workers have said since they were last asked: their
+    /// console, what they posted, and the errors nothing caught.
+    fn hear_workers(&mut self) -> Result<(), Stop> {
+        for (id, said) in self.workers.heard() {
+            match said {
+                Said::Console(entry) => self.page.world(|world| world.log(entry.level, entry.text)),
+                Said::Message(sent) => {
+                    let heard = self.page.worker_event(id, WorkerEvent::Message(&sent));
+                    self.note(heard);
+                }
+                Said::Uncaught(error) => {
+                    let heard = self.page.worker_event(
+                        id,
+                        WorkerEvent::Error(WorkerError {
+                            message: &error.message,
+                            resource: error.resource.as_deref(),
+                            line: error.line,
+                            column: error.column,
+                        }),
+                    );
+                    // A handler that cancels the event keeps it off the console.
+                    if !matches!(heard, Ok(Some(false))) {
+                        self.page.log(Level::Uncaught, error.text);
+                    }
+                    self.note(heard);
+                }
+                Said::Failed => {
+                    let failed = self.page.worker_event(id, WorkerEvent::Failed);
+                    self.note(failed);
+                }
+                Said::Idle | Said::Exited => {}
+            }
+        }
+        if self.page.terminating() {
+            return Err(Stop::Terminated);
+        }
+        Ok(())
+    }
+
     /// Run the timers that fall due, and what they queue, until the page is
-    /// quiet, `settle` has passed, or the budget is spent.
+    /// quiet, `settle` has passed, or the budget is spent. Every frame's
+    /// timers, requests and messages count as the page's.
     fn run_timers(
         &mut self,
         awaited: Option<&stint_webapi::evaluation::Evaluation>,
@@ -730,74 +1266,105 @@ impl LivePage<'_> {
         let mut ran = 0;
         let mut imports = 0;
         let mut downloads = crate::resources::Downloads::default();
+        downloads.trace = self.options.trace_api;
         while self.stopped.is_none() {
             if self.started.elapsed() >= budget.timeout {
-                if downloads.active() {
+                if downloads.active() || self.workers.busy() {
                     self.stopped = Some(Stop::Terminated);
                 }
                 break;
             }
-            if let Some(request) = self.page.world(|w| w.modules.pending.pop_front()) {
+            self.start_workers();
+            if let Err(stop) = self.hear_workers() {
+                self.stopped = Some(stop);
+                break;
+            }
+            self.look_after_frames();
+            // What a frame posted to another is delivered as a task, as a
+            // browser does.
+            match self.page.deliver_posted() {
+                Err(error) if error.terminated => {
+                    self.stopped = Some(Stop::Terminated);
+                    break;
+                }
+                Err(error) => self.page.log(Level::Uncaught, error.describe()),
+                Ok(true) => {
+                    self.frames_changed = true;
+                    self.run_queued();
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            if let Some((frame, request)) = self.page.next_import() {
                 imports += 1;
                 if imports > budget.max_scripts {
                     self.stopped = Some(Stop::Limit);
                     break;
                 }
                 let source = stint_webapi::Source::External(request.url.clone());
-                self.run(|scripts| scripts.module(source, Some(request)).map(|_| ()));
+                self.run(frame, |scripts| {
+                    scripts.module(source, Some(request)).map(|_| ())
+                });
                 continue;
             }
             if !downloads.start(&mut self.page, self.client, self.io) {
                 self.stopped = Some(Stop::Limit);
                 break;
             }
-            if let Some((request, mut reply)) = downloads.poll() {
+            if let Some((frame, request, mut reply)) = downloads.poll() {
                 if let Some(error) = reply.error.take() {
-                    self.page.log(Level::Error, error);
+                    self.page.log_in(frame, Level::Error, error);
                 }
                 // The report is of one origin's GET endpoints.
                 if self.options.trace_api
+                    && !matches!(request.stage, "headers" | "chunk")
                     && request.call.method == "GET"
                     && !request.call.cross_origin
                     && self.outcome.api_calls.len() < crate::resources::MAX_CALLS
                 {
-                    let origin = self.page.world(|w| w.origin());
+                    let origin = self.page.world_in(frame, |w| w.origin());
                     self.outcome
                         .api_calls
                         .push(crate::resources::ApiCall::new(&origin, &request, &reply));
                 }
-                if let Err(e) = self.page.deliver(request, reply) {
+                if let Err(e) = self.page.deliver_in(frame, request, reply) {
                     if e.terminated {
                         self.stopped = Some(Stop::Terminated);
                         break;
                     }
-                    self.page.log(Level::Uncaught, e.describe());
+                    self.page.log_in(frame, Level::Uncaught, e.describe());
                 }
-                self.run(|scripts| scripts.queued(true));
+                self.frames_changed = true;
+                self.run_queued();
                 continue;
             }
             if self.options.timers && ran < budget.max_timers {
-                let (due, stopped) = self.page.due_timers(1);
+                let (due, stopped) = self.page.due_timers_all(1);
                 ran += due;
                 if stopped {
                     self.stopped = Some(Stop::Terminated);
                     break;
                 }
                 if due > 0 {
-                    self.run(|scripts| scripts.queued(true));
+                    self.frames_changed = true;
+                    self.run_queued();
                     continue;
                 }
             }
-            self.run(|scripts| scripts.queued(true));
-            if self.page.world(|w| {
-                !w.modules.pending.is_empty() || (!w.requests.is_empty() && !downloads.active())
-            }) {
+            self.run_queued();
+            if self.page.waiting(downloads.active()) {
                 continue;
             }
+            // What the page asked of a worker always finishes. What a
+            // worker asks for itself, its timers and fetches, waits as the
+            // page's own timers do.
+            let time_up = Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r));
             if !downloads.active()
+                && !self.workers.waiting()
+                && !(self.workers.active() && !time_up)
                 && (!self.options.timers
                     || ran >= budget.max_timers
-                    || (Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r)))
+                    || time_up
                     || self.page.pending_timers() == 0)
             {
                 break;
