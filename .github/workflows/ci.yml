@@ -64,9 +64,12 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Adds the target to the toolchain rust-toolchain.toml pins.
+      - name: Rust target
+        run: rustup target add ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
         with:
-          targets: ${{ matrix.target }}
+          version: 0.16.0
       - uses: taiki-e/install-action@cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
       - name: Build
