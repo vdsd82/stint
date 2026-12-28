@@ -1,5 +1,51 @@
 # Stint compatibility report
 
+## Run the interactive dashboard
+
+From the repository root, use Node 20 or newer and a local Stint build.
+
+```sh
+cargo build --locked -p stint-cli
+node benchmarks/compat/run.mjs --baseline benchmarks/compat/baseline.json
+```
+
+For an independent reference install Google Chrome and run:
+
+```sh
+npm ci --prefix benchmarks --ignore-scripts
+node benchmarks/compat/run.mjs --chrome --repeat 3 --baseline benchmarks/compat/baseline.json
+```
+
+Open `benchmarks/results/compat/index.html` locally. Filter by result or
+search names and source, then expand a row to inspect its expression,
+expected value and each actual result. The same directory contains
+`results.json` for automation and `summary.md` for code review. The
+[workflow](../.github/workflows/compatibility.yml) attaches all three to
+a GitHub Actions run and writes the summary even when the comparison fails.
+
+The [34 local checks](compat/cases.mjs) start with the same loopback HTML.
+Each Stint sample launches a new CLI process. Each optional Chrome reference
+uses a fresh page context and runs once per check. Expectations are explicit,
+independent of Chrome. The initial [baseline](compat/baseline.json) has 26
+passes. The eight remaining gaps involve templates, DOMParser, mutation
+records, anchor paths and fragments, pushState, CSS escaping and ranges.
+This is a selected feature sample. It cannot predict the fraction of
+real websites that will work. The timings include process startup and are
+separate from the performance measurements below.
+
+- `--bin PATH` selects another Stint build. `--out DIR` keeps a separate run.
+- `--repeat 1..20` requires every sample to pass. Mixed results are unstable.
+- `--baseline FILE` accepts a previous results file or the compact baseline.
+  The fixture fingerprint and ordered names must match. A previously passing
+  check that now fails causes a nonzero exit. Verify and promote new passes by
+  updating the reviewed baseline. Never refresh it blindly after a regression.
+- `--strict` fails on any failed check. Zero passes or a Chrome reference
+  mismatch also fail the run. Inspect reports before interpreting failures.
+- When adding checks, run without a baseline and review the new results.
+  Copy the suite fingerprint, date and ordered name/pass pairs into the
+  compact baseline in the same review. The runner records binary and suite
+  digests, platform, version and, in CI, the commit.
+
 ## Measured results
 
 The three-way run used native arm64 executables on

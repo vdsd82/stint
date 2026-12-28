@@ -1,0 +1,142 @@
+{
+  "suite": "f678a36e0f0a0d11b57a883b93697cd9737660d9325887cc0704ce7d5cbea5d9",
+  "date": "2026-12-28T14:56:20.968Z",
+  "rows": [
+    {
+      "name": "Title",
+      "pass": true
+    },
+    {
+      "name": "Child selectors",
+      "pass": true
+    },
+    {
+      "name": "Adjacent sibling",
+      "pass": true
+    },
+    {
+      "name": "Closest ancestor",
+      "pass": true
+    },
+    {
+      "name": "Dataset",
+      "pass": true
+    },
+    {
+      "name": "Class tokens",
+      "pass": true
+    },
+    {
+      "name": "Deep clone",
+      "pass": true
+    },
+    {
+      "name": "Template content",
+      "pass": false
+    },
+    {
+      "name": "HTML parsing",
+      "pass": false
+    },
+    {
+      "name": "Document fragments",
+      "pass": true
+    },
+    {
+      "name": "Text replacement",
+      "pass": true
+    },
+    {
+      "name": "Mutation records",
+      "pass": false
+    },
+    {
+      "name": "Input default",
+      "pass": true
+    },
+    {
+      "name": "Checked state",
+      "pass": true
+    },
+    {
+      "name": "Form fields",
+      "pass": true
+    },
+    {
+      "name": "Click bubbles",
+      "pass": true
+    },
+    {
+      "name": "One-shot listener",
+      "pass": true
+    },
+    {
+      "name": "Custom detail",
+      "pass": true
+    },
+    {
+      "name": "Cancelable event",
+      "pass": true
+    },
+    {
+      "name": "Keyboard event",
+      "pass": true
+    },
+    {
+      "name": "Relative URL",
+      "pass": true
+    },
+    {
+      "name": "Anchor pathname",
+      "pass": false
+    },
+    {
+      "name": "Anchor fragment",
+      "pass": false
+    },
+    {
+      "name": "Repeated query keys",
+      "pass": true
+    },
+    {
+      "name": "Push state",
+      "pass": false
+    },
+    {
+      "name": "Location protocol",
+      "pass": true
+    },
+    {
+      "name": "UTF-8 round trip",
+      "pass": true
+    },
+    {
+      "name": "Base64",
+      "pass": true
+    },
+    {
+      "name": "Structured clone",
+      "pass": true
+    },
+    {
+      "name": "Blob size",
+      "pass": true
+    },
+    {
+      "name": "Storage round trip",
+      "pass": true
+    },
+    {
+      "name": "CSS escaping",
+      "pass": false
+    },
+    {
+      "name": "Shadow root",
+      "pass": true
+    },
+    {
+      "name": "Range selection",
+      "pass": false
+    }
+  ]
+}
