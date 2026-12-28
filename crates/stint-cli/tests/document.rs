@@ -66,3 +66,83 @@ fn detached_trees_ranges_and_navigation() {
         ])
     );
 }
+
+#[test]
+fn common_dom_members_answer_as_a_browser_does() {
+    let out = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .args([
+            "eval",
+            "about:blank",
+            "--script",
+            r##"(()=>{
+            const b=document.body;
+            b.innerHTML='<div id=a contenteditable><p>one</p><!--c--><p>two</p></div>';
+            const a=b.firstChild;
+            const names=n=>n.nodeType===1?n.localName:n.nodeType===3?n.data:'#';
+            const i=document.createNodeIterator(a), forward=[], back=[];
+            for(let n;(n=i.nextNode());) forward.push(names(n));
+            for(let n;(n=i.previousNode());) back.push(names(n));
+            const s=getSelection();
+            s.selectAllChildren(a.firstChild);
+            const text=[String(s),s.rangeCount,s===document.getSelection()];
+            s.removeAllRanges();
+            const made=[document.childElementCount,document.firstElementChild.localName,
+                typeof document.prepend,typeof document.replaceChildren];
+            const editable=[a.firstChild.isContentEditable,b.isContentEditable];
+            a.setHTMLUnsafe('<b>x</b>');
+            performance.measure('since','navigationStart');
+            let unknown=false;
+            try {performance.measure('bad','nothing')} catch(e) {unknown=e.name}
+            return [forward,back,text,s.rangeCount,made,editable,a.getHTML(),
+                a.webkitMatchesSelector('#a'),unknown,typeof performance.toJSON().timeOrigin];
+        })()"##,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let values: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let order = ["div", "p", "one", "#", "p", "two"];
+    let mut reverse = order;
+    reverse.reverse();
+    assert_eq!(
+        values,
+        json!([
+            order,
+            reverse,
+            ["one", 1, true],
+            0,
+            [1, "html", "function", "function"],
+            [true, false],
+            "<b>x</b>",
+            true,
+            "SyntaxError",
+            "number"
+        ])
+    );
+}
+
+#[test]
+fn create_html_document_makes_an_inert_detached_document() {
+    let out = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .args([
+            "eval",
+            "about:blank",
+            "--script",
+            r##"(()=>{
+            const d=document.implementation.createHTMLDocument('Draft');
+            d.body.innerHTML='<p>inside</p><script>globalThis.leak=1</script>';
+            return [d.title,d.nodeType,d.body.querySelector('p').textContent,
+                document.querySelector('p')===null,typeof globalThis.leak,
+                document.implementation.createHTMLDocument().querySelector('title')===null,
+                document.implementation.createHTMLDocument('').querySelector('title')!==null];
+        })()"##,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let values: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        values,
+        json!(["Draft", 9, "inside", true, "undefined", true, true])
+    );
+}

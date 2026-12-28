@@ -1,5 +1,10 @@
 //! `Document`: the DOM Standard's, with what the HTML Standard adds.
 
+// The document includes `ParentNode`, and answers it as any parent does.
+pub use crate::native::parent_node::{
+    append, get_child_element_count, get_children, get_first_element_child, get_last_element_child,
+    prepend, query_selector, query_selector_all, replace_children,
+};
 use html5ever::tree_builder::QuirksMode;
 use stint_dom::{Document, NodeKey, NodeKind};
 use url::Url as Parsed;
@@ -246,11 +251,6 @@ fn same_html(cx: &mut Cx<'_, '_, '_>, what: Collection) -> Result<Platform, Thro
     same(cx, Interface::HtmlCollection, what)
 }
 
-pub fn get_children(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<Platform, Thrown> {
-    let root = cx.read(|_, document| document.document_node());
-    same_html(cx, Collection::Children(root))
-}
-
 pub fn get_forms(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<Platform, Thrown> {
     tagged(cx, "form")
 }
@@ -368,30 +368,6 @@ pub fn get_elements_by_name(
     element_name: String,
 ) -> Result<Platform, Thrown> {
     fresh(cx, Interface::NodeList, Collection::Name(element_name))
-}
-
-pub fn query_selector(
-    cx: &mut Cx<'_, '_, '_>,
-    this: NodeKey,
-    selectors: String,
-) -> Result<Option<NodeKey>, Thrown> {
-    let list = selectors_of(cx, &selectors)?;
-    Ok(cx.read(|_, document| list.select_first(document, this)))
-}
-
-pub fn query_selector_all(
-    cx: &mut Cx<'_, '_, '_>,
-    this: NodeKey,
-    selectors: String,
-) -> Result<Platform, Thrown> {
-    let list = selectors_of(cx, &selectors)?;
-    let found = cx.read(|_, document| list.select_all(document, this));
-    fresh(cx, Interface::NodeList, Collection::Fixed(found))
-}
-
-/// A selector list, or a `SyntaxError` as a browser throws one.
-fn selectors_of(cx: &Cx<'_, '_, '_>, source: &str) -> Result<stint_dom::SelectorList, Thrown> {
-    stint_dom::SelectorList::parse(source).map_err(|error| cx.syntax_error(error.to_string()))
 }
 
 pub fn create_element(

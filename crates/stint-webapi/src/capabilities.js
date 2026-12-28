@@ -62,8 +62,10 @@
   function time(value) {
     if(typeof value==='number') return value;
     const mark=timeline.findLast(e=>e.entryType==='mark' && e.name===value);
-    if(!mark) throw new DOMException('Unknown mark','SyntaxError');
-    return mark.startTime;
+    if(mark) return mark.startTime;
+    // A step of the load may be named too. All of them are when it began.
+    if(performance.timing && Object.hasOwn(performance.timing,value)) return 0;
+    throw new DOMException('Unknown mark','SyntaxError');
   }
   const clear=(type,name)=>{timeline=timeline.filter(e=>e.entryType!==type || (name!==undefined && name!==e.name));};
   Object.assign(performance,{
@@ -75,6 +77,7 @@
     },
     clearMarks:name=>clear('mark',name), clearMeasures:name=>clear('measure',name),
     clearResourceTimings(){},setResourceTimingBufferSize(){},
+    toJSON:()=>({timeOrigin:performance.timeOrigin,timing:performance.timing}),
     getEntries:()=>list(timeline).getEntries(),
     getEntriesByType:type=>list(timeline).getEntriesByType(type),
     getEntriesByName:(name,type)=>list(timeline).getEntriesByName(name,type),

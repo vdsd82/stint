@@ -75,25 +75,39 @@
     return out;
   }});
 
+  function detach(source) {
+    const detached = parseHTML(source);
+    const root = detached.firstElementChild;
+    Object.defineProperties(detached,{
+      documentElement:{get:()=>detached.firstElementChild},
+      head:{get:()=>root.querySelector('head')},
+      body:{get:()=>root.querySelector('body')},
+      title:{get:()=>root.querySelector('title')?.textContent ?? ''},
+      contentType:{value:'text/html'}, defaultView:{value:null}, location:{value:null},
+      URL:{value:document.URL}, nodeType:{value:9}, nodeName:{value:'#document'},
+    });
+    for (const key of ['createElement','createTextNode','createComment','createDocumentFragment','createRange'])
+      define(detached,key,document[key].bind(document));
+    return detached;
+  }
+
   class DOMParser {
     parseFromString(source,type) {
       if (type !== 'text/html') throw new TypeError('Only text/html is supported');
-      const detached = parseHTML(String(source));
-      const root = detached.firstElementChild;
-      Object.defineProperties(detached,{
-        documentElement:{get:()=>detached.firstElementChild},
-        head:{get:()=>root.querySelector('head')},
-        body:{get:()=>root.querySelector('body')},
-        title:{get:()=>root.querySelector('title')?.textContent ?? ''},
-        contentType:{value:type}, defaultView:{value:null}, location:{value:null},
-        URL:{value:document.URL}, nodeType:{value:9}, nodeName:{value:'#document'},
-      });
-      for (const key of ['createElement','createTextNode','createComment','createDocumentFragment','createRange'])
-        define(detached,key,document[key].bind(document));
-      return detached;
+      return detach(String(source));
     }
   }
   define(globalThis,'DOMParser',DOMParser);
+
+  define(document.implementation,'createHTMLDocument',function createHTMLDocument(title = undefined) {
+    const made = detach('<!DOCTYPE html><html><head></head><body></body></html>');
+    if (title !== undefined) {
+      const element = document.createElement('title');
+      element.textContent = String(title);
+      made.head.appendChild(element);
+    }
+    return made;
+  });
 
   // Text ranges operate on UTF-16 character data and element child offsets.
   const character = n => n.nodeType === 3 || n.nodeType === 8;
@@ -186,4 +200,93 @@
   }
   define(globalThis,'Range',Range);
   define(Document.prototype,'createRange',()=>new Range());
+
+  // One selection for the document, holding at most one range.
+  let selected = null;
+  const selection = {
+    get rangeCount(){return selected ? 1 : 0},
+    get isCollapsed(){return selected?.collapsed ?? true},
+    get type(){return !selected ? 'None' : selected.collapsed ? 'Caret' : 'Range'},
+    get anchorNode(){return selected?.startContainer ?? null},
+    get anchorOffset(){return selected?.startOffset ?? 0},
+    get focusNode(){return selected?.endContainer ?? null},
+    get focusOffset(){return selected?.endOffset ?? 0},
+    getRangeAt(i){
+      if (i !== 0 || !selected) throw new DOMException('No such range','IndexSizeError');
+      return selected;
+    },
+    addRange(range){selected ??= range},
+    removeRange(range){
+      if (range !== selected) throw new DOMException('Not selected','NotFoundError');
+      selected=null;
+    },
+    removeAllRanges(){selected=null},
+    empty(){selected=null},
+    collapse(node,offset=0){
+      if (node === null) { selected=null; return; }
+      const range=new Range();
+      range.setStart(node,offset);
+      range.collapse(true);
+      selected=range;
+    },
+    setPosition(node,offset=0){this.collapse(node,offset)},
+    collapseToStart(){this.getRangeAt(0).collapse(true)},
+    collapseToEnd(){this.getRangeAt(0).collapse(false)},
+    selectAllChildren(node){
+      const range=new Range();
+      range.selectNodeContents(node);
+      selected=range;
+    },
+    toString(){return selected?.toString() ?? ''},
+  };
+  define(globalThis,'getSelection',function getSelection(){return selection});
+  define(document,'getSelection',function getSelection(){return selection});
+
+  // Walks `root` and what is below it in document order, in both directions.
+  define(document,'createNodeIterator',function createNodeIterator(root, whatToShow=0xffffffff, filter=null) {
+    if (!(root instanceof Node)) throw new TypeError('Expected Node');
+    let reference=root, before=true;
+    const following = node => {
+      if (node.firstChild) return node.firstChild;
+      for (; node && node!==root; node=node.parentNode) if (node.nextSibling) return node.nextSibling;
+      return null;
+    };
+    const preceding = node => {
+      if (node===root) return null;
+      let previous=node.previousSibling;
+      if (!previous) return node.parentNode;
+      while (previous.lastChild) previous=previous.lastChild;
+      return previous;
+    };
+    const accepts = node => (whatToShow & (1 << (node.nodeType-1))) &&
+      (!filter || (typeof filter === 'function' ? filter(node) : filter.acceptNode(node)) === 1);
+    function traverse(forward) {
+      let node=reference, side=before;
+      for (;;) {
+        if (side===forward) side=!forward;
+        else node=forward ? following(node) : preceding(node);
+        if (!node) return null;
+        if (accepts(node)) { reference=node; before=side; return node; }
+      }
+    }
+    return {root, whatToShow, filter,
+      get referenceNode(){return reference},
+      get pointerBeforeReferenceNode(){return before},
+      nextNode:()=>traverse(true), previousNode:()=>traverse(false), detach(){}};
+  });
+
+  define(Element.prototype,'webkitMatchesSelector',function webkitMatchesSelector(selectors) {
+    return this.matches(selectors);
+  });
+  // Neither reads nor makes declarative shadow roots.
+  define(Element.prototype,'getHTML',function getHTML(){return this.innerHTML});
+  define(Element.prototype,'setHTMLUnsafe',function setHTMLUnsafe(html){this.innerHTML=html});
+  Object.defineProperty(HTMLElement.prototype,'isContentEditable',{configurable:true,get() {
+    for (let element=this; element; element=element.parentElement) {
+      const value=element.getAttribute('contenteditable')?.toLowerCase();
+      if (value==='' || value==='true' || value==='plaintext-only') return true;
+      if (value==='false') return false;
+    }
+    return false;
+  }});
 })

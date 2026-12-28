@@ -124,6 +124,7 @@ Element includes ParentNode;
 Element includes NonDocumentTypeChildNode;
 Element includes ChildNode;
 Element includes InnerHTML;
+Document includes ParentNode;
 DocumentFragment includes ParentNode;
 DocumentFragment includes NonElementParentNode;
 DocumentType includes ChildNode;

@@ -127,7 +127,7 @@ fn audit() -> String {
                 check(proto[Symbol.toStringTag] === info.name, info.name + ' has the wrong toStringTag');
                 const documented = new Set(['constructor']);
                 // Written in `web.js`, not bound from the IDL.
-                if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot', 'animate', 'getAnimations']) documented.add(own);
+                if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot', 'animate', 'getAnimations', 'webkitMatchesSelector', 'getHTML', 'setHTMLUnsafe']) documented.add(own);
                 // Script-installed document and hyperlink APIs, outside the generated IDL.
                 if (info.name === 'Document') {{
                     documented.add('createRange');
@@ -139,7 +139,7 @@ fn audit() -> String {
                         check(typeof Object.getOwnPropertyDescriptor(proto,part)?.get === 'function', 'missing getter for ' + part);
                     }}
                 }}
-                if (info.name === 'HTMLElement') for (const own of ['getContext', 'toDataURL', 'toBlob', 'open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
+                if (info.name === 'HTMLElement') for (const own of ['getContext', 'toDataURL', 'toBlob', 'open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text', 'isContentEditable']) documented.add(own);
                 if (info.name === 'URL') documented.add('searchParams');
                 // A constant is on every interface that inherits it, as Web IDL says: on the prototype and on the constructor.
                 for (let above = interfaces.find(other => other.name === info.parent); above;

@@ -167,10 +167,7 @@ interface Document : Node {
   [CEReactions] Node importNode(Node node, optional boolean deep = false);
   [CEReactions] Node adoptNode(Node node);
 
-  [SameObject] readonly attribute HTMLCollection children;
   Element? getElementById(DOMString elementId);
-  Element? querySelector(DOMString selectors);
-  [NewObject] NodeList querySelectorAll(DOMString selectors);
 
   readonly attribute DOMString contentType;
   readonly attribute DOMString domain;
