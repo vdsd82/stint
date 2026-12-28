@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stint: a fast headless browser engine</title>
+<meta name="description" content="Guide to Stint: every command with examples and diagrams.">
+<link rel="icon" href="logo.svg">
+<style>
+:root{--bg:#fbfaf7;--card:#fff;--ink:#17323a;--soft:#56696f;--edge:#d9d6cd;--accent:#b4562c;--tint:#f7e9e1;--code:#17323a;--codeink:#eef3f1}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1c20;--card:#16282e;--ink:#e6eeec;--soft:#9db2b4;--edge:#2c434a;--accent:#e08a5f;--tint:#33241f;--code:#09151a;--codeink:#e6eeec}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:92px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--accent)}
+.bar-top{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--edge)}
+.bar-top nav{max-width:1000px;margin:0 auto;padding:0 20px;display:flex;align-items:center;gap:16px}
+.brand{display:flex;gap:8px;align-items:center;font-weight:700;font-size:19px;color:var(--ink);text-decoration:none}
+.links{display:flex;gap:2px;flex-wrap:wrap;flex:1;white-space:nowrap;padding:8px 0;font-size:13.5px}
+.links a{color:var(--soft);text-decoration:none;padding:4px 9px;border-radius:6px}
+.links a:hover,.links a.on{background:var(--tint);color:var(--accent)}
+@media (max-width:760px){.links{flex-wrap:nowrap;overflow-x:auto}}
+.gh{white-space:nowrap;font-size:14px}
+main{max-width:1000px;margin:0 auto;padding:28px 20px 80px}
+h1{font-size:34px;line-height:1.2;margin:0 0 8px}h2{font-size:24px;margin:52px 0 10px;border-bottom:1px solid var(--edge);padding-bottom:6px}h3{font-size:17px;margin:26px 0 6px}
+.lead{font-size:18px;color:var(--soft)}
+code{font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+p code,li code,td code{background:var(--tint);padding:1px 5px;border-radius:4px}
+.code,.out{position:relative;margin:10px 0;border-radius:8px}
+.code{background:var(--code);color:var(--codeink)}.out{border:1px solid var(--edge);background:var(--card)}
+pre{margin:0;padding:14px;overflow:auto}
+.lang{display:block;padding:6px 14px 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.65}
+.code button{position:absolute;top:8px;right:8px;border:1px solid #ffffff40;background:transparent;color:inherit;border-radius:5px;font-size:12px;padding:2px 9px;cursor:pointer}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14.5px}
+th,td{border:1px solid var(--edge);padding:7px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+figure{margin:18px 0;padding:14px;background:var(--card);border:1px solid var(--edge);border-radius:10px}
+figure svg{display:block;width:100%;height:auto}figcaption{font-size:13px;color:var(--soft);margin-top:8px;text-align:center}
+.box{fill:var(--bg);stroke:var(--edge);stroke-width:1.5}.box.accent{fill:var(--tint);stroke:var(--accent)}.box.warn{fill:none;stroke:var(--accent);stroke-dasharray:5 4}
+.t{fill:var(--ink);font-size:14px;font-weight:600;text-anchor:middle}.s{fill:var(--soft);font-size:12px;text-anchor:middle}.s.end{text-anchor:end}.s.start{text-anchor:start}
+.line{stroke:var(--soft);stroke-width:1.5}.dash{stroke-dasharray:5 4}.head{fill:var(--soft)}.life{stroke:var(--edge)}
+.bar{fill:var(--soft)}.bar.accent{fill:var(--accent)}
+.note{border-left:4px solid var(--accent);background:var(--tint);padding:10px 14px;border-radius:0 8px 8px 0}
+</style>
+</head>
+<body>
+<header class="bar-top"><nav aria-label="Sections">
+<a class="brand" href="#"><img src="logo.svg" alt="" width="28" height="28">Stint</a>
+<div class="links"><a href="#overview">Overview</a><a href="#start">Start</a><a href="#how">How</a><a href="#fetch">fetch</a><a href="#query">query</a><a href="#eval">eval</a><a href="#api">api</a><a href="#images">Images</a><a href="#extract">extract</a><a href="#mcp">MCP</a><a href="#serve">serve</a><a href="#cdp">cdp</a><a href="#login">Logins</a><a href="#security">Safety</a><a href="#rust">Rust</a><a href="#speed">Speed</a><a href="#limits">Limits</a></div>
+<a class="gh" href="https://github.com/vdsd82/stint">GitHub ↗</a>
+</nav></header>
+<main>
+<h1>Stint: a fast headless browser engine</h1>
+<p class="lead">Stint loads web pages, runs their JavaScript in V8, and gives you the result as text, HTML, Markdown, JSON or an image. One program, no Chromium inside, made for scripts, crawlers and AI agents.</p>
+<section id="overview"><h2>Overview</h2><figure><div class="scroll"><svg viewBox="0 0 730 320" style="min-width:640px" role="img" aria-label="Several ways in, one engine, several kinds of result"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="10" y="10" width="190" height="50" rx="8" class="box "/><text x="105.0" y="31.0" class="t">Command line</text><text x="105.0" y="49.0" class="s">fetch, query, eval, api</text><line x1="200" y1="35" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="72" width="190" height="50" rx="8" class="box "/><text x="105.0" y="93.0" class="t">AI agents</text><text x="105.0" y="111.0" class="s">mcp</text><line x1="200" y1="97" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="134" width="190" height="50" rx="8" class="box "/><text x="105.0" y="155.0" class="t">curl, Selenium</text><text x="105.0" y="173.0" class="s">serve</text><line x1="200" y1="159" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="196" width="190" height="50" rx="8" class="box "/><text x="105.0" y="217.0" class="t">Playwright, Puppeteer</text><text x="105.0" y="235.0" class="s">cdp</text><line x1="200" y1="221" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="258" width="190" height="50" rx="8" class="box "/><text x="105.0" y="279.0" class="t">Rust programs</text><text x="105.0" y="297.0" class="s">stint_core</text><line x1="200" y1="283" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="300" y="108" width="160" height="100" rx="8" class="box accent"/><text x="380.0" y="154.0" class="t">Stint</text><text x="380.0" y="172.0" class="s">one program, V8 inside</text><line x1="460" y1="135" x2="568" y2="90" class="line" marker-end="url(#a)"/><text x="514.0" y="105.5" class="s">requests</text><line x1="568" y1="110" x2="462" y2="155" class="line dash" marker-end="url(#a)"/><rect x="570" y="60" width="150" height="60" rx="8" class="box "/><text x="645.0" y="86.0" class="t">Websites</text><text x="645.0" y="104.0" class="s">HTML, scripts, data</text><line x1="460" y1="185" x2="568" y2="235" class="line" marker-end="url(#a)"/><rect x="570" y="210" width="150" height="60" rx="8" class="box "/><text x="645.0" y="236.0" class="t">Results</text><text x="645.0" y="254.0" class="s">text, JSON, PNG, PDF</text></svg></div><figcaption>Several ways in, one engine, several kinds of result</figcaption></figure><div class="scroll"><table><thead><tr><th>Why Stint</th><th>What it means</th></tr></thead><tbody><tr><td>Quick to start</td><td>A small page takes about 6 ms on an Apple Silicon Mac, process start included.</td></tr><tr><td>Works with your tools</td><td>Playwright, Puppeteer, Selenium, curl and any MCP client can drive it.</td></tr><tr><td>Finds the API behind a page</td><td><code>stint api</code> lists the requests a page makes and writes a client for them.</td></tr><tr><td>Holds its limits</td><td>Every load has a time, script and size budget. A page that breaks one still returns what it had.</td></tr></tbody></table></div><p class="note">Stint is young. It covers a useful part of the web platform, not all of it. Read the <a href="#limits">limits</a> before you depend on it.</p></section><section id="start"><h2>Quick start</h2><p>You need <a href="https://rustup.rs">Rust</a>. The first build also downloads V8.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>git clone https://github.com/vdsd82/stint
+cd stint
+cargo build --release -p stint-cli
+export PATH=&quot;$PWD/target/release:$PATH&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query https://example.com --format links</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;https://iana.org/help/example-domains&quot;,&quot;text&quot;:&quot;Learn more&quot;}]</code></pre></div><div class="scroll"><table><thead><tr><th>To</th><th>Run</th><th>More</th></tr></thead><tbody><tr><td>Read a page as text or HTML</td><td><code>stint fetch URL</code></td><td><a href="#fetch">fetch</a></td></tr><tr><td>Get links, tables, Markdown</td><td><code>stint query URL</code></td><td><a href="#query">query</a></td></tr><tr><td>Run JavaScript in it</td><td><code>stint eval URL --script …</code></td><td><a href="#eval">eval, run</a></td></tr><tr><td>Turn its requests into a client</td><td><code>stint api URL</code></td><td><a href="#api">api</a></td></tr><tr><td>Save an image or PDF</td><td><code>stint screenshot</code>, <code>stint pdf</code></td><td><a href="#images">images</a></td></tr><tr><td>Read saved HTML</td><td><code>stint extract</code></td><td><a href="#extract">extract</a></td></tr><tr><td>Connect an AI agent</td><td><code>stint mcp</code></td><td><a href="#mcp">mcp</a></td></tr><tr><td>Use curl or Selenium</td><td><code>stint serve</code></td><td><a href="#serve">serve</a></td></tr><tr><td>Use Playwright or Puppeteer</td><td><code>stint cdp</code></td><td><a href="#cdp">cdp</a></td></tr></tbody></table></div><h3>The demo shop</h3><p>The examples below use a small local site, so your output matches. It serves <code>http://127.0.0.1:3000/</code>.</p><details><summary><code>shop.py</code> (save it, then run <code>python3 shop.py</code>)</summary><div class="code"><span class="lang">python</span><button type="button">Copy</button><pre><code>import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
+
+PAGE = &quot;&quot;&quot;&lt;!doctype html&gt;&lt;html&gt;&lt;head&gt;&lt;title&gt;Tea shop&lt;/title&gt;
+&lt;meta name=&quot;description&quot; content=&quot;A small demo shop&quot;&gt;
+&lt;style&gt;h1 { color: green } table { width: 300px }&lt;/style&gt;&lt;/head&gt;&lt;body&gt;
+&lt;h1&gt;Loading&lt;/h1&gt;
+&lt;p&gt;Open &lt;b&gt;daily&lt;/b&gt;. See &lt;a href=&quot;/about&quot;&gt;about us&lt;/a&gt;.&lt;/p&gt;
+&lt;ul id=&quot;teas&quot;&gt;&lt;/ul&gt;
+&lt;table&gt;&lt;tr&gt;&lt;th&gt;Size&lt;/th&gt;&lt;th&gt;Price&lt;/th&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td&gt;Small&lt;/td&gt;&lt;td&gt;3&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;
+&lt;input id=&quot;search&quot; placeholder=&quot;Search&quot;&gt;&lt;button id=&quot;go&quot;&gt;Search&lt;/button&gt;
+&lt;p id=&quot;late&quot;&gt;&lt;/p&gt;
+&lt;script&gt;
+fetch(&#x27;/api/teas?page=1&#x27;).then(r =&gt; r.json()).then(teas =&gt; {
+  document.querySelector(&#x27;h1&#x27;).textContent = &#x27;Tea shop&#x27;;
+  document.querySelector(&#x27;#teas&#x27;).innerHTML = teas.map(t =&gt; `&lt;li&gt;${t.name}&lt;/li&gt;`).join(&#x27;&#x27;);
+  console.log(&#x27;loaded&#x27;, teas.length);
+});
+fetch(&#x27;/api/teas/1&#x27;);
+document.querySelector(&#x27;#go&#x27;).addEventListener(&#x27;click&#x27;, () =&gt; {
+  const q = document.querySelector(&#x27;#search&#x27;).value;
+  fetch(&#x27;/api/search?q=&#x27; + encodeURIComponent(q)).then(r =&gt; r.json())
+    .then(found =&gt; { document.title = found.length + &#x27; found&#x27;; });
+});
+setTimeout(() =&gt; { document.querySelector(&#x27;#late&#x27;).textContent = &#x27;Fresh stock&#x27;; }, 500);
+&lt;/script&gt;&lt;/body&gt;&lt;/html&gt;&quot;&quot;&quot;
+TEAS = [
+    {&quot;id&quot;: 1, &quot;name&quot;: &quot;Assam&quot;, &quot;price&quot;: 4.5},
+    {&quot;id&quot;: 2, &quot;name&quot;: &quot;Sencha&quot;, &quot;price&quot;: 6, &quot;sale&quot;: True},
+]
+
+
+class Shop(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        kind, status = &quot;application/json&quot;, 200
+        if path == &quot;/&quot;:
+            kind, body = &quot;text/html&quot;, PAGE
+        elif path == &quot;/about&quot;:
+            kind, body = &quot;text/html&quot;, &quot;&lt;title&gt;About&lt;/title&gt;&lt;h1&gt;About us&lt;/h1&gt;&quot;
+        elif path == &quot;/api/teas&quot;:
+            body = json.dumps(TEAS)
+        elif path == &quot;/api/teas/1&quot;:
+            body = json.dumps(TEAS[0])
+        elif path == &quot;/api/search&quot;:
+            body = json.dumps(TEAS[:1])
+        else:
+            status, body = 404, &quot;{}&quot;
+        self.send_response(status)
+        self.send_header(&quot;Content-Type&quot;, kind)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer((&quot;127.0.0.1&quot;, 3000), Shop).serve_forever()</code></pre></div></details></section><section id="how"><h2>How it works</h2><figure><div class="scroll"><svg viewBox="0 0 720 176" style="min-width:640px" role="img" aria-label="What happens in one page load"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="10" y="20" width="150" height="62" rx="8" class="box "/><text x="85.0" y="47.0" class="t">1. Download</text><text x="85.0" y="65.0" class="s">the document</text><line x1="160" y1="51" x2="190" y2="51" class="line" marker-end="url(#a)"/><rect x="192" y="20" width="150" height="62" rx="8" class="box "/><text x="267.0" y="47.0" class="t">2. Parse</text><text x="267.0" y="65.0" class="s">and run scripts</text><line x1="342" y1="51" x2="372" y2="51" class="line" marker-end="url(#a)"/><rect x="374" y="20" width="150" height="62" rx="8" class="box "/><text x="449.0" y="47.0" class="t">3. Settle</text><text x="449.0" y="65.0" class="s">timers, fetch, XHR</text><line x1="524" y1="51" x2="554" y2="51" class="line" marker-end="url(#a)"/><rect x="556" y="20" width="150" height="62" rx="8" class="box "/><text x="631.0" y="47.0" class="t">4. Extract</text><text x="631.0" y="65.0" class="s">what you asked for</text><rect x="10" y="122" width="696" height="42" rx="8" class="box warn"/><text x="358.0" y="148.0" class="t">Budgets on every load: time, script time, download size</text><line x1="85" y1="122" x2="85" y2="84" class="line dash" marker-end="url(#a)"/><line x1="267" y1="122" x2="267" y2="84" class="line dash" marker-end="url(#a)"/><line x1="449" y1="122" x2="449" y2="84" class="line dash" marker-end="url(#a)"/><line x1="631" y1="122" x2="631" y2="84" class="line dash" marker-end="url(#a)"/></svg></div><figcaption>What happens in one page load</figcaption></figure><ul><li><b>Download.</b> The document is fetched with its own cookie jar and an honest identity, unless you pick a browser one.</li><li><b>Parse.</b> HTML is parsed while scripts run in parser order. Modules run after parsing.</li><li><b>Settle.</b> The page’s <code>fetch</code> and <code>XMLHttpRequest</code> calls are answered, up to six at a time. <code>--settle</code> waits for later timers.</li><li><b>Extract.</b> The document the scripts left behind is turned into what you asked for.</li></ul><h3>Inside</h3><figure><div class="scroll"><svg viewBox="0 0 720 350" style="min-width:640px" role="img" aria-label="The main crates and how they depend on each other (dashed: at build time)"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="260" y="10" width="200" height="50" rx="8" class="box accent"/><text x="360.0" y="31.0" class="t">stint-cli</text><text x="360.0" y="49.0" class="s">commands and servers</text><rect x="260" y="100" width="200" height="50" rx="8" class="box "/><text x="360.0" y="121.0" class="t">stint-core</text><text x="360.0" y="139.0" class="s">loader, budgets, CORS</text><line x1="360" y1="60" x2="360" y2="98" class="line" marker-end="url(#a)"/><rect x="30" y="195" width="190" height="50" rx="8" class="box "/><text x="125.0" y="216.0" class="t">stint-net</text><text x="125.0" y="234.0" class="s">HTTP and cookies</text><rect x="260" y="195" width="200" height="50" rx="8" class="box "/><text x="360.0" y="216.0" class="t">stint-webapi</text><text x="360.0" y="234.0" class="s">window, document, events</text><line x1="300" y1="150" x2="130" y2="193" class="line" marker-end="url(#a)"/><line x1="360" y1="150" x2="360" y2="193" class="line" marker-end="url(#a)"/><rect x="150" y="290" width="190" height="50" rx="8" class="box "/><text x="245.0" y="311.0" class="t">stint-dom</text><text x="245.0" y="329.0" class="s">tree and selectors</text><rect x="390" y="290" width="190" height="50" rx="8" class="box "/><text x="485.0" y="311.0" class="t">stint-js</text><text x="485.0" y="329.0" class="s">V8 isolates</text><line x1="320" y1="245" x2="260" y2="288" class="line" marker-end="url(#a)"/><line x1="400" y1="245" x2="470" y2="288" class="line" marker-end="url(#a)"/><rect x="520" y="195" width="190" height="50" rx="8" class="box "/><text x="615.0" y="216.0" class="t">stint-codegen</text><text x="615.0" y="234.0" class="s">Web IDL to bindings</text><line x1="518" y1="220" x2="462" y2="220" class="line dash" marker-end="url(#a)"/></svg></div><figcaption>The main crates and how they depend on each other (dashed: at build time)</figcaption></figure><div class="scroll"><table><thead><tr><th>Crate</th><th>Does</th></tr></thead><tbody><tr><td><code>stint-cli</code></td><td>The commands, the MCP, HTTP, WebDriver and DevTools servers, images and PDFs</td></tr><tr><td><code>stint-core</code></td><td>Loads a page: parser, scripts, resources, budgets, CORS</td></tr><tr><td><code>stint-webapi</code></td><td><code>window</code>, <code>document</code>, events, timers, bound from Web IDL</td></tr><tr><td><code>stint-net</code></td><td>HTTP, identity, cookies</td></tr><tr><td><code>stint-dom</code></td><td>The document arena, HTML parsing, serialization, CSS selectors</td></tr><tr><td><code>stint-js</code></td><td>The V8 embedding</td></tr><tr><td><code>stint-codegen</code></td><td>Writes the Rust bindings from Web IDL</td></tr><tr><td><code>stint-testing</code>, <code>stint-bench</code></td><td>A local test server, and the speed measurements</td></tr></tbody></table></div></section><section id="fetch"><h2>fetch</h2><p>Load one or more pages and print what their scripts left behind.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint fetch http://127.0.0.1:3000/</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>Tea shop
+Open daily. See about us.
+Assam
+Sencha
+Size	Price
+Small	3
+Search</code></pre></div><p>The tea names come from the page’s own <code>fetch</code> call: Stint ran its scripts.</p><h3>Common options</h3><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint fetch --dump html http://127.0.0.1:3000/
+stint fetch --settle 1000 http://127.0.0.1:3000/
+stint fetch --no-scripts http://127.0.0.1:3000/
+stint fetch --dump none --console http://127.0.0.1:3000/
+stint fetch --json --dump none http://127.0.0.1:3000/ http://127.0.0.1:3000/about
+stint fetch --header &#x27;Authorization: Bearer TOKEN&#x27; http://127.0.0.1:3000/
+stint fetch --browser chrome --platform windows http://127.0.0.1:3000/
+stint fetch --timeout 5 --script-timeout 2 --max-bytes 1000000 http://127.0.0.1:3000/</code></pre></div><p><code>--console</code> prints what the page logged, errors included. It is the first thing to check when a page looks wrong.</p><h3>Many pages, one process</h3><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>printf &#x27;%s\n&#x27; http://127.0.0.1:3000/ http://127.0.0.1:3000/about | stint fetch --stdin --json --dump text</code></pre></div><p>Keep stdin open, write one address, read one JSON line back. Pages share connections and cookies, so use separate processes for unrelated users.</p><h3>Load states</h3><div class="scroll"><table><thead><tr><th><code>state</code></th><th>Meaning</th></tr></thead><tbody><tr><td><code>loaded</code></td><td>The whole page arrived</td></tr><tr><td><code>truncated</code></td><td>The network ran out of time or bytes. What arrived was parsed</td></tr><tr><td><code>script-limit</code></td><td>Scripts were stopped. The rest was parsed without them</td></tr><tr><td><code>failed</code></td><td>Nothing could be loaded. See <code>error</code></td></tr></tbody></table></div><p>Exit code 0: every page loaded (404 and 500 included). 1: a page could not be loaded. 2: wrong command line. If <code>challenge</code> is <code>true</code>, the site wants to verify a browser.</p></section><section id="query"><h2>query</h2><p>Extract data without writing a script.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --selector &#x27;#teas li&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[&quot;Assam&quot;,&quot;Sencha&quot;]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format links</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;http://127.0.0.1:3000/about&quot;,&quot;text&quot;:&quot;about us&quot;}]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format tables</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[[[&quot;Size&quot;,&quot;Price&quot;],[&quot;Small&quot;,&quot;3&quot;]]]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format metadata</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>{&quot;canonical&quot;:null,&quot;meta&quot;:[{&quot;content&quot;:&quot;A small demo shop&quot;,&quot;name&quot;:&quot;description&quot;}],&quot;title&quot;:&quot;Tea shop&quot;,&quot;url&quot;:&quot;http://127.0.0.1:3000/&quot;}</code></pre></div><p><code>--format</code> also takes <code>markdown</code>, <code>text</code> and <code>html</code>.</p></section><section id="eval"><h2>eval and run</h2><p>Run JavaScript in a loaded page. The result prints as JSON, and a promise is awaited.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;document.title&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>&quot;Tea shop&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;fetch(&quot;/api/teas&quot;).then(r =&gt; r.json())&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;id&quot;:1,&quot;name&quot;:&quot;Assam&quot;,&quot;price&quot;:4.5},{&quot;id&quot;:2,&quot;name&quot;:&quot;Sencha&quot;,&quot;price&quot;:6,&quot;sale&quot;:true}]</code></pre></div><h3>Fill a form and click, from a file</h3><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>// search.js
+(async () =&gt; {
+  document.querySelector(&#x27;#search&#x27;).value = &#x27;assam&#x27;;
+  document.querySelector(&#x27;#go&#x27;).click();
+  while (document.title === &#x27;Tea shop&#x27;) await new Promise(done =&gt; setTimeout(done, 20));
+  return document.title;
+})();</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint run search.js --url http://127.0.0.1:3000/</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>&quot;1 found&quot;</code></pre></div></section><section id="api"><h2>api</h2><p>Many pages arrive almost empty and then ask their server for data. <code>stint api</code> finds those requests, so a script can ask for the data itself.</p><figure><div class="scroll"><svg viewBox="0 0 720 164" style="min-width:640px" role="img" aria-label="How stint api turns page requests into endpoints"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="10" y="10" width="150" height="58" rx="8" class="box "/><text x="85.0" y="35.0" class="t">Load</text><text x="85.0" y="53.0" class="s">run the page</text><line x1="160" y1="39" x2="190" y2="39" class="line" marker-end="url(#a)"/><rect x="192" y="10" width="150" height="58" rx="8" class="box "/><text x="267.0" y="35.0" class="t">Watch</text><text x="267.0" y="53.0" class="s">fetch and XHR</text><line x1="342" y1="39" x2="372" y2="39" class="line" marker-end="url(#a)"/><rect x="374" y="10" width="150" height="58" rx="8" class="box "/><text x="449.0" y="35.0" class="t">Group</text><text x="449.0" y="53.0" class="s">paths and schemas</text><line x1="524" y1="39" x2="554" y2="39" class="line" marker-end="url(#a)"/><rect x="556" y="10" width="150" height="58" rx="8" class="box "/><text x="631.0" y="35.0" class="t">Write</text><text x="631.0" y="53.0" class="s">JSON and a client</text><rect x="120" y="108" width="210" height="44" rx="8" class="box "/><text x="225.0" y="135.0" class="t">/api/teas/1  (seen)</text><line x1="330" y1="130" x2="388" y2="130" class="line" marker-end="url(#a)"/><rect x="390" y="108" width="210" height="44" rx="8" class="box accent"/><text x="495.0" y="135.0" class="t">/api/teas/{tea_id}</text></svg></div><figcaption>How stint api turns page requests into endpoints</figcaption></figure><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint api http://127.0.0.1:3000/</code></pre></div><p>One endpoint of the answer, shortened:</p><div class="out"><span class="lang">prints</span><pre><code>{&quot;method&quot;:&quot;GET&quot;,&quot;path&quot;:&quot;/api/teas/{tea_id}&quot;,&quot;calls&quot;:1,&quot;statuses&quot;:[200],&quot;mime&quot;:&quot;application/json&quot;,
+ &quot;response&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;id&quot;:{&quot;type&quot;:&quot;integer&quot;},&quot;name&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;price&quot;:{&quot;type&quot;:&quot;number&quot;}}}}</code></pre></div><h3>Write a client</h3><p>The file extension picks the language: <code>.py</code>, <code>.mjs</code>, <code>.js</code> or <code>.ts</code>.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint api -o shop_client.py http://127.0.0.1:3000/</code></pre></div><div class="code"><span class="lang">python</span><button type="button">Copy</button><pre><code>from shop_client import Client
+
+shop = Client(&quot;http://127.0.0.1:3000&quot;)
+print(shop.get_teas({&quot;page&quot;: 1})[0][&quot;name&quot;])
+print(shop.get_teas_by_id(1)[&quot;price&quot;])</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>Assam
+4.5</code></pre></div><p><code>--check</code> requests each endpoint again without cookies. Only same-origin GET requests are listed, and values are left out of reports. Raise <code>--settle</code> if <code>endpoints</code> is empty.</p></section><section id="images"><h2>Images and PDFs</h2><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint screenshot http://127.0.0.1:3000/ -o shop.png
+stint screenshot http://127.0.0.1:3000/ --format jpeg -o shop.jpg
+stint pdf http://127.0.0.1:3000/ -o shop.pdf</code></pre></div><p>Images are 1280 × 720, the first screen. A PDF has one page. Existing files are not overwritten.</p><p>The built-in renderer approximates layout. For exact CSS, screenshots use WebKit on macOS, or Chrome if you have it. See the <a href="https://github.com/vdsd82/stint#native-snapshots">snapshot notes</a>.</p></section><section id="extract"><h2>extract</h2><p>Read HTML you already have. No network, no scripts.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>echo &#x27;&lt;h1&gt;Saved&lt;/h1&gt;&lt;p&gt;page&lt;/p&gt;&#x27; | stint extract</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>Saved
+page</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint extract &lt; page.html</code></pre></div></section><section id="mcp"><h2>AI agents (MCP)</h2><p><code>stint mcp</code> gives an AI agent a browser with a live tab. Stint has no language model of its own; the agent brings that.</p><figure><div class="scroll"><svg viewBox="0 0 720 406" style="min-width:640px" role="img" aria-label="An agent searches the demo shop"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="30" y="8" width="160" height="36" rx="8" class="box "/><text x="110.0" y="31.0" class="t">AI agent</text><line x1="110" y1="44" x2="110" y2="400" class="life"/><rect x="280" y="8" width="160" height="36" rx="8" class="box "/><text x="360.0" y="31.0" class="t">stint mcp</text><line x1="360" y1="44" x2="360" y2="400" class="life"/><rect x="530" y="8" width="160" height="36" rx="8" class="box "/><text x="610.0" y="31.0" class="t">Website</text><line x1="610" y1="44" x2="610" y2="400" class="life"/><line x1="110" y1="80" x2="360" y2="80" class="line" marker-end="url(#a)"/><text x="235.0" y="73.0" class="s">navigate(url)</text><line x1="360" y1="122" x2="610" y2="122" class="line" marker-end="url(#a)"/><text x="485.0" y="115.0" class="s">GET page and data</text><line x1="610" y1="164" x2="360" y2="164" class="line dash" marker-end="url(#a)"/><text x="485.0" y="157.0" class="s">HTML, JSON</text><line x1="110" y1="206" x2="360" y2="206" class="line" marker-end="url(#a)"/><text x="235.0" y="199.0" class="s">fill, then click</text><line x1="360" y1="248" x2="610" y2="248" class="line" marker-end="url(#a)"/><text x="485.0" y="241.0" class="s">GET /api/search</text><line x1="610" y1="290" x2="360" y2="290" class="line dash" marker-end="url(#a)"/><text x="485.0" y="283.0" class="s">results</text><line x1="110" y1="332" x2="360" y2="332" class="line" marker-end="url(#a)"/><text x="235.0" y="325.0" class="s">evaluate(script)</text><line x1="360" y1="374" x2="110" y2="374" class="line dash" marker-end="url(#a)"/><text x="235.0" y="367.0" class="s">&quot;1 found&quot;</text></svg></div><figcaption>An agent searches the demo shop</figcaption></figure><p>For Claude Code, from the repository’s root:</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>claude mcp add stint -- &quot;$PWD/target/release/stint&quot; mcp</code></pre></div><p>Other MCP clients usually take this, with an absolute path:</p><div class="code"><span class="lang">json</span><button type="button">Copy</button><pre><code>{
+  &quot;mcpServers&quot;: {
+    &quot;stint&quot;: {&quot;command&quot;: &quot;/path/to/stint/target/release/stint&quot;, &quot;args&quot;: [&quot;mcp&quot;]}
+  }
+}</code></pre></div><div class="scroll"><table><thead><tr><th>Tool</th><th>Arguments</th><th>Does</th></tr></thead><tbody><tr><td><code>navigate</code></td><td>url</td><td>Opens a page in the session’s tab</td></tr><tr><td><code>fetch</code></td><td>url, format, selector</td><td>Opens a page and extracts from it</td></tr><tr><td><code>read</code></td><td>format, selector</td><td>Extracts from the open page</td></tr><tr><td><code>click</code></td><td>selector</td><td>Clicks the first match, and follows a form it sends</td></tr><tr><td><code>fill</code></td><td>selector, value</td><td>Sets a field</td></tr><tr><td><code>evaluate</code></td><td>script</td><td>Runs JavaScript and returns the result</td></tr><tr><td><code>screenshot</code></td><td>settle</td><td>Returns a PNG</td></tr><tr><td><code>api</code></td><td>url, language</td><td>Describes the page’s endpoints, or writes a client</td></tr></tbody></table></div></section><section id="serve"><h2>HTTP and Selenium</h2><p><code>stint serve</code> listens on this machine only, with a JSON endpoint, MCP over HTTP at <code>/mcp</code> and a WebDriver subset. Use <code>127.0.0.1</code>, not <code>localhost</code>.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint serve --port 4444</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>curl -d &#x27;{&quot;url&quot;:&quot;http://127.0.0.1:3000/&quot;,&quot;selector&quot;:&quot;#teas li&quot;}&#x27; http://127.0.0.1:4444/fetch</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>{&quot;content&quot;:&quot;[\&quot;Assam\&quot;,\&quot;Sencha\&quot;]&quot;,&quot;status&quot;:200,&quot;url&quot;:&quot;http://127.0.0.1:3000/&quot;}</code></pre></div><h3>Selenium</h3><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>import {Builder, By} from &#x27;selenium-webdriver&#x27;;
+
+const driver = await new Builder().usingServer(&#x27;http://127.0.0.1:4444&#x27;).forBrowser(&#x27;stint&#x27;).build();
+try {
+  await driver.get(&#x27;http://127.0.0.1:3000/&#x27;);
+  console.log(await driver.findElement(By.css(&#x27;h1&#x27;)).getText());
+} finally {
+  await driver.quit();
+}</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>Tea shop</code></pre></div></section><section id="cdp"><h2>Playwright and Puppeteer</h2><p><code>stint cdp</code> speaks the DevTools protocol, and a subset of WebDriver BiDi at <code>/session</code>.</p><figure><div class="scroll"><svg viewBox="0 0 470 280" style="min-width:470px" role="img" aria-label="A Playwright script against Stint"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="30" y="8" width="160" height="36" rx="8" class="box "/><text x="110.0" y="31.0" class="t">Your script</text><line x1="110" y1="44" x2="110" y2="274" class="life"/><rect x="280" y="8" width="160" height="36" rx="8" class="box "/><text x="360.0" y="31.0" class="t">stint cdp</text><line x1="360" y1="44" x2="360" y2="274" class="life"/><line x1="110" y1="80" x2="360" y2="80" class="line" marker-end="url(#a)"/><text x="235.0" y="73.0" class="s">connectOverCDP</text><line x1="110" y1="122" x2="360" y2="122" class="line" marker-end="url(#a)"/><text x="235.0" y="115.0" class="s">page.goto(url)</text><line x1="360" y1="164" x2="110" y2="164" class="line dash" marker-end="url(#a)"/><text x="235.0" y="157.0" class="s">loaded</text><line x1="110" y1="206" x2="360" y2="206" class="line" marker-end="url(#a)"/><text x="235.0" y="199.0" class="s">page.click, keyboard.type</text><line x1="360" y1="248" x2="110" y2="248" class="line dash" marker-end="url(#a)"/><text x="235.0" y="241.0" class="s">result</text></svg></div><figcaption>A Playwright script against Stint</figcaption></figure><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint cdp --port 9333</code></pre></div><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>import {chromium} from &#x27;playwright-core&#x27;;
+
+const browser = await chromium.connectOverCDP(&#x27;http://127.0.0.1:9333&#x27;);
+const page = await (await browser.newContext()).newPage();
+await page.goto(&#x27;http://127.0.0.1:3000/&#x27;);
+console.log(await page.locator(&#x27;#teas li&#x27;).allTextContents());
+await browser.close();</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[ &#x27;Assam&#x27;, &#x27;Sencha&#x27; ]</code></pre></div><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>import puppeteer from &#x27;puppeteer-core&#x27;;
+
+const browser = await puppeteer.connect({browserURL: &#x27;http://127.0.0.1:9333&#x27;});
+const page = await browser.newPage();
+await page.goto(&#x27;http://127.0.0.1:3000/&#x27;);
+console.log(await page.$$eval(&#x27;#teas li&#x27;, items =&gt; items.map(li =&gt; li.textContent)));
+await page.close();
+browser.disconnect();</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[ &#x27;Assam&#x27;, &#x27;Sencha&#x27; ]</code></pre></div></section><section id="login"><h2>Logins and sessions</h2><p>Stint keeps the cookies a site sets for as long as one session lasts. Nothing is written to disk.</p><div class="scroll"><table><thead><tr><th>Session</th><th>Lasts</th><th>Shared with</th></tr></thead><tbody><tr><td><code>stint fetch URL1 URL2 …</code></td><td>The command</td><td>Its other URLs</td></tr><tr><td><code>stint mcp</code></td><td>Until the process ends</td><td>Every page the tab opens</td></tr><tr><td><code>stint serve</code>, WebDriver</td><td>Until the session is deleted</td><td>Nothing else</td></tr><tr><td><code>stint cdp</code></td><td>Until the client disconnects</td><td>Pages of one browser context</td></tr><tr><td><code>query</code>, <code>eval</code>, <code>screenshot</code></td><td>One page</td><td>Nothing</td></tr></tbody></table></div><figure><div class="scroll"><svg viewBox="0 0 720 322" style="min-width:640px" role="img" aria-label="Signing in with a form in a live session"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="30" y="8" width="160" height="36" rx="8" class="box "/><text x="110.0" y="31.0" class="t">Your tool</text><line x1="110" y1="44" x2="110" y2="316" class="life"/><rect x="280" y="8" width="160" height="36" rx="8" class="box "/><text x="360.0" y="31.0" class="t">Stint tab</text><line x1="360" y1="44" x2="360" y2="316" class="life"/><rect x="530" y="8" width="160" height="36" rx="8" class="box "/><text x="610.0" y="31.0" class="t">Website</text><line x1="610" y1="44" x2="610" y2="316" class="life"/><line x1="110" y1="80" x2="360" y2="80" class="line" marker-end="url(#a)"/><text x="235.0" y="73.0" class="s">fill user, password</text><line x1="110" y1="122" x2="360" y2="122" class="line" marker-end="url(#a)"/><text x="235.0" y="115.0" class="s">click</text><line x1="360" y1="164" x2="610" y2="164" class="line" marker-end="url(#a)"/><text x="485.0" y="157.0" class="s">POST /login</text><line x1="610" y1="206" x2="360" y2="206" class="line dash" marker-end="url(#a)"/><text x="485.0" y="199.0" class="s">Set-Cookie, redirect</text><line x1="360" y1="248" x2="610" y2="248" class="line" marker-end="url(#a)"/><text x="485.0" y="241.0" class="s">GET /account + cookie</text><line x1="610" y1="290" x2="360" y2="290" class="line dash" marker-end="url(#a)"/><text x="485.0" y="283.0" class="s">your account</text></svg></div><figcaption>Signing in with a form in a live session</figcaption></figure><details><summary><code>login.py</code> (save it, then run <code>python3 login.py</code>)</summary><div class="code"><span class="lang">python</span><button type="button">Copy</button><pre><code># A small site with a login. The user, password and tokens are made up.
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+FORM = &quot;&quot;&quot;&lt;title&gt;Sign in&lt;/title&gt;&lt;form method=&quot;post&quot; action=&quot;/login&quot;&gt;
+&lt;input name=&quot;user&quot;&gt;&lt;input name=&quot;password&quot; type=&quot;password&quot;&gt;&lt;button&gt;Sign in&lt;/button&gt;&lt;/form&gt;&quot;&quot;&quot;
+ACCOUNT = &quot;&quot;&quot;&lt;title&gt;Account&lt;/title&gt;&lt;h1&gt;Hello tea-fan&lt;/h1&gt;&lt;p id=&quot;orders&quot;&gt;&lt;/p&gt;&lt;script&gt;
+fetch(&#x27;/api/orders&#x27;).then(r =&gt; r.json()).then(o =&gt; {
+  document.querySelector(&#x27;#orders&#x27;).textContent = o.length + &#x27; orders&#x27;;
+});&lt;/script&gt;&quot;&quot;&quot;
+
+
+class Site(BaseHTTPRequestHandler):
+    def signed_in(self):
+        return (&quot;session=demo-session&quot; in self.headers.get(&quot;Cookie&quot;, &quot;&quot;)
+                or self.headers.get(&quot;Authorization&quot;) == &quot;Bearer demo-token&quot;)
+
+    def answer(self, status, body=&quot;&quot;, kind=&quot;text/html&quot;, **headers):
+        self.send_response(status)
+        self.send_header(&quot;Content-Type&quot;, kind)
+        for name, value in headers.items():
+            self.send_header(name.replace(&quot;_&quot;, &quot;-&quot;), value)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == &quot;/login&quot;:
+            self.answer(200, FORM)
+        elif url.path == &quot;/enter&quot; and url.query == &quot;code=demo-code&quot;:
+            self.answer(302, Location=&quot;/account&quot;, Set_Cookie=&quot;session=demo-session; HttpOnly; Path=/&quot;)
+        elif url.path == &quot;/account&quot;:
+            if self.signed_in():
+                self.answer(200, ACCOUNT)
+            else:
+                self.answer(302, Location=&quot;/login&quot;)
+        elif url.path == &quot;/api/orders&quot; and self.signed_in():
+            self.answer(200, json.dumps([{&quot;id&quot;: 7, &quot;tea&quot;: &quot;Assam&quot;}]), &quot;application/json&quot;)
+        else:
+            self.answer(401, &quot;{}&quot;, &quot;application/json&quot;)
+
+    def do_POST(self):
+        form = parse_qs(self.rfile.read(int(self.headers[&quot;Content-Length&quot;])).decode())
+        if form == {&quot;user&quot;: [&quot;tea-fan&quot;], &quot;password&quot;: [&quot;demo-password&quot;]}:
+            self.answer(302, Location=&quot;/account&quot;, Set_Cookie=&quot;session=demo-session; HttpOnly; Path=/&quot;)
+        else:
+            self.answer(403, &quot;&lt;title&gt;Wrong password&lt;/title&gt;&quot;)
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer((&quot;127.0.0.1&quot;, 3001), Site).serve_forever()</code></pre></div></details><h3>With a token or a sign-in link</h3><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint fetch --header &quot;Authorization: Bearer demo-token&quot; http://127.0.0.1:3001/account</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>Hello tea-fan
+1 orders</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint fetch &#x27;http://127.0.0.1:3001/enter?code=demo-code&#x27; http://127.0.0.1:3001/account</code></pre></div><p><code>fetch</code>, <code>query</code> and <code>eval</code> never send forms. Log in only to accounts that are yours or that you may automate.</p></section><section id="security"><h2>Requests and safety</h2><p>Pages can use any method with <code>fetch</code> and <code>XMLHttpRequest</code>. Calls to another origin follow CORS, as in a browser.</p><figure><div class="scroll"><svg viewBox="0 0 720 322" style="min-width:640px" role="img" aria-label="A request to another origin"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="30" y="8" width="160" height="36" rx="8" class="box "/><text x="110.0" y="31.0" class="t">Page script</text><line x1="110" y1="44" x2="110" y2="316" class="life"/><rect x="280" y="8" width="160" height="36" rx="8" class="box "/><text x="360.0" y="31.0" class="t">Stint</text><line x1="360" y1="44" x2="360" y2="316" class="life"/><rect x="530" y="8" width="160" height="36" rx="8" class="box "/><text x="610.0" y="31.0" class="t">Other origin</text><line x1="610" y1="44" x2="610" y2="316" class="life"/><line x1="110" y1="80" x2="360" y2="80" class="line" marker-end="url(#a)"/><text x="235.0" y="73.0" class="s">fetch(url, PUT)</text><line x1="360" y1="122" x2="610" y2="122" class="line" marker-end="url(#a)"/><text x="485.0" y="115.0" class="s">OPTIONS preflight</text><line x1="610" y1="164" x2="360" y2="164" class="line dash" marker-end="url(#a)"/><text x="485.0" y="157.0" class="s">Access-Control-Allow-*</text><line x1="360" y1="206" x2="610" y2="206" class="line" marker-end="url(#a)"/><text x="485.0" y="199.0" class="s">PUT, if allowed</text><line x1="610" y1="248" x2="360" y2="248" class="line dash" marker-end="url(#a)"/><text x="485.0" y="241.0" class="s">answer</text><line x1="360" y1="290" x2="110" y2="290" class="line dash" marker-end="url(#a)"/><text x="235.0" y="283.0" class="s">only what is allowed</text></svg></div><figcaption>A request to another origin</figcaption></figure><ul><li>They never carry headers given with <code>--header</code>.</li><li>Cookies go along only with <code>credentials: 'include'</code>, and only those <code>SameSite</code> lets through.</li><li>A page on the internet cannot reach private addresses or your machine.</li><li>An <code>https</code> page cannot call an <code>http</code> address.</li><li><code>serve</code> and <code>cdp</code> have no password. Keep their ports on this machine.</li><li>Run untrusted pages under an operating system memory limit.</li></ul></section><section id="rust"><h2>From Rust</h2><div class="code"><span class="lang">rust</span><button type="button">Copy</button><pre><code>use std::time::Duration;
+use stint_core::{Options, load};
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect(&quot;a runtime&quot;);
+    let options = Options { settle: Duration::from_millis(1000), ..Options::default() };
+    let outcome = load(runtime.handle(), &quot;http://127.0.0.1:3000/&quot;, &amp;options);
+    println!(&quot;{:?} {:?}&quot;, outcome.status, outcome.state);
+    print!(&quot;{}&quot;, outcome.text());
+}</code></pre></div><p>Save it as <code>crates/stint-core/examples/read.rs</code> and run:</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>cargo run --release -p stint-core --example read</code></pre></div></section><section id="speed"><h2>Speed</h2><p>29 pages of the Lightpanda demo site, five loads each, on an Apple Silicon Mac, from launching the program to its exit.</p><figure><div class="scroll"><svg viewBox="0 0 700 135" style="min-width:640px" role="img" aria-label="Total of the median load times over 29 pages. Lower is better"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><text x="150" y="28" class="s end">Stint 0.1.0</text><rect x="162" y="14" width="75" height="20" rx="4" class="bar accent"/><text x="245" y="29" class="s start">820 ms</text><text x="150" y="68" class="s end">Lightpanda 1.0.11</text><rect x="162" y="54" width="113" height="20" rx="4" class="bar "/><text x="283" y="69" class="s start">1,236 ms</text><text x="150" y="108" class="s end">Blood 0.1.12</text><rect x="162" y="94" width="450" height="20" rx="4" class="bar "/><text x="620" y="109" class="s start">4,926 ms</text></svg></div><figcaption>Total of the median load times over 29 pages. Lower is better</figcaption></figure><div class="scroll"><table><thead><tr><th></th><th>Stint 0.1.0</th><th>Lightpanda 1.0.11</th><th>Blood 0.1.12</th></tr></thead><tbody><tr><td>Pages where it was fastest</td><td><b>17</b></td><td>1</td><td>11</td></tr><tr><td>Most memory used</td><td><b>62 MiB</b></td><td>72 MiB</td><td>115 MiB</td></tr></tbody></table></div><p>Not every page favours Stint. The site is a local copy, so these numbers leave out the network. <a href="https://github.com/vdsd82/stint/blob/main/benchmarks/COMPATIBILITY.md">Method and full report</a>.</p></section><section id="limits"><h2>Limits</h2><ul><li>Parts of the web platform are missing, so some sites do not work.</li><li>WebSockets do not connect. Iframes and workers are incomplete.</li><li>Layout is partial. The built-in renderer handles simple pages.</li><li>Redirects of <code>fetch</code>/XHR, streamed bodies and synchronous XHR are unsupported.</li><li>Clicking a link does not open it. Navigate to its address.</li><li>File uploads are not supported.</li><li>Sites that check for robots may refuse it. Stint does not try to get past those checks.</li><li>Load and automate only sites you are allowed to.</li></ul></section>
+<p class="lead" style="margin-top:48px;font-size:14px">Describes Stint 0.1.0 on <code>main</code> at 44e332d. Apache 2.0.</p>
+</main>
+<script>
+const links = [...document.querySelectorAll('.links a')];
+const spy = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) for (const a of links) {
+    const on = a.hash === '#' + e.target.id; a.classList.toggle('on', on);
+    if (on) a.parentElement.scrollTo({left: a.offsetLeft - a.parentElement.offsetLeft - 80});
+  }
+}, {rootMargin: '-70px 0px -70% 0px'});
+document.querySelectorAll('section').forEach(s => spy.observe(s));
+document.addEventListener('click', e => {
+  const b = e.target.closest('.code button'); if (!b) return;
+  navigator.clipboard.writeText(b.parentElement.querySelector('code').textContent).then(() => { b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy', 1200); });
+});
+</script>
+</body>
+</html>
