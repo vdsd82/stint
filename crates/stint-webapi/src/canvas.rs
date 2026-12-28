@@ -50,6 +50,10 @@ pub fn draw(mut data: Vec<u8>, spec: &str) -> Option<Vec<u8>> {
     }
     let mut pixels = Pixmap::from_vec(data, IntSize::from_wh(w, h)?)?;
     let mut paint = Paint::default();
+    if v["replace"] == true {
+        paint.blend_mode = tiny_skia::BlendMode::Source;
+        paint.anti_alias = false;
+    }
     let style = &v["style"];
     let alpha = v["alpha"].as_f64()? as f32;
     if style.is_null() {

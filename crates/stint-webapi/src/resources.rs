@@ -467,6 +467,8 @@ fn load_extra<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) 
         }
         Ok(match interop::string_arg(scope, &args, 0)?.as_str() {
             "canvas" => script!("canvas"),
+            "webgl" => script!("webgl"),
+            "media" => script!("media"),
             "animation" => script!("animation"),
             "subtle" => script!("subtle"),
             _ => return Err(interop::illegal(scope)),
@@ -501,6 +503,14 @@ fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
     interop::run(scope, &mut rv, |scope| {
         let op = interop::string_arg(scope, &args, 0)?;
         let data = body(scope, &args, 1)?.ok_or_else(|| interop::illegal(scope))?;
+        if op == "asymmetric" {
+            let key = body(scope, &args, 2)?.unwrap_or_default();
+            let extra = body(scope, &args, 3)?.unwrap_or_default();
+            let spec = interop::string_arg(scope, &args, 4)?;
+            let out = crate::asymmetric::run(&data, &key, &extra, &spec)
+                .ok_or_else(|| interop::throw(scope, "Key operation failed"))?;
+            return Ok(array(scope, out));
+        }
         if op == "draw" {
             let spec = interop::string_arg(scope, &args, 2)?;
             let pixels = crate::canvas::draw(data, &spec)
@@ -683,6 +693,14 @@ fn version<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
     rv.set_double(version as f64);
 }
 
+fn layout_boxes<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let spec = interop::string_arg(scope, &args, 0)?;
+        let boxes = crate::layout::compute(&spec).unwrap_or_else(|| "null".into());
+        Ok(interop::string(scope, &boxes))
+    });
+}
+
 impl crate::Realm {
     /// Give the layout script of a controlled tab `__stintVersion`, which
     /// it takes and removes.
@@ -692,6 +710,9 @@ impl crate::Realm {
             let version = v8::Function::new(scope, version).unwrap();
             let global = scope.get_current_context().global(scope);
             global.set(scope, name, version.cast());
+            let name = interop::string(scope, "__stintLayout");
+            let layout = v8::Function::new(scope, layout_boxes).unwrap();
+            global.set(scope, name, layout.cast());
         });
     }
 

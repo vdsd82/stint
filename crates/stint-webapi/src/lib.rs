@@ -12,6 +12,7 @@
 //! # fn main() {}
 //! ```
 
+mod asymmetric;
 pub mod bindings;
 pub mod blobs;
 mod builder;
@@ -27,6 +28,7 @@ pub mod frames;
 pub mod glue;
 pub mod interfaces;
 pub mod interop;
+mod layout;
 pub mod modules;
 pub mod native;
 mod platform;

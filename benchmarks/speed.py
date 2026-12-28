@@ -8,6 +8,7 @@ first, which downloads Lightpanda and its demo site. Then, from the root:
     python3 benchmarks/speed.py
 """
 
+import argparse
 import functools
 import json
 import os
@@ -63,7 +64,14 @@ def load(command):
     return elapsed, done.returncode == 0 and len(done.stdout) > 0
 
 
-def measure():
+def measure(previous=None, runs=RUNS):
+    def commands(profile):
+        options = engines(profile)
+        if previous is None:
+            return options
+        current = options["Stint"]
+        return {"Stint": current, "Previous": lambda url: [str(previous), *current(url)[1:]]}
+
     paths = [p["path"] for p in json.loads((BENCH / "results/latest.json").read_text())["pages"]]
     handler = functools.partial(Quiet, directory=str(BENCH / ".cache/demo/demo-main/public"))
     server = Server(("127.0.0.1", 0), handler)
@@ -71,14 +79,14 @@ def measure():
     base = f"http://127.0.0.1:{server.server_address[1]}"
     times, failed = {}, {}
     with tempfile.TemporaryDirectory() as temp:
-        names = list(engines(temp))
+        names = list(commands(temp))
         for i, path in enumerate(paths):
             samples = {name: [] for name in names}
             # One warmup, then the order rotates so no engine always goes first.
-            for run in range(RUNS + 1):
+            for run in range(runs + 1):
                 for name in names[(i + run) % len(names):] + names[:(i + run) % len(names)]:
                     profile = tempfile.mkdtemp(dir=temp)
-                    elapsed, ok = load(engines(profile)[name](base + path))
+                    elapsed, ok = load(commands(profile)[name](base + path))
                     if run:
                         samples[name].append(elapsed)
                         failed[name] = failed.get(name, 0) + (not ok)
@@ -88,7 +96,7 @@ def measure():
     return {
         "platform": f"{platform.system()} {platform.machine()}",
         "pages": len(paths),
-        "runs": RUNS,
+        "runs": runs,
         "total_ms": {name: round(sum(values)) for name, values in times.items()},
         "median_page_ms": {name: round(statistics.median(values), 1) for name, values in times.items()},
         "failed_runs": failed,
@@ -130,6 +138,13 @@ def draw(result):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", type=Path, help="Compare only with this previous Stint binary, leaving the chart unchanged")
+    args = parser.parse_args()
+    if args.compare:
+        result = measure(args.compare.resolve(strict=True), runs=9)
+        print(json.dumps(result, indent=2))
+        raise SystemExit(int(any(result["failed_runs"].values())))
     result = measure()
     (BENCH / "results/speed.json").write_text(json.dumps(result, indent=2) + "\n")
     (ROOT / "assets/speed.svg").write_text(draw(result))

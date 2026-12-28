@@ -2,9 +2,37 @@
 // navigation and DOM reads do not pay for layout.
 (() => {
   const px = (s, fallback, total) => {
-    if(typeof s==='string' && s.startsWith('calc(')){
-      const expr=/^calc\(\s*([-\d.]+(?:px|%|rem|vw|vh)?)\s*([+-])\s*([\d.]+(?:px|%|rem|vw|vh)?)\s*\)$/.exec(s);
-      if(expr)return px(expr[1],0,total)+(expr[2]==='+'?1:-1)*px(expr[3],0,total);
+    if(typeof s==='string' && /^(calc|min|max|clamp)\(/.test(s)){
+      // Parse only CSS math tokens, with bounded nesting and no script evaluation.
+      if(s.length>2048)return fallback;
+      const tokens=s.match(/(?:calc|min|max|clamp)|(?:\d*\.)?\d+(?:px|%|rem|vw|vh)?|\S/g);
+      let i=0;
+      function atom(depth){
+        if(depth>32)throw Error();
+        const token=tokens[i++];
+        if(token==='-'||token==='+')return (token==='-'?-1:1)*atom(depth+1);
+        if(/^[.\d]/.test(token))return px(token,NaN,total);
+        if(token!=='('&&tokens[i++]!=='(')throw Error();
+        const args=[sum(depth+1)];
+        while(tokens[i]===','){i++;args.push(sum(depth+1));}
+        if(tokens[i++]!==')')throw Error();
+        if(token==='min')return Math.min(...args);
+        if(token==='max')return Math.max(...args);
+        if(token==='clamp'&&args.length===3)return Math.max(args[0],Math.min(args[1],args[2]));
+        if((token==='calc'||token==='(')&&args.length===1)return args[0];
+        throw Error();
+      }
+      function product(depth){
+        let n=atom(depth);
+        while(tokens[i]==='*'||tokens[i]==='/')n=tokens[i++]==='*'?n*atom(depth):n/atom(depth);
+        return n;
+      }
+      function sum(depth){
+        let n=product(depth);
+        while(tokens[i]==='+'||tokens[i]==='-')n+=tokens[i++]==='+'?product(depth):-product(depth);
+        return n;
+      }
+      try{const n=sum(0);return i===tokens.length&&Number.isFinite(n)?n:fallback;}catch{return fallback;}
     }
     const n = parseFloat(s);
     if (typeof s==='string' && Number.isFinite(n)) {
@@ -24,6 +52,8 @@
     }
     return result;
   }
+  const solve=globalThis.__stintLayout;
+  delete globalThis.__stintLayout;
   const version = globalThis.__stintVersion;
   delete globalThis.__stintVersion;
   let computedStyles=new WeakMap();
@@ -135,7 +165,36 @@
       return [px(s[name+'-top']??top,defaultValue,basis),px(s[name+'-right']??right,defaultValue,basis),
         px(s[name+'-bottom']??bottom,defaultValue,basis),px(s[name+'-left']??left,defaultValue,basis)];
     }
-    function visit(el,x,y,width,inherit,depth,parent) {
+    function template(value,basis){
+      const list=[];
+      for(const part of (value||'').match(/repeat\((?:minmax\([^)]*\)|[^()])*\)|minmax\([^)]*\)|\S+/g)??[]){
+        const repeated=/^repeat\(\s*(\d+)\s*,\s*(.+)\)$/.exec(part);
+        const track=repeated?.[2]??part;
+        const range=/^minmax\(\s*([^,]+),\s*([^)]+)\)$/.exec(track);
+        const max=range?.[2]??track,fr=max.endsWith('fr')?parseFloat(max):null;
+        const fixed=fr===null?px(max,null,basis):null;
+        const min=range?px(range[1],null,basis):fixed;
+        for(let i=0;i<(repeated?+repeated[1]:1)&&list.length<129;i++)list.push([min,fixed,fr]);
+      }
+      return list;
+    }
+    function formatting(s,children,vars,grid,w,h,gap,rowGap){
+      if(!solve||children.length>4096||children.some(c=>c.nodeType===3&&c.textContent.trim()))return;
+      const elements=children.filter(c=>c.nodeType===1&&!c.hidden&&computed(c,vars).s.display!=='none');
+      const items=elements.map(el=>{
+        const css=computed(el,vars).s,parts=css.flex?.split(/\s+/);
+        const grow=parseFloat(css['flex-grow']??parts?.[0]??(css.flex==='auto'?1:0));
+        const shrink=css.flex==='none'?0:parseFloat(css['flex-shrink']??parts?.[1]);
+        const basis=px(css['flex-basis']??parts?.[2],parts?.length===1&&Number.isFinite(grow)?0:null,w);
+        return {css,grow,shrink,basis,w:px(css.width,null,w),h:px(css.height,null,h??innerHeight),
+          minW:px(css['min-width'],null,w),maxW:px(css['max-width'],null,w),
+          minH:px(css['min-height'],null,h??innerHeight),maxH:px(css['max-height'],null,h??innerHeight)};
+      });
+      const result=JSON.parse(solve(JSON.stringify({css:s,grid,w,h,gap,rowGap,items,
+        columns:template(s['grid-template-columns'],w),rows:template(s['grid-template-rows'],h??innerHeight)})));
+      if(result)return {elements,height:result[0],positions:result[1]};
+    }
+    function visit(el,x,y,width,inherit,depth,parent,forced) {
       if (depth>128 || boxes.length>=20000) return 0;
       const tag = el.localName;
       if (['head','script','style','template','noscript'].includes(tag) || el.hasAttribute('hidden')) return 0;
@@ -157,7 +216,7 @@
       const autoWidth=image||canvas ? (ih ? iw*px(height,ih,innerHeight)/ih : 0) : width-ml-mr;
       const preferred=s.width || (image && el.getAttribute('width')) || '';
       const extra=sizing?0:pl+pr;
-      const w=Math.max(0,px(s['min-width'],0,width)+extra,Math.min(px(s['max-width'],Infinity,width)+extra,
+      const w=forced?.[2]??Math.max(0,px(s['min-width'],0,width)+extra,Math.min(px(s['max-width'],Infinity,width)+extra,
         px(preferred,control?Math.min(width,180):autoWidth-extra,width)+extra));
       if(s.margin?.endsWith(' auto')||s.margin==='auto'||(s['margin-left']==='auto'&&s['margin-right']==='auto'))x+=Math.max(0,(width-w)/2);
       const inside=Math.max(0,w-pl-pr);
@@ -180,43 +239,54 @@
       else {
         const flex=s.display==='flex' && s['flex-direction']!=='column';
         const children=Array.from(el.childNodes);
-        const gap=px(s['column-gap']??s.gap,0,w);
+        const gaps=s.gap?.split(/\s+/);
+        const gap=px(s['column-gap']??gaps?.[1]??gaps?.[0],0,w);
         const rowGap=px(s['row-gap']??s.gap,0,w);
         const grid=s.display==='grid';
-        let widths=grid?tracks(s['grid-template-columns']||'',inside,gap):[inside];
-        let offset=0,spacing=gap;
-        if(flex){
-          const items=children.filter(child=>child.nodeType===1).map(child=>computed(child,vars).s);
-          let remaining=inside-gap*Math.max(0,items.length-1),total=0;
-          const shares=[];
-          widths=items.map(style=>{
-            const parts=style.flex?.split(/\s+/);
-            const grow=parseFloat(style['flex-grow']??parts?.[0]);
-            const basis=px(style['flex-basis']??parts?.[2]??style.width,0,inside);
-            const share=Number.isFinite(grow)?Math.max(0,grow):basis||style.flex==='none'?0:1;
-            shares.push(share);total+=share;remaining-=basis;
-            return basis;
+        const complex=grid||s.display==='flex'&&(s['flex-wrap']||s['flex-direction']||s['align-items']||s['justify-content']||height);
+        const plan=complex&&formatting(s,children,vars,grid,inside,px(height,null,innerHeight),gap,rowGap);
+        if(plan){
+          plan.elements.forEach((child,i)=>{
+            const pos=plan.positions[i];
+            visit(child,x+pl+pos[0],cursor+pos[1],pos[2],box,depth+1,vars,pos);
           });
-          remaining=Math.max(0,remaining);
-          if(total) widths=widths.map((basis,i)=>basis+remaining*shares[i]/total);
-          else if(s['justify-content']==='center')offset=remaining/2;
-          else if(s['justify-content']==='flex-end')offset=remaining;
-          else if(s['justify-content']==='space-between'&&items.length>1)spacing+=remaining/(items.length-1);
+          cursor+=plan.height;
+        }else{
+          let widths=grid?tracks(s['grid-template-columns']||'',inside,gap):[inside];
+          let offset=0,spacing=gap;
+          if(flex){
+            const items=children.filter(child=>child.nodeType===1).map(child=>computed(child,vars).s);
+            let remaining=inside-gap*Math.max(0,items.length-1),total=0;
+            const shares=[];
+            widths=items.map(style=>{
+              const parts=style.flex?.split(/\s+/);
+              const grow=parseFloat(style['flex-grow']??parts?.[0]);
+              const basis=px(style['flex-basis']??parts?.[2]??style.width,0,inside);
+              const share=Number.isFinite(grow)?Math.max(0,grow):basis||style.flex==='none'?0:1;
+              shares.push(share);total+=share;remaining-=basis;
+              return basis;
+            });
+            remaining=Math.max(0,remaining);
+            if(total) widths=widths.map((basis,i)=>basis+remaining*shares[i]/total);
+            else if(s['justify-content']==='center')offset=remaining/2;
+            else if(s['justify-content']==='flex-end')offset=remaining;
+            else if(s['justify-content']==='space-between'&&items.length>1)spacing+=remaining/(items.length-1);
+          }
+          let col=0,row=0;
+          for(const child of children){
+            if(child.nodeType===3) text(child.textContent);
+            if(child.nodeType!==1) continue;
+            if(grid && col===widths.length){cursor+=row+rowGap;col=0;row=0;offset=0;}
+            const cw=widths[col]??inside;
+            const h=visit(child,x+pl+offset,cursor,cw,box,depth+1,vars);
+            if(grid||flex){row=Math.max(row,h);col++;offset+=cw+spacing;}else cursor+=h;
+          }
+          cursor+=row;
         }
-        let col=0,row=0;
-        for(const child of children){
-          if(child.nodeType===3) text(child.textContent);
-          if(child.nodeType!==1) continue;
-          if(grid && col===widths.length){cursor+=row+rowGap;col=0;row=0;offset=0;}
-          const cw=widths[col]??inside;
-          const h=visit(child,x+pl+offset,cursor,cw,box,depth+1,vars);
-          if(grid||flex){row=Math.max(row,h);col++;offset+=cw+spacing;}else cursor+=h;
-        }
-        cursor+=row;
       }
       const vertical=sizing?0:pt+pb;
       const natural=(image||canvas)&&iw?ih*w/iw:Math.max(cursor-y+pb,control?30:tag==='br'?size:0);
-      box.h=Math.max(0,px(s['min-height'],0,innerHeight)+vertical,Math.min(px(s['max-height'],Infinity,innerHeight)+vertical,px(height,natural-vertical,innerHeight)+vertical));
+      box.h=forced?.[3]??Math.max(0,px(s['min-height'],0,innerHeight)+vertical,Math.min(px(s['max-height'],Infinity,innerHeight)+vertical,px(height,natural-vertical,innerHeight)+vertical));
       return absolute?0:box.h+mt+mb;
     }
     if(document.body) visit(document.body,0,0,innerWidth,{color:'black',size:16},0,computed(document.documentElement,null).vars);

@@ -10,7 +10,7 @@
     set(value){define(target,key,value);}
   });
   let database;
-  for(const key of ['indexedDB','IDBFactory','IDBDatabase','IDBTransaction','IDBObjectStore','IDBIndex','IDBRequest','IDBOpenDBRequest','IDBKeyRange'])
+  for(const key of ['indexedDB','IDBCursor','IDBCursorWithValue','IDBFactory','IDBDatabase','IDBTransaction','IDBObjectStore','IDBIndex','IDBRequest','IDBOpenDBRequest','IDBKeyRange'])
     lazy(globalThis,key,()=>(database??=loadDatabase())[key]);
   let subtle;
   for(const key of ['SubtleCrypto','CryptoKey']) lazy(globalThis,key,()=>(subtle??=makeCrypto())[key]);
@@ -81,86 +81,11 @@
   });
   if(typeof document==='undefined') return;
 
-  function mediaTest(query) {
-    const features={orientation:innerWidth>innerHeight?'landscape':'portrait','prefers-color-scheme':'light',
-      'prefers-reduced-motion':'no-preference',hover:'hover',pointer:'fine','display-mode':'browser'};
-    return query.toLowerCase().split(',').some(part=>{
-      part=part.trim();
-      const matches=part.replace(/^(not|only)\s+/,'').split(/\s+and\s+/).every(term=>{
-        if(['all','screen'].includes(term)) return true;
-        const m=/^\(\s*(?:(min|max)-)?([\w-]+)\s*:\s*([\w.-]+)\s*\)$/.exec(term);
-        if(!m) return false;
-        const [,bound,key,value]=m;
-        if(Object.hasOwn(features,key)) return features[key]===value;
-        const actual={width:innerWidth,height:innerHeight,resolution:globalThis.devicePixelRatio||1}[key];
-        if(typeof actual!=='number' || !/^[\d.]+(px|em|rem|dppx|dpi)?$/.test(value)) return false;
-        const n=parseFloat(value)*(value.endsWith('em')?16:value.endsWith('dpi')?1/96:1);
-        return bound==='min'?actual>=n:bound==='max'?actual<=n:actual===n;
-      });
-      return /^not\s/.test(part)?!matches:matches;
-    });
-  }
-  class MediaQueryList extends EventTarget {
-    constructor(query) {
-      super();
-      this.media=String(query);
-      let previous=this.matches;
-      const weak=new WeakRef(this);
-      const changed=()=>{
-        const target=weak.deref();
-        if(!target) return removeEventListener('resize',changed);
-        if(previous===target.matches) return;
-        previous=target.matches;
-        target.dispatchEvent(Object.assign(new Event('change'),{matches:previous,media:target.media}));
-      };
-      addEventListener('resize',changed);
-    }
-    get matches(){ return mediaTest(this.media); }
-    addListener(fn){this.addEventListener('change',fn);}
-    removeListener(fn){this.removeEventListener('change',fn);}
-  }
-  expose(MediaQueryList);
-  define(globalThis,'matchMedia',query=>new MediaQueryList(query));
-
-  class FontFace {
-    status='unloaded';
-    #loaded=Promise.withResolvers();
-    constructor(family,source,{weight='normal',style='normal'}={}) {
-      Object.assign(this,{family,source,weight,style});
-      this.#loaded.promise.catch(()=>{});
-    }
-    get loaded(){ return this.#loaded.promise; }
-    load(){
-      if(this.status==='unloaded') {
-        if(typeof this.source==='string' && !this.source.startsWith('local(')) {
-          this.status='error';
-          this.#loaded.reject(new DOMException('Remote fonts unavailable','NetworkError'));
-        } else { this.status='loaded'; this.#loaded.resolve(this); }
-      }
-      return this.loaded;
-    }
-  }
-  class FontFaceSet extends EventTarget {
-    #faces=new Set();
-    ready=Promise.resolve(this);
-    get status(){return 'loaded';}
-    get size(){return this.#faces.size;}
-    add(face){if(!(face instanceof FontFace)) throw new TypeError('Expected a FontFace'); this.#faces.add(face); return this;}
-    has(face){return this.#faces.has(face);}
-    delete(face){return this.#faces.delete(face);}
-    clear(){this.#faces.clear();}
-    entries(){return this.#faces.entries();}
-    values(){return this.#faces.values();}
-    keys(){return this.values();}
-    [Symbol.iterator](){return this.values();}
-    forEach(fn,receiver){for(const face of this) fn.call(receiver,face,face,this);}
-    #matching(font){return [...this].filter(face=>String(font).toLowerCase().includes(face.family.toLowerCase()));}
-    check(font){return this.#matching(font).every(face=>face.status==='loaded');}
-    load(font){return Promise.all(this.#matching(font).map(face=>face.load()));}
-  }
-  expose(FontFace);
-  expose(FontFaceSet);
-  Object.defineProperty(document,'fonts',{configurable:true,get(){const fonts=new FontFaceSet();define(document,'fonts',fonts);return fonts;}});
+  let media;
+  const interfaces=()=>media??=load('media')();
+  for(const name of ['MediaQueryList','FontFace','FontFaceSet']) lazy(globalThis,name,()=>interfaces()[name]);
+  define(globalThis,'matchMedia',query=>new (interfaces().MediaQueryList)(query));
+  lazy(document,'fonts',()=>new (interfaces().FontFaceSet)());
 
   const active=new Set();
   let animation;
@@ -204,16 +129,22 @@
     },key);
     Object.defineProperty(HTMLElement.prototype,key,{...descriptor,enumerable:original.enumerable});
   }
-  define(HTMLElement.prototype,'getContext',function(type){
-    if(this.localName!=='canvas'||type!=='2d') return null;
-    if(!contexts.has(this)) contexts.set(this,new (canvasAPI().CanvasRenderingContext2D)(this));
+  let gl;
+  const webGL=()=>gl??=load('webgl')(binary);
+  for(const name of ['WebGLRenderingContext','WebGLProgram','WebGLShader','WebGLBuffer','WebGLUniformLocation'])
+    lazy(globalThis,name,()=>webGL()[name]);
+  define(HTMLElement.prototype,'getContext',function(type,options){
+    if(this.localName!=='canvas'||!['2d','webgl','experimental-webgl'].includes(type)) return null;
+    const graphics=type!=='2d';
+    if(contexts.has(this)&&graphics!==(gl!==undefined&&contexts.get(this) instanceof gl.WebGLRenderingContext))return null;
+    if(!contexts.has(this)) contexts.set(this,graphics?new (webGL().WebGLRenderingContext)(this,options):new (canvasAPI().CanvasRenderingContext2D)(this));
     const ctx=contexts.get(this);
     if(ctx.image.width!==this.width||ctx.image.height!==this.height) ctx.reset();
     return ctx;
   });
   define(HTMLElement.prototype,'toDataURL',function(){
     if(!this.width||!this.height) return 'data:,';
-    return 'data:image/png;base64,'+binary('png',this.getContext('2d').image.data,this.width,this.height);
+    return 'data:image/png;base64,'+binary('png',(contexts.get(this)??this.getContext('2d')).image.data,this.width,this.height);
   });
   define(HTMLElement.prototype,'toBlob',function(callback){
     const encoded=this.toDataURL().split(',')[1];

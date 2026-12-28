@@ -2,6 +2,7 @@
 // All fixtures, HTTP requests and WebSocket servers live on loopback.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {webcrypto} from 'node:crypto';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {createInterface} from 'node:readline';
@@ -199,6 +200,144 @@ async function exercise(browser,name){
     const body=new FormData(input.form);
     return [input.files.item(0).name,body.get('file').size,await (await fetch('/upload',{method:'POST',body})).text()];
   }),['data.bin',3,'true']);
+  for(const [title,style,items,expected] of [
+    ['nested CSS math','width:400px',['width:clamp(50px, calc((100% - 20px) / 2), 210px);height:max(10px,min(30px,40px))'],[[0,0,190,30]]],
+    ['flex wrap and alignment','display:flex;width:220px;height:100px;gap:10px;flex-wrap:wrap;justify-content:space-between;align-content:center',
+      Array(3).fill('width:100px;height:20px'),[[0,25,100,20],[120,25,100,20],[0,55,100,20]]],
+    ['reverse flex column','display:flex;flex-direction:column-reverse;width:100px;height:100px;gap:5px;align-items:center',
+      ['width:20px;height:15px','width:40px;height:25px'],[[40,85,20,15],[30,55,40,25]]],
+    ['grid spans and minmax','display:grid;width:320px;grid-template-columns:repeat(3,minmax(60px,1fr));grid-template-rows:40px 30px;gap:10px',
+      ['grid-column:span 2','','grid-column:2 / 4'],[[0,0,210,40],[220,0,100,40],[110,50,210,30]]],
+  ])await check(title,()=>evaluate(([style,items])=>{
+    const parent=document.createElement('div');
+    parent.setAttribute('style',style);
+    const children=items.map(item=>{const el=document.createElement('div');el.setAttribute('style',item);parent.appendChild(el);return el;});
+    document.body.appendChild(parent);
+    try{
+      const origin=parent.getBoundingClientRect();
+      return children.map(el=>{const b=el.getBoundingClientRect();return [b.x-origin.x,b.y-origin.y,b.width,b.height].map(n=>Math.round(n*1000)/1000);});
+    }finally{parent.remove();}
+  },[style,items]),expected);
+  await check('WebGL context, scissor, readback and errors',()=>evaluate(()=>{
+    const c=document.createElement('canvas');c.width=c.height=4;
+    const gl=c.getContext('webgl',{preserveDrawingBuffer:true}),pixels=new Uint8Array(8);
+    gl.clearColor(0,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.SCISSOR_TEST);gl.scissor(0,0,1,1);
+    gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.readPixels(0,0,1,2,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    gl.viewport(0,0,-1,4);
+    return [c.getContext('2d')===null,c.getContext('webgl')===gl,pixels.join(),gl.getError(),gl.getError(),c.toDataURL().startsWith('data:image/png')];
+  }),[true,true,'255,0,0,255,0,0,255,255',1281,0,true]);
+  await check('WebGL buffered triangle and shader failure',()=>evaluate(()=>{
+    const c=document.createElement('canvas');c.width=c.height=16;
+    const g=c.getContext('webgl',{antialias:false}),p=g.createProgram();
+    function compile(type,src){
+      const shader=g.createShader(type);g.shaderSource(shader,src);g.compileShader(shader);
+      return shader;
+    }
+    g.attachShader(p,compile(g.VERTEX_SHADER,'attribute vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}'));
+    g.attachShader(p,compile(g.FRAGMENT_SHADER,'precision mediump float; uniform vec4 tint; void main(){gl_FragColor=tint;}'));
+    g.linkProgram(p);
+    if(!g.getProgramParameter(p,g.LINK_STATUS))throw Error(g.getProgramInfoLog(p));
+    g.useProgram(p);
+    g.uniform4f(g.getUniformLocation(p,'tint'),0,1,0,1);
+    g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+    g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,0,1]),g.STATIC_DRAW);
+    const loc=g.getAttribLocation(p,'pos');
+    g.enableVertexAttribArray(loc);g.vertexAttribPointer(loc,2,g.FLOAT,false,0,0);
+    g.drawArrays(g.TRIANGLES,0,3);
+    const pixel=new Uint8Array(4);
+    g.readPixels(8,8,1,1,g.RGBA,g.UNSIGNED_BYTE,pixel);
+    return [pixel.join(),g.getError(),g.getShaderParameter(compile(g.FRAGMENT_SHADER,'invalid'),g.COMPILE_STATUS)];
+  }),['0,255,0,255',0,false]);
+  await check('compound IndexedDB keys, multiEntry, cursor update and delete',()=>evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('catalog',1);
+    open.onerror=()=>reject(open.error);
+    open.onupgradeneeded=()=>{
+      const store=open.result.createObjectStore('books',{keyPath:['series','id']});
+      store.createIndex('tags','tags',{multiEntry:true});
+      store.createIndex('edition',['series','title'],{unique:true});
+      for(const id of [3,1,2])store.add({series:'a',id,title:'vol'+id,tags:id===2?['red','red']:['red','blue']});
+    };
+    open.onsuccess=()=>{
+      const db=open.result,tx=db.transaction('books','readwrite'),store=tx.objectStore('books'),seen=[];
+      tx.onabort=()=>reject(tx.error);
+      const index=store.index('tags').openKeyCursor(null,'prevunique');
+      index.onsuccess=()=>{const c=index.result;if(c){seen.push(c.key+c.primaryKey[1]);c.continue();}else mutate();};
+      function mutate(){
+        const q=store.openCursor(IDBKeyRange.bound(['a',1],['a',3]));
+        q.onsuccess=()=>{
+          const c=q.result;if(!c)return;
+          if(c.value.id===1){c.update({...c.value,title:'revised'});c.advance(2);}
+          else {c.delete();c.continue();}
+        };
+      }
+      tx.oncomplete=()=>{
+        const read=db.transaction('books').objectStore('books');
+        const count=read.index('tags').count('red'),key=read.index('edition').getKey(['a','revised']),rows=read.getAll();
+        rows.onsuccess=()=>{db.close();resolve([seen,count.result,key.result,rows.result.map(r=>r.id)]);};
+      };
+    };
+  })),[['red1','blue1'],2,['a',1],[1,2]]);
+  await check('IndexedDB date and binary ordering',()=>evaluate(()=>[
+    indexedDB.cmp(new Date(1),new Date(2)),indexedDB.cmp(new Uint8Array([0,255]),new Uint8Array([1])),
+    indexedDB.cmp(['a',new Date(3)],['a',new Date(3)]),indexedDB.cmp('s',new Uint8Array([0]))
+  ]),[-1,-1,0,-1]);
+  for(const algorithm of [{name:'ECDSA',namedCurve:'P-256',hash:'SHA-256'},{name:'Ed25519'},
+    ...['RSA-PSS','RSASSA-PKCS1-v1_5'].map(name=>({name,modulusLength:2048,hash:'SHA-256',saltLength:32}))]){
+    await check(algorithm.name+' DER roundtrip, sign and verify',()=>evaluate(async alg=>{
+      if(alg.modulusLength)alg.publicExponent=new Uint8Array([1,0,1]);
+      const s=crypto.subtle,pair=await s.generateKey(alg,true,['sign','verify']),data=new Uint8Array([0,255,2]);
+      const priv=await s.importKey('pkcs8',await s.exportKey('pkcs8',pair.privateKey),alg,false,['sign']);
+      const pub=await s.importKey('spki',await s.exportKey('spki',pair.publicKey),alg,true,['verify']);
+      const sig=await s.sign(alg,priv,data),ok=await s.verify(alg,pub,sig,data);
+      data[0]=1;
+      let error;
+      try{await s.exportKey('pkcs8',priv);}catch(e){error=e.name;}
+      return [ok,await s.verify(alg,pub,sig,data),error];
+    },algorithm),[true,false,'InvalidAccessError']);
+  }
+  for(const alg of [{name:'ECDH',namedCurve:'P-256'},{name:'X25519'}])
+    await check(alg.name+' shared secret agreement',()=>evaluate(async alg=>{
+      const s=crypto.subtle,generate=()=>s.generateKey(alg,false,['deriveBits']);
+      const a=await generate(),b=await generate();
+      const bits=async(a,b)=>new Uint8Array(await s.deriveBits({...alg,public:b.publicKey},a.privateKey,256));
+      const left=await bits(a,b),right=await bits(b,a);
+      return [left.length,left.some(Boolean),left.join()===right.join()];
+    },alg),[32,true,true]);
+  await check('ECDSA P-384 interoperates with Node Web Crypto',async()=>{
+    const alg={name:'ECDSA',hash:'SHA-384',namedCurve:'P-384'};
+    const {spki,signature}=await evaluate(async algorithm=>{
+      const s=crypto.subtle,pair=await s.generateKey(algorithm,false,['sign','verify']);
+      return {spki:Array.from(new Uint8Array(await s.exportKey('spki',pair.publicKey))),
+        signature:Array.from(new Uint8Array(await s.sign(algorithm,pair.privateKey,new Uint8Array([42]))))};
+    },alg);
+    const publicKey=await webcrypto.subtle.importKey('spki',Uint8Array.from(spki),alg,false,['verify']);
+    return webcrypto.subtle.verify(alg,publicKey,Uint8Array.from(signature),new Uint8Array([42]));
+  },true);
+  await check('ECDH derives an AES-GCM key',()=>evaluate(async()=>{
+    const s=crypto.subtle,alg={name:'ECDH',namedCurve:'P-256'},gen=()=>s.generateKey(alg,false,['deriveKey']);
+    const a=await gen(),b=await gen();
+    const derive=(a,b,usage)=>s.deriveKey({...alg,public:b.publicKey},a.privateKey,{name:'AES-GCM',length:128},false,[usage]);
+    const params={name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))};
+    const encrypted=await s.encrypt(params,await derive(a,b,'encrypt'),new Uint8Array([3,5,7]));
+    return new Uint8Array(await s.decrypt(params,await derive(b,a,'decrypt'),encrypted)).join();
+  }),'3,5,7');
+  await check('unique multiEntry conflict rolls back the transaction',()=>evaluate(()=>new Promise((resolve,reject)=>{
+    const req=indexedDB.open('unique-tags',1);
+    req.onerror=()=>reject(req.error);
+    req.onupgradeneeded=()=>req.result.createObjectStore('items').createIndex('tags','tags',{multiEntry:true,unique:true});
+    req.onsuccess=()=>{
+      const db=req.result,tx=db.transaction('items','readwrite'),store=tx.objectStore('items');
+      tx.oncomplete=()=>reject(Error('Duplicate entry committed'));
+      tx.onabort=()=>{
+        const count=db.transaction('items').objectStore('items').count();
+        count.onsuccess=()=>{db.close();resolve([tx.error.name,count.result]);};
+      };
+      store.add({tags:['first','shared']},1);
+      store.add({tags:['shared','last']},2);
+    };
+  })),['ConstraintError',0]);
   await check('PNG screenshot',async()=>Buffer.from(await page.screenshot()).subarray(1,4).toString(),'PNG');
   await check('preventDefault cancels a link',async()=>{
     await evaluate(()=>document.querySelector('a').addEventListener('click',e=>e.preventDefault(),{once:true}));

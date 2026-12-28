@@ -159,12 +159,12 @@ fn an_mcp_screenshot_waits_for_late_content() {
     assert_eq!(results[5]["content"][0]["text"], r#"["late"]"#);
 }
 
-/// Exercise WebKit feedback with a min() expression the native engine cannot resolve.
+/// Exercise WebKit feedback with a logical width the native engine cannot resolve.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_picture_tells_the_page_its_real_sizes() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let page = "<style>body{margin:0} .row{display:flex} .row>div{width:min(25%,400px)}</style>\
+    let page = "<style>body{margin:0} .row{display:flex} .row>div{inline-size:25%}</style>\
         <div class=row><div id=a></div><div></div></div><p></p><script>\
         const say = () => document.querySelector('p').textContent += document.querySelector('#a').offsetWidth + ' ';\
         say(); addEventListener('resize', say)</script>";

@@ -99,24 +99,36 @@ use. Ordinary page loads do not start Chrome.
   `STINT_IDB_DIR` to a private directory to keep databases between processes.
   Each origin has a 32 MiB snapshot limit. Writes use atomic replacement.
   Concurrent updates can abort a transaction, so reopen and retry after a
-  conflict. The default keeps data in memory. Cursors and compound keys
-  are unavailable.
+  conflict. The default keeps data in memory. Stores support compound key
+  paths, date and binary keys, unique and multi-entry indexes, and forward
+  and reverse cursors with `advance`, `continue`, `update` and `delete`.
+  `continuePrimaryKey` and cross-tab upgrade blocking remain unsupported.
 - **Canvas 2D** supports paths, arcs, Bézier curves, strokes, transforms,
   gradients, text, canvas copies, pixel readback and PNG export. The CPU
   renderer uses tiny-skia and fontdue. Set `STINT_FONT` to a TrueType file
-  if no supported system font is available. WebGL and full image decoding
-  in `drawImage` are unavailable.
+  if no supported system font is available. Full image decoding in
+  `drawImage` remains unavailable.
+- **Software WebGL** shares canvas PNG export and supports RGBA readback,
+  scissored clears and triangle draws from a float position buffer.
+  Shaders must pass positions through and use a constant or uniform
+  `vec4` fragment color. General GLSL, textures, depth testing, GPU
+  acceleration and WebGL 2 are unsupported.
 - **Animations** interpolate numeric values, compatible units, transforms
   and basic colors. They support seeking, pause, cancel, finish, easing,
   direction and iterations. They update inline styles on timer ticks.
 - **Web Crypto** supports SHA digests, AES-GCM with 128 or 256-bit keys,
   a 96-bit IV and a 128-bit tag, and HMAC with SHA-256, SHA-384 or SHA-512.
   Secret keys support generation and raw import or export subject to usage
-  and extractability. Stint uses `ring` and system randomness. Public-key
-  algorithms and key derivation are unavailable.
+  and extractability. BoringSSL handles ECDSA, Ed25519, RSA-PSS and
+  RSASSA-PKCS1-v1_5 signatures plus ECDH and X25519 key agreement.
+  Key pairs support PKCS#8 private and SPKI public keys. RSA uses a
+  65537 exponent and 2048, 3072 or 4096 bits. Key generation is synchronous
+  internally and can delay other page work. RSA-OAEP and JWK are unsupported.
 - **Layout** supports basic selectors, media queries, CSS variables, mixed
-  grid tracks, flex growth, box sizing, spacing and simple two-term
-  `calc()` lengths. Full CSS layout and painting remain incomplete.
+  grid tracks, box sizing and nested `calc()`, `min()`, `max()` and `clamp()`
+  lengths. Controlled tabs use Taffy for grid spans, `minmax()`, flex wrapping,
+  alignment and reverse directions. Intrinsic sizing, text layout, logical
+  properties and painting still differ from a full browser.
 
 ```sh
 # Use the same private directory in later invocations to reopen databases.
@@ -727,10 +739,33 @@ three-run compatibility baseline, client smoke tests and Git whitespace.
 For just the browser tests, build with `cargo build --locked -p stint-cli`
 and run `node benchmarks/platform.mjs`. Each engine runs the same
 local fixtures and expected results. The fixtures cover DOM, events,
-storage, layout, canvas, animations, crypto, sockets, streams, redirects,
+IndexedDB cursors, grid and flex layout, Canvas 2D, software WebGL,
+animations, asymmetric and symmetric crypto, sockets, streams, redirects,
 uploads, navigation and screenshots.
 
 ## Measure it
+
+To check a change against a saved release, run the following with the
+demo fixtures installed as described below. The comparison alternates
+the two binaries for nine measured runs per page after a warmup. It leaves
+the published chart unchanged.
+
+```sh
+python3 benchmarks/speed.py --compare target/release/stint-previous
+```
+
+For the native layout, WebGL, storage and crypto changes, three trials on
+Apple Silicon compared the release build with `7bbffcd`. Each value below
+is the median of those three trials. All measured loads succeeded.
+
+| Previous binary location | Previous median page | New median page | Previous sum | New sum |
+|---|---:|---:|---:|---:|
+| Alongside the new binary in `target/release` | 13.2 ms | 12.7 ms | 928 ms | 917 ms |
+| In `/tmp` | 12.3 ms | 12.7 ms | 905 ms | 913 ms |
+
+The direction of the small difference changed between runs. Keep binaries
+in the same directory for comparisons. These cold loads measure startup
+and page processing. They do not measure shader throughput or key generation.
 
 See the [compatibility report](benchmarks/COMPATIBILITY.md) for the measured Lightpanda results and the Blood Browser feature comparison.
 

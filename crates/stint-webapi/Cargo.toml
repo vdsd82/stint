@@ -24,6 +24,7 @@ thiserror.workspace = true
 url.workspace = true
 v8.workspace = true
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+taffy = { version = "0.9", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
 
 [build-dependencies]
 stint-js.workspace = true

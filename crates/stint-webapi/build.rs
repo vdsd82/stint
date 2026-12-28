@@ -19,6 +19,8 @@ fn cache_scripts() {
         "capabilities.js",
         "database.js",
         "canvas.js",
+        "webgl.js",
+        "media.js",
         "animation.js",
         "subtle.js",
     ] {
