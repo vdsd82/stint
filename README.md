@@ -6,6 +6,7 @@
   <a href="https://github.com/vdsd82/stint/actions/workflows/ci.yml"><img src="https://github.com/vdsd82/stint/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-17323A" alt="License: Apache 2.0"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101-B4562C" alt="Rust 1.101"></a>
+  <a href="https://buymeacoffee.com/vdsd82"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?logo=buymeacoffee&amp;logoColor=14272C" alt="Buy Me a Coffee"></a>
 </p>
 
 <p align="center">
