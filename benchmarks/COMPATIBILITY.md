@@ -10,17 +10,17 @@ startup and HTML serialization. Each engine decides when to stop waiting.
 
 | Metric | Stint 0.1.0 | Lightpanda 1.0.11 | Blood 0.1.12 |
 |---|---:|---:|---:|
-| Sum of per-page median wall times | 883 ms | 1,284 ms | 5,030 ms |
+| Sum of per-page median wall times | 820 ms | 1,236 ms | 4,926 ms |
 | Lowest median among the three | 17 | 1 | 11 |
-| Largest process peak RSS | 62.3 MiB | 72.2 MiB | 115.4 MiB |
+| Largest process peak RSS | 62.1 MiB | 72.3 MiB | 115.4 MiB |
 | Successful exits with nonempty output | 145/145 | 145/145 | 145/145 |
 | HTML matches with Stint | — | 26/29 | 28/29 |
 
-Stint used 31% less total median time than Lightpanda and 82% less than
+Stint used 34% less total median time than Lightpanda and 83% less than
 Blood on this workload. For the 25 pages with matching normalized output
-across all three, the sums in table order were 561, 1,027, 3,803 ms.
+across all three, the sums in table order were 521, 987, 3,720 ms.
 The eleven Amiibo pages have a large effect on Blood's total. Excluding
-them gives 737, 1,032, 2,723 ms. Blood won several small documents.
+them gives 694, 995, 2,623 ms. Blood won several small documents.
 These figures do not predict performance on other sites or long-lived tabs.
 
 The original Stint and Lightpanda comparison improved from 7 to 26

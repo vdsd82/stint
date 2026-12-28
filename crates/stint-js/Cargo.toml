@@ -4,6 +4,7 @@ description = "V8 embedding: isolate, realms, microtasks, wrapper table, convers
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

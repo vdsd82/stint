@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.101"
+repository = "https://github.com/vdsd82/stint"
 
 [workspace.dependencies]
 stint-core = { path = "crates/stint-core" }

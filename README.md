@@ -1,57 +1,99 @@
+<p align="center">
+  <img src="assets/banner.png" width="100%" alt="Stint: a fast headless browser engine, written in Rust. A small shorebird runs along the tide line.">
+</p>
+
+<p align="center">
+  <a href="https://github.com/vdsd82/stint/actions/workflows/ci.yml"><img src="https://github.com/vdsd82/stint/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-17323A" alt="License: Apache 2.0"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101-B4562C" alt="Rust 1.101"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> &nbsp;
+  <a href="EXAMPLES.md">Examples</a> &nbsp;
+  <a href="#speed">Speed</a> &nbsp;
+  <a href="#limits">Limits</a> &nbsp;
+  <a href="#how-it-is-built">How it is built</a>
+</p>
+
 # Stint
 
-Stint is a Rust headless browser engine for reading and automating pages.
-It parses HTML and runs scripts in V8. Ordinary fetches use neither Chromium
-nor a rendering process. Screenshots and single-page PDFs use the built-in Rust
-rasterizer by default. Chrome is optional for full CSS snapshots and Python is optional for print layout.
+Stint loads web pages, runs their JavaScript in V8, and gives you the result
+as text, HTML, Markdown, JSON or an image. It is one program with no
+Chromium inside, made for scripts, crawlers and AI agents that need the page
+and not the window.
 
-Apache-2.0.
+- **Quick to start.** A small page takes about 6 ms on an Apple Silicon Mac,
+  process start included.
+- **Works with your tools.** Playwright, Puppeteer, Selenium, curl, and any
+  MCP client can drive it.
+- **Finds the API behind a page.** `stint api` lists the requests a page
+  makes and writes a JavaScript, TypeScript or Python client for them.
+- **Holds its limits.** Every load has a time, script and size budget, and a
+  page that breaks one still returns what it had.
 
-## Status
+Stint is young. It covers a useful part of the web platform, not all of it:
+read the [limits](#limits) before you depend on it.
 
-Phase 1 of the [plan](.zcode/plans/plan-sess_beb06ff6-143b-4168-b30c-857628ebb935.md)
-is complete: a walking skeleton that loads real pages, runs classic
-scripts in the order a browser does, and stops whatever takes too long.
-Phase 2 has begun with the Web IDL generator: the interfaces it has
-taken over so far are bound from IDL, not by hand, and a test holds what
-a page can see to what the IDL says.
+## Quick start
 
-In place: HTML parsing into an arena DOM, `querySelector` and friends,
-elements, attributes, live collections, events, timers, `console`,
-`URL`, the loader with its budgets, and the `stint fetch` command. `Node`,
-`Document`, the text nodes, comments, processing instructions and doctypes
-(`CharacterData`, `Text`, `Comment`, `ProcessingInstruction`, `DocumentType`),
-`DocumentFragment`, `Element` with the mixins the DOM Standard spreads over
-it (`ParentNode`, `ChildNode`, `NonDocumentTypeChildNode`, `InnerHTML`),
-the attribute objects (`Attr`, `NamedNodeMap`), `DOMRect` and
-`DOMRectList`, the live collections (`NodeList`, `HTMLCollection`,
-`StyleSheetList`) and `URL` are generated from
-[`idl/dom.widl`](crates/stint-webapi/idl/dom.widl),
-[`idl/element.widl`](crates/stint-webapi/idl/element.widl) and
-[`idl/url.widl`](crates/stint-webapi/idl/url.widl), with `splitText`,
-`wholeText`, `URL.parse` and `URL.canParse` new with them. A collection an
-attribute marks `[SameObject]` is one object each time, as a browser's is,
-and so is an element's `attributes`, its `style`, its `dataset` and its
-`classList`.
+You need [Rust](https://rustup.rs). The first build also downloads V8.
 
-The DOM's errors are `DOMException`s: an `InvalidCharacterError` from
-`setAttribute` has that name and that code, is an `Error`, and its
-prototype is `DOMException.prototype`. That one interface is bound by
-hand, since a thrown value has to be an error as V8 sees one.
+```sh
+git clone https://github.com/vdsd82/stint
+cd stint
+cargo build --release -p stint-cli
+export PATH="$PWD/target/release:$PATH"
+```
 
-The realm also has a standalone `URLSearchParams`, basic web storage,
-same-origin GET requests through `fetch` and `XMLHttpRequest`, mutation
-notifications for common DOM methods, initial intersection observations,
-and forward tree walking. `HTML*Element` classes, `Blob`, `FormData`,
-`AbortController`, streams, `MessageChannel` and similar platform classes
-are made on first use. Shadow roots are not rendered, and a `WebSocket`
-never connects: it fires `error` and `close`. Explicit box dimensions support pixels and
-percentages from simple embedded rules and inline styles. Text layout,
-flex/grid, external stylesheets and worker and iframe execution are
-incomplete in the live engine. See [automation](#local-devtools-endpoint)
-for tested clients and protocol limits.
+```console
+$ stint query https://example.com --format links
+[{"href":"https://iana.org/help/example-domains","text":"Learn more"}]
+```
 
-## Use
+| To | Run |
+|---|---|
+| Read a page as text | `stint fetch https://example.com` |
+| Get it as Markdown | `stint query --format markdown https://example.com` |
+| Save an image or PDF | `stint screenshot https://example.com -o page.png` |
+| Run JavaScript in it | `stint eval https://example.com --script 'document.title'` |
+| Describe its API | `stint api https://example.com` |
+| Connect an AI agent | `stint mcp` |
+| Use Playwright or Puppeteer | `stint cdp --port 9222` |
+| Use Selenium or curl | `stint serve --port 4444` |
+
+[EXAMPLES.md](EXAMPLES.md) has a worked example for each, with its output.
+
+## Speed
+
+29 pages of the Lightpanda demo site, five loads each, on an Apple Silicon
+Mac, from launching the program to its exit:
+
+| | Stint 0.1.0 | Lightpanda 1.0.11 | Blood 0.1.12 |
+|---|---:|---:|---:|
+| Total of the median times | **820 ms** | 1,236 ms | 4,926 ms |
+| Pages where it was fastest | **17** | 1 | 11 |
+| Most memory used | **62 MiB** | 72 MiB | 115 MiB |
+
+Not every page favours Stint: Blood is faster on many small pages, and
+both are faster on some script-heavy ones. The site is a local copy, so
+these numbers leave out the network and do not predict other sites. The
+[report](benchmarks/COMPATIBILITY.md) has the method, the page matches and
+the feature comparison, and [`stint-bench`](#measure-it) repeats the run.
+
+## Limits
+
+- Pages can request data only with `GET`, and only from their own site.
+- Forms are not submitted. See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in)
+  for what works instead.
+- WebSockets do not connect, and iframes and workers are incomplete.
+- Layout is partial. The built-in renderer handles simple pages. For
+  full CSS, screenshots use WebKit on macOS, or
+  [Chrome](#full-css-snapshots-with-chrome) if you have it.
+- Sites that check for robots may refuse it. Stint does not try to get past
+  those checks.
+
+## Command line
 
 [EXAMPLES.md](EXAMPLES.md) has a worked example for every command.
 
@@ -119,7 +161,9 @@ errors even when the process exits successfully.
 
 Within one fetch command, URLs share the HTTP connection pool and cookie
 jar. Same-origin navigations also share in-memory local and
-session storage. A CDP connection has its own storage. Rust callers can
+session storage. Tabs of `mcp`, `serve` and `cdp` keep their cookies from
+page to page, and CDP tabs share them within a browser context. See
+[logins](EXAMPLES.md#11-log-in-and-stay-logged-in). Rust callers can
 provide `Options.storage` and use `Storage::new_tab()` to share local data
 while starting fresh session storage. Nothing is written to disk.
 
@@ -262,7 +306,7 @@ script evaluation. Event subscriptions are unsupported.
 
 ```sh
 stint query https://example.com/ --format markdown
-stint query https://example.com/ --selector h1
+stint query https://example.com/ --selector a
 stint eval https://example.com/ --script 'document.title'
 stint run script.js --url https://example.com/
 stint mcp
@@ -442,6 +486,40 @@ constructed, and a call on anything that is not the interface's own is
 an `Illegal invocation` `TypeError`, refused by V8 itself. The test in
 `tests/idl.rs` asks a realm about every member the IDL lists, about
 constructors and statics, and about anything the IDL does not.
+
+**What scripts see.** Pages get `querySelector` and friends, elements, attributes,
+live collections, events, timers, `console` and `URL`. `Node`,
+`Document`, the text nodes, comments, processing instructions and doctypes
+(`CharacterData`, `Text`, `Comment`, `ProcessingInstruction`, `DocumentType`),
+`DocumentFragment`, `Element` with the mixins the DOM Standard spreads over
+it (`ParentNode`, `ChildNode`, `NonDocumentTypeChildNode`, `InnerHTML`),
+the attribute objects (`Attr`, `NamedNodeMap`), `DOMRect` and
+`DOMRectList`, the live collections (`NodeList`, `HTMLCollection`,
+`StyleSheetList`) and `URL` are generated from
+[`idl/dom.widl`](crates/stint-webapi/idl/dom.widl),
+[`idl/element.widl`](crates/stint-webapi/idl/element.widl) and
+[`idl/url.widl`](crates/stint-webapi/idl/url.widl), including `splitText`,
+`wholeText`, `URL.parse` and `URL.canParse`. A collection an
+attribute marks `[SameObject]` is one object each time, as a browser's is,
+and so is an element's `attributes`, its `style`, its `dataset` and its
+`classList`.
+
+The DOM's errors are `DOMException`s: an `InvalidCharacterError` from
+`setAttribute` has that name and that code, is an `Error`, and its
+prototype is `DOMException.prototype`. That one interface is bound by
+hand, since a thrown value has to be an error as V8 sees one.
+
+The realm also has a standalone `URLSearchParams`, basic web storage,
+same-origin GET requests through `fetch` and `XMLHttpRequest`, mutation
+notifications for common DOM methods, initial intersection observations,
+and forward tree walking. `HTML*Element` classes, `Blob`, `FormData`,
+`AbortController`, streams, `MessageChannel` and similar platform classes
+are made on first use. Shadow roots are not rendered, and a `WebSocket`
+never connects: it fires `error` and `close`. Explicit box dimensions support pixels and
+percentages from simple embedded rules and inline styles. Text layout,
+flex/grid, external stylesheets and worker and iframe execution are
+incomplete in the live engine. See [automation](#local-devtools-endpoint)
+for tested clients and protocol limits.
 
 **The watchdog.** A second thread watches the clock and tells V8 to stop
 the running script when it has had its time. V8 drops the script where it
