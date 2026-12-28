@@ -6,54 +6,162 @@
 <title>Stint: a fast headless browser engine</title>
 <meta name="description" content="Guide to Stint: every command with examples and diagrams.">
 <link rel="icon" href="logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
 <style>
-:root{--bg:#fbfaf7;--card:#fff;--ink:#17323a;--soft:#56696f;--edge:#d9d6cd;--accent:#b4562c;--tint:#f7e9e1;--code:#17323a;--codeink:#eef3f1}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1c20;--card:#16282e;--ink:#e6eeec;--soft:#9db2b4;--edge:#2c434a;--accent:#e08a5f;--tint:#33241f;--code:#09151a;--codeink:#e6eeec}}
-*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:92px}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
-a{color:var(--accent)}
-.bar-top{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--edge)}
-.bar-top nav{max-width:1000px;margin:0 auto;padding:0 20px;display:flex;align-items:center;gap:16px}
-.brand{display:flex;gap:8px;align-items:center;font-weight:700;font-size:19px;color:var(--ink);text-decoration:none}
-.links{display:flex;gap:2px;flex-wrap:wrap;flex:1;white-space:nowrap;padding:8px 0;font-size:13.5px}
-.links a{color:var(--soft);text-decoration:none;padding:4px 9px;border-radius:6px}
-.links a:hover,.links a.on{background:var(--tint);color:var(--accent)}
-@media (max-width:760px){.links{flex-wrap:nowrap;overflow-x:auto}}
-.gh{white-space:nowrap;font-size:14px}
-main{max-width:1000px;margin:0 auto;padding:28px 20px 80px}
-h1{font-size:34px;line-height:1.2;margin:0 0 8px}h2{font-size:24px;margin:52px 0 10px;border-bottom:1px solid var(--edge);padding-bottom:6px}h3{font-size:17px;margin:26px 0 6px}
-.lead{font-size:18px;color:var(--soft)}
-code{font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
-p code,li code,td code{background:var(--tint);padding:1px 5px;border-radius:4px}
-.code,.out{position:relative;margin:10px 0;border-radius:8px}
-.code{background:var(--code);color:var(--codeink)}.out{border:1px solid var(--edge);background:var(--card)}
-pre{margin:0;padding:14px;overflow:auto}
-.lang{display:block;padding:6px 14px 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.65}
-.code button{position:absolute;top:8px;right:8px;border:1px solid #ffffff40;background:transparent;color:inherit;border-radius:5px;font-size:12px;padding:2px 9px;cursor:pointer}
-.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14.5px}
-th,td{border:1px solid var(--edge);padding:7px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
-figure{margin:18px 0;padding:14px;background:var(--card);border:1px solid var(--edge);border-radius:10px}
-figure svg{display:block;width:100%;height:auto}figcaption{font-size:13px;color:var(--soft);margin-top:8px;text-align:center}
-.box{fill:var(--bg);stroke:var(--edge);stroke-width:1.5}.box.accent{fill:var(--tint);stroke:var(--accent)}.box.warn{fill:none;stroke:var(--accent);stroke-dasharray:5 4}
+:root{color-scheme:light;--bg:#f4f7f7;--panel:#fff;--mist:#c9d9db;--shore:#a9bfc1;--ink:#14272c;--soft:#4d646a;--edge:#d3e0e1;--rust:#a84e27;--tint:#f6e6de;--hover:#e6eeef;--code:#10252a;--codehead:#17323a;--codeink:#e4efee;--hero:#c9d9db}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0c181b;--panel:#122428;--mist:#1c353b;--shore:#2b4a51;--ink:#e3eeee;--soft:#98b1b5;--edge:#233d43;--rust:#eb9a6c;--tint:#33231c;--hover:#17292e;--code:#081215;--codehead:#10232a;--codeink:#dcebea;--hero:#132a30}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:80px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.7 "Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--rust);text-underline-offset:3px;text-decoration-thickness:1px}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--rust);outline-offset:2px}
+h1,h2,h3,.brand{font-family:"Bricolage Grotesque","Instrument Sans",system-ui,sans-serif}
+
+.bar-top{position:sticky;top:0;z-index:10;height:60px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--edge)}
+.bar-top nav{max-width:1200px;height:100%;margin:0 auto;padding:0 24px;display:flex;align-items:center;gap:28px}
+.brand{display:flex;gap:10px;align-items:center;font-weight:700;font-size:21px;color:var(--ink);text-decoration:none}
+.brand img{border-radius:7px}
+.top{display:flex;gap:4px;flex:1}
+.top a{color:var(--soft);text-decoration:none;font-size:14.5px;font-weight:500;padding:6px 12px;border-radius:8px}
+.top a:hover{color:var(--ink);background:var(--hover)}
+.gh{font-size:14px;font-weight:600;text-decoration:none;color:var(--bg);background:var(--ink);padding:7px 15px;border-radius:999px;white-space:nowrap}
+.gh:hover{background:var(--rust)}
+
+.hero{background:var(--hero);overflow:hidden}
+.hero-in{max-width:1200px;margin:0 auto;padding:72px 24px 20px;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:56px;align-items:center}
+h1{font-size:clamp(38px,5.4vw,64px);line-height:1.04;letter-spacing:-.028em;font-weight:700;margin:0 0 20px;text-wrap:balance}
+.lead{font-size:18.5px;line-height:1.65;margin:0 0 28px;max-width:52ch}
+.actions{display:flex;flex-wrap:wrap;gap:12px}
+.actions a{text-decoration:none;font-weight:600;font-size:15.5px;padding:11px 22px;border-radius:999px;border:1.5px solid var(--ink);color:var(--ink)}
+.actions a.main{background:var(--ink);color:var(--bg)}
+.actions a:hover{border-color:var(--rust);color:var(--rust)}
+.actions a.main:hover{background:var(--rust);color:var(--bg)}
+.demo{background:var(--code);color:var(--codeink);border-radius:16px;padding:22px 24px;box-shadow:0 24px 48px -28px #06191fb3}
+.demo pre{padding:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.demo .cmd::before{content:"$ ";color:#eb9a6c}
+.demo .res{margin-top:14px;padding-top:14px;border-top:1px solid #ffffff1f;color:#a9c9cc}
+.demo p{margin:16px 0 0;font-size:13.5px;color:#8fabaf}
+.shoreline{display:block;width:100%;max-width:1200px;height:150px;margin:0 auto}
+.tide{background:var(--hero);position:relative}
+.tide::after{content:"";position:absolute;left:0;right:0;bottom:0;height:28px;background:var(--shore)}
+.tide svg{position:relative;z-index:1}
+.print{fill:none;stroke:var(--ink);stroke-width:2;stroke-linecap:round;opacity:0;animation:step .25s forwards}
+.runner{animation:run 1.8s cubic-bezier(.25,.7,.35,1) both}
+@keyframes run{from{transform:translateX(-520px)}to{transform:translateX(0)}}
+@keyframes step{to{opacity:.38}}
+
+.shell{max-width:1200px;margin:0 auto;padding:0 24px;display:grid;grid-template-columns:200px minmax(0,1fr);gap:56px;align-items:start}
+.links{position:sticky;top:60px;max-height:calc(100vh - 60px);overflow-y:auto;padding:40px 0 32px;font-size:14.5px}
+.links strong{display:block;font-size:13px;font-weight:600;margin:22px 0 6px;padding-left:12px}
+.links strong:first-child{margin-top:0}
+.links a{display:block;color:var(--soft);text-decoration:none;padding:4px 12px;border-radius:8px;line-height:1.5}
+.links a:hover{color:var(--ink);background:var(--hover)}
+.links a.on{color:var(--rust);background:var(--tint);font-weight:600}
+main{max-width:820px;width:100%;min-width:0;padding:16px 0 96px}
+section{padding-top:8px}
+section+section{border-top:1px solid var(--edge);margin-top:56px}
+h2{font-size:32px;line-height:1.2;letter-spacing:-.018em;font-weight:700;margin:36px 0 14px}
+h3{font-size:20px;letter-spacing:-.008em;margin:34px 0 8px}
+p,li{max-width:72ch}
+li{margin:5px 0}li::marker{color:var(--rust)}
+
+code{font:13.5px/1.65 "JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-ligatures:none}
+p code,li code,td code,summary code{background:var(--hover);padding:2px 6px;border-radius:5px;font-size:.84em}
+.code,.out{margin:16px 0;border-radius:12px;overflow:hidden}
+.code{background:var(--code);color:var(--codeink)}
+.out{border:1px solid var(--edge);background:var(--panel)}
+.code+.out{margin-top:-8px}
+pre{margin:0;padding:14px 18px 16px;overflow:auto}
+.lang{display:block;padding:7px 18px;font-size:12.5px;font-weight:500}
+.code .lang{background:var(--codehead);color:#8fb0b4;min-height:36px}
+.out .lang{color:var(--soft);border-bottom:1px solid var(--edge)}
+.code{position:relative}
+.code button{position:absolute;top:6px;right:8px;border:0;background:#ffffff14;color:#e4efee;border-radius:6px;font-family:inherit;font-size:12px;font-weight:500;line-height:1.4;padding:4px 11px;cursor:pointer}
+.code button:hover{background:#ffffff2b}
+
+.scroll{overflow-x:auto}
+table{border-collapse:separate;border-spacing:0;width:100%;margin:18px 0;font-size:14.5px;background:var(--panel);border:1px solid var(--edge);border-radius:12px;overflow:hidden}
+th,td{padding:11px 16px;text-align:left;vertical-align:top;border-bottom:1px solid var(--edge)}
+th{font-weight:600;background:var(--hover)}
+tr:last-child td{border-bottom:0}
+
+figure{margin:24px 0;padding:24px 20px 16px;background:var(--panel);border:1px solid var(--edge);border-radius:16px}
+figure svg{display:block;width:100%;height:auto;font-family:"Instrument Sans",system-ui,sans-serif}
+figcaption{font-size:13.5px;color:var(--soft);margin-top:14px;text-align:center}
+.box{fill:var(--bg);stroke:var(--shore);stroke-width:1.5;rx:12px}
+.box.accent{fill:var(--tint);stroke:var(--rust);stroke-width:2}
+.box.warn{fill:none;stroke:var(--rust);stroke-dasharray:5 4}
 .t{fill:var(--ink);font-size:14px;font-weight:600;text-anchor:middle}.s{fill:var(--soft);font-size:12px;text-anchor:middle}.s.end{text-anchor:end}.s.start{text-anchor:start}
 .line{stroke:var(--soft);stroke-width:1.5}.dash{stroke-dasharray:5 4}.head{fill:var(--soft)}.life{stroke:var(--edge)}
-.bar{fill:var(--soft)}.bar.accent{fill:var(--accent)}
-.note{border-left:4px solid var(--accent);background:var(--tint);padding:10px 14px;border-radius:0 8px 8px 0}
+.bar{fill:var(--shore)}.bar.accent{fill:var(--rust)}
+
+.note{background:var(--tint);padding:14px 18px;border-radius:12px;max-width:none}
+details{margin:16px 0}
+summary{cursor:pointer;font-weight:600;padding:12px 16px;background:var(--panel);border:1px solid var(--edge);border-radius:12px}
+summary:hover{border-color:var(--shore)}
+footer{background:var(--shore);padding:28px 24px;text-align:center;font-size:14.5px}
+footer a{color:var(--ink);font-weight:600}
+
+@media (max-width:960px){
+ .hero-in{grid-template-columns:minmax(0,1fr);gap:32px;padding-top:44px}
+ .shell{display:block;padding:0 18px}
+ .links{top:60px;z-index:5;display:flex;gap:4px;margin:0 -18px;padding:8px 18px;max-height:none;overflow-x:auto;background:var(--bg);border-bottom:1px solid var(--edge);white-space:nowrap}
+ .links strong{display:none}
+ html{scroll-padding-top:120px}
+}
+@media (max-width:620px){
+ .top{display:none}.gh{margin-left:auto}.bar-top nav{gap:12px;padding:0 18px}
+ .hero-in{padding-left:18px;padding-right:18px}
+ h2{font-size:27px}
+ .shoreline{height:100px}
+}
+@media (prefers-color-scheme:dark){.runner [stroke="#1B2326"]{stroke:#9db2b4}.runner path[fill="#1B2326"]:not([stroke]){fill:#9db2b4}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}.runner,.print{animation:none}.print{opacity:.38}}
 </style>
 </head>
 <body>
-<header class="bar-top"><nav aria-label="Sections">
-<a class="brand" href="#"><img src="logo.svg" alt="" width="28" height="28">Stint</a>
-<div class="links"><a href="#overview">Overview</a><a href="#start">Start</a><a href="#how">How</a><a href="#fetch">fetch</a><a href="#query">query</a><a href="#eval">eval</a><a href="#api">api</a><a href="#images">Images</a><a href="#extract">extract</a><a href="#mcp">MCP</a><a href="#serve">serve</a><a href="#cdp">cdp</a><a href="#login">Logins</a><a href="#security">Safety</a><a href="#rust">Rust</a><a href="#speed">Speed</a><a href="#limits">Limits</a></div>
-<a class="gh" href="https://github.com/vdsd82/stint">GitHub ↗</a>
+<header class="bar-top"><nav aria-label="Main">
+<a class="brand" href="#"><img src="logo.svg" alt="" width="30" height="30">Stint</a>
+<div class="top"><a href="#overview">Get started</a><a href="#fetch">Commands</a><a href="#mcp">Connect</a><a href="#login">Reference</a></div>
+<a class="gh" href="https://github.com/vdsd82/stint">GitHub</a>
 </nav></header>
-<main>
-<h1>Stint: a fast headless browser engine</h1>
+<div class="hero"><div class="hero-in">
+<div><h1>A fast headless browser engine</h1>
 <p class="lead">Stint loads web pages, runs their JavaScript in V8, and gives you the result as text, HTML, Markdown, JSON or an image. One program, no Chromium inside, made for scripts, crawlers and AI agents.</p>
+<div class="actions"><a class="main" href="#start">Get started</a><a href="#how">See how it works</a></div></div>
+<div class="demo"><pre><code class="cmd">stint query https://example.com <span style="white-space:nowrap">--format links</span></code></pre>
+<pre class="res"><code>[{"href":"https://iana.org/help/example-domains",
+  "text":"Learn more"}]</code></pre>
+<p>One command: load the page, run its scripts, return JSON.</p></div>
+</div></div>
+<div class="tide"><svg class="shoreline" viewBox="0 0 1200 150" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="print" style="animation-delay:0.25s" d="M40 136h8M40 136l5 -6M40 136l5 6M40 136h-3"/><path class="print" style="animation-delay:0.34s" d="M84 128h8M84 128l5 -6M84 128l5 6M84 128h-3"/><path class="print" style="animation-delay:0.43s" d="M128 136h8M128 136l5 -6M128 136l5 6M128 136h-3"/><path class="print" style="animation-delay:0.52s" d="M172 128h8M172 128l5 -6M172 128l5 6M172 128h-3"/><path class="print" style="animation-delay:0.61s" d="M216 136h8M216 136l5 -6M216 136l5 6M216 136h-3"/><path class="print" style="animation-delay:0.70s" d="M260 128h8M260 128l5 -6M260 128l5 6M260 128h-3"/><path class="print" style="animation-delay:0.79s" d="M304 136h8M304 136l5 -6M304 136l5 6M304 136h-3"/><path class="print" style="animation-delay:0.88s" d="M348 128h8M348 128l5 -6M348 128l5 6M348 128h-3"/><path class="print" style="animation-delay:0.97s" d="M392 136h8M392 136l5 -6M392 136l5 6M392 136h-3"/><path class="print" style="animation-delay:1.06s" d="M436 128h8M436 128l5 -6M436 128l5 6M436 128h-3"/><path class="print" style="animation-delay:1.15s" d="M480 136h8M480 136l5 -6M480 136l5 6M480 136h-3"/><path class="print" style="animation-delay:1.24s" d="M524 128h8M524 128l5 -6M524 128l5 6M524 128h-3"/><path class="print" style="animation-delay:1.33s" d="M568 136h8M568 136l5 -6M568 136l5 6M568 136h-3"/><path class="print" style="animation-delay:1.42s" d="M612 128h8M612 128l5 -6M612 128l5 6M612 128h-3"/><path class="print" style="animation-delay:1.51s" d="M656 136h8M656 136l5 -6M656 136l5 6M656 136h-3"/><path class="print" style="animation-delay:1.60s" d="M700 128h8M700 128l5 -6M700 128l5 6M700 128h-3"/><path class="print" style="animation-delay:1.69s" d="M744 136h8M744 136l5 -6M744 136l5 6M744 136h-3"/><path class="print" style="animation-delay:1.78s" d="M788 128h8M788 128l5 -6M788 128l5 6M788 128h-3"/><path class="print" style="animation-delay:1.87s" d="M832 136h8M832 136l5 -6M832 136l5 6M832 136h-3"/><g class="runner"><g transform="translate(900 2) scale(.56)"><g id="bird">
+ <g fill="none" stroke="#1B2326" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M152 182 L180 210 L170 243 M170 243 L190 246 M170 243 L186 236"/>
+  <path d="M120 180 L112 212 L76 224 M76 224 L66 238 M76 224 L60 224"/>
+ </g>
+ <path d="M229 73 L288 88 Q290 90 287 90.500 L226 84 Z" fill="#1B2326"/>
+ <clipPath id="hb"><path d="M233 74 C232 44 184 34 170 64 C162 82 128 86 96 104 C66 121 34 134 6 138 C36 152 64 156 84 168 C120 198 188 194 210 156 C222 133 214 112 224 96 C231 90 234 82 233 74Z"/></clipPath>
+ <g clip-path="url(#hb)">
+  <rect x="0" y="20" width="260" height="190" fill="#FBFAF4"/>
+  <path d="M240 30 L240 70 C214 74 206 86 200 100 C196 122 176 142 120 148 L0 150 L0 20Z" fill="#B4562C"/>
+  <path d="M236 62 C214 56 196 58 184 70" stroke="#F6DDB9" stroke-width="7" fill="none" stroke-linecap="round"/>
+ </g>
+ <path d="M190 112 C166 92 124 98 94 114 C64 130 34 138 6 138 C54 156 130 162 166 144 C186 134 194 124 190 112Z" fill="#5B2E1C"/>
+ <g fill="none" stroke="#E9B77E" stroke-width="4" stroke-linecap="round">
+  <path d="M178 112 q-7 14 -22 13"/><path d="M154 107 q-6 15 -23 15"/><path d="M129 108 q-6 15 -23 17"/>
+  <path d="M166 132 q-9 12 -25 10"/><path d="M139 130 q-9 12 -25 11"/><path d="M111 132 q-9 10 -24 9"/>
+ </g>
+ <circle cx="209" cy="71" r="6.500" fill="#1B2326"/><circle cx="211.500" cy="68.500" r="2" fill="#fff"/>
+</g></g></g></svg></div>
+<div class="shell">
+<nav class="links" aria-label="Sections"><strong>Get started</strong><a href="#overview">Overview</a><a href="#start">Quick start</a><a href="#how">How it works</a><strong>Commands</strong><a href="#fetch">fetch</a><a href="#query">query</a><a href="#eval">eval and run</a><a href="#api">api</a><a href="#images">Images and PDFs</a><a href="#extract">extract</a><strong>Connect</strong><a href="#mcp">AI agents (MCP)</a><a href="#serve">HTTP and Selenium</a><a href="#cdp">Playwright, Puppeteer</a><a href="#rust">From Rust</a><strong>Reference</strong><a href="#login">Logins and sessions</a><a href="#security">Requests and safety</a><a href="#speed">Speed</a><a href="#limits">Limits</a></nav>
+<main>
 <section id="overview"><h2>Overview</h2><figure><div class="scroll"><svg viewBox="0 0 730 320" style="min-width:640px" role="img" aria-label="Several ways in, one engine, several kinds of result"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><rect x="10" y="10" width="190" height="50" rx="8" class="box "/><text x="105.0" y="31.0" class="t">Command line</text><text x="105.0" y="49.0" class="s">fetch, query, eval, api</text><line x1="200" y1="35" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="72" width="190" height="50" rx="8" class="box "/><text x="105.0" y="93.0" class="t">AI agents</text><text x="105.0" y="111.0" class="s">mcp</text><line x1="200" y1="97" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="134" width="190" height="50" rx="8" class="box "/><text x="105.0" y="155.0" class="t">curl, Selenium</text><text x="105.0" y="173.0" class="s">serve</text><line x1="200" y1="159" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="196" width="190" height="50" rx="8" class="box "/><text x="105.0" y="217.0" class="t">Playwright, Puppeteer</text><text x="105.0" y="235.0" class="s">cdp</text><line x1="200" y1="221" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="10" y="258" width="190" height="50" rx="8" class="box "/><text x="105.0" y="279.0" class="t">Rust programs</text><text x="105.0" y="297.0" class="s">stint_core</text><line x1="200" y1="283" x2="298" y2="158" class="line" marker-end="url(#a)"/><rect x="300" y="108" width="160" height="100" rx="8" class="box accent"/><text x="380.0" y="154.0" class="t">Stint</text><text x="380.0" y="172.0" class="s">one program, V8 inside</text><line x1="460" y1="135" x2="568" y2="90" class="line" marker-end="url(#a)"/><text x="514.0" y="105.5" class="s">requests</text><line x1="568" y1="110" x2="462" y2="155" class="line dash" marker-end="url(#a)"/><rect x="570" y="60" width="150" height="60" rx="8" class="box "/><text x="645.0" y="86.0" class="t">Websites</text><text x="645.0" y="104.0" class="s">HTML, scripts, data</text><line x1="460" y1="185" x2="568" y2="235" class="line" marker-end="url(#a)"/><rect x="570" y="210" width="150" height="60" rx="8" class="box "/><text x="645.0" y="236.0" class="t">Results</text><text x="645.0" y="254.0" class="s">text, JSON, PNG, PDF</text></svg></div><figcaption>Several ways in, one engine, several kinds of result</figcaption></figure><div class="scroll"><table><thead><tr><th>Why Stint</th><th>What it means</th></tr></thead><tbody><tr><td>Quick to start</td><td>A small page takes about 6 ms on an Apple Silicon Mac, process start included.</td></tr><tr><td>Works with your tools</td><td>Playwright, Puppeteer, Selenium, curl and any MCP client can drive it.</td></tr><tr><td>Finds the API behind a page</td><td><code>stint api</code> lists the requests a page makes and writes a client for them.</td></tr><tr><td>Holds its limits</td><td>Every load has a time, script and size budget. A page that breaks one still returns what it had.</td></tr></tbody></table></div><p class="note">Stint is young. It covers a useful part of the web platform, not all of it. Read the <a href="#limits">limits</a> before you depend on it.</p></section><section id="start"><h2>Quick start</h2><p>You need <a href="https://rustup.rs">Rust</a>. The first build also downloads V8.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>git clone https://github.com/vdsd82/stint
 cd stint
 cargo build --release -p stint-cli
-export PATH=&quot;$PWD/target/release:$PATH&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query https://example.com --format links</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;https://iana.org/help/example-domains&quot;,&quot;text&quot;:&quot;Learn more&quot;}]</code></pre></div><div class="scroll"><table><thead><tr><th>To</th><th>Run</th><th>More</th></tr></thead><tbody><tr><td>Read a page as text or HTML</td><td><code>stint fetch URL</code></td><td><a href="#fetch">fetch</a></td></tr><tr><td>Get links, tables, Markdown</td><td><code>stint query URL</code></td><td><a href="#query">query</a></td></tr><tr><td>Run JavaScript in it</td><td><code>stint eval URL --script …</code></td><td><a href="#eval">eval, run</a></td></tr><tr><td>Turn its requests into a client</td><td><code>stint api URL</code></td><td><a href="#api">api</a></td></tr><tr><td>Save an image or PDF</td><td><code>stint screenshot</code>, <code>stint pdf</code></td><td><a href="#images">images</a></td></tr><tr><td>Read saved HTML</td><td><code>stint extract</code></td><td><a href="#extract">extract</a></td></tr><tr><td>Connect an AI agent</td><td><code>stint mcp</code></td><td><a href="#mcp">mcp</a></td></tr><tr><td>Use curl or Selenium</td><td><code>stint serve</code></td><td><a href="#serve">serve</a></td></tr><tr><td>Use Playwright or Puppeteer</td><td><code>stint cdp</code></td><td><a href="#cdp">cdp</a></td></tr></tbody></table></div><h3>The demo shop</h3><p>The examples below use a small local site, so your output matches. It serves <code>http://127.0.0.1:3000/</code>.</p><details><summary><code>shop.py</code> (save it, then run <code>python3 shop.py</code>)</summary><div class="code"><span class="lang">python</span><button type="button">Copy</button><pre><code>import json
+export PATH=&quot;$PWD/target/release:$PATH&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query https://example.com <span style="white-space:nowrap">--format links</span></code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;https://iana.org/help/example-domains&quot;,&quot;text&quot;:&quot;Learn more&quot;}]</code></pre></div><div class="scroll"><table><thead><tr><th>To</th><th>Run</th><th>More</th></tr></thead><tbody><tr><td>Read a page as text or HTML</td><td><code>stint fetch URL</code></td><td><a href="#fetch">fetch</a></td></tr><tr><td>Get links, tables, Markdown</td><td><code>stint query URL</code></td><td><a href="#query">query</a></td></tr><tr><td>Run JavaScript in it</td><td><code>stint eval URL --script …</code></td><td><a href="#eval">eval, run</a></td></tr><tr><td>Turn its requests into a client</td><td><code>stint api URL</code></td><td><a href="#api">api</a></td></tr><tr><td>Save an image or PDF</td><td><code>stint screenshot</code>, <code>stint pdf</code></td><td><a href="#images">images</a></td></tr><tr><td>Read saved HTML</td><td><code>stint extract</code></td><td><a href="#extract">extract</a></td></tr><tr><td>Connect an AI agent</td><td><code>stint mcp</code></td><td><a href="#mcp">mcp</a></td></tr><tr><td>Use curl or Selenium</td><td><code>stint serve</code></td><td><a href="#serve">serve</a></td></tr><tr><td>Use Playwright or Puppeteer</td><td><code>stint cdp</code></td><td><a href="#cdp">cdp</a></td></tr></tbody></table></div><h3>The demo shop</h3><p>The examples below use a small local site, so your output matches. It serves <code>http://127.0.0.1:3000/</code>.</p><details><summary><code>shop.py</code> (save it, then run <code>python3 shop.py</code>)</summary><div class="code"><span class="lang">python</span><button type="button">Copy</button><pre><code>import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
@@ -124,7 +232,7 @@ stint fetch --dump none --console http://127.0.0.1:3000/
 stint fetch --json --dump none http://127.0.0.1:3000/ http://127.0.0.1:3000/about
 stint fetch --header &#x27;Authorization: Bearer TOKEN&#x27; http://127.0.0.1:3000/
 stint fetch --browser chrome --platform windows http://127.0.0.1:3000/
-stint fetch --timeout 5 --script-timeout 2 --max-bytes 1000000 http://127.0.0.1:3000/</code></pre></div><p><code>--console</code> prints what the page logged, errors included. It is the first thing to check when a page looks wrong.</p><h3>Many pages, one process</h3><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>printf &#x27;%s\n&#x27; http://127.0.0.1:3000/ http://127.0.0.1:3000/about | stint fetch --stdin --json --dump text</code></pre></div><p>Keep stdin open, write one address, read one JSON line back. Pages share connections and cookies, so use separate processes for unrelated users.</p><h3>Load states</h3><div class="scroll"><table><thead><tr><th><code>state</code></th><th>Meaning</th></tr></thead><tbody><tr><td><code>loaded</code></td><td>The whole page arrived</td></tr><tr><td><code>truncated</code></td><td>The network ran out of time or bytes. What arrived was parsed</td></tr><tr><td><code>script-limit</code></td><td>Scripts were stopped. The rest was parsed without them</td></tr><tr><td><code>failed</code></td><td>Nothing could be loaded. See <code>error</code></td></tr></tbody></table></div><p>Exit code 0: every page loaded (404 and 500 included). 1: a page could not be loaded. 2: wrong command line. If <code>challenge</code> is <code>true</code>, the site wants to verify a browser.</p></section><section id="query"><h2>query</h2><p>Extract data without writing a script.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --selector &#x27;#teas li&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[&quot;Assam&quot;,&quot;Sencha&quot;]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format links</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;http://127.0.0.1:3000/about&quot;,&quot;text&quot;:&quot;about us&quot;}]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format tables</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[[[&quot;Size&quot;,&quot;Price&quot;],[&quot;Small&quot;,&quot;3&quot;]]]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format metadata</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>{&quot;canonical&quot;:null,&quot;meta&quot;:[{&quot;content&quot;:&quot;A small demo shop&quot;,&quot;name&quot;:&quot;description&quot;}],&quot;title&quot;:&quot;Tea shop&quot;,&quot;url&quot;:&quot;http://127.0.0.1:3000/&quot;}</code></pre></div><p><code>--format</code> also takes <code>markdown</code>, <code>text</code> and <code>html</code>.</p></section><section id="eval"><h2>eval and run</h2><p>Run JavaScript in a loaded page. The result prints as JSON, and a promise is awaited.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;document.title&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>&quot;Tea shop&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;fetch(&quot;/api/teas&quot;).then(r =&gt; r.json())&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;id&quot;:1,&quot;name&quot;:&quot;Assam&quot;,&quot;price&quot;:4.5},{&quot;id&quot;:2,&quot;name&quot;:&quot;Sencha&quot;,&quot;price&quot;:6,&quot;sale&quot;:true}]</code></pre></div><h3>Fill a form and click, from a file</h3><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>// search.js
+stint fetch --timeout 5 --script-timeout 2 --max-bytes 1000000 http://127.0.0.1:3000/</code></pre></div><p><code>--console</code> prints what the page logged, errors included. It is the first thing to check when a page looks wrong.</p><h3>Many pages, one process</h3><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>printf &#x27;%s\n&#x27; http://127.0.0.1:3000/ http://127.0.0.1:3000/about | stint fetch --stdin --json --dump text</code></pre></div><p>Keep stdin open, write one address, read one JSON line back. Pages share connections and cookies, so use separate processes for unrelated users.</p><h3>Load states</h3><div class="scroll"><table><thead><tr><th><code>state</code></th><th>Meaning</th></tr></thead><tbody><tr><td><code>loaded</code></td><td>The whole page arrived</td></tr><tr><td><code>truncated</code></td><td>The network ran out of time or bytes. What arrived was parsed</td></tr><tr><td><code>script-limit</code></td><td>Scripts were stopped. The rest was parsed without them</td></tr><tr><td><code>failed</code></td><td>Nothing could be loaded. See <code>error</code></td></tr></tbody></table></div><p>Exit code 0: every page loaded (404 and 500 included). 1: a page could not be loaded. 2: wrong command line. If <code>challenge</code> is <code>true</code>, the site wants to verify a browser.</p></section><section id="query"><h2>query</h2><p>Extract data without writing a script.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --selector &#x27;#teas li&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[&quot;Assam&quot;,&quot;Sencha&quot;]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ <span style="white-space:nowrap">--format links</span></code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;href&quot;:&quot;http://127.0.0.1:3000/about&quot;,&quot;text&quot;:&quot;about us&quot;}]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format tables</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[[[&quot;Size&quot;,&quot;Price&quot;],[&quot;Small&quot;,&quot;3&quot;]]]</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint query http://127.0.0.1:3000/ --format metadata</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>{&quot;canonical&quot;:null,&quot;meta&quot;:[{&quot;content&quot;:&quot;A small demo shop&quot;,&quot;name&quot;:&quot;description&quot;}],&quot;title&quot;:&quot;Tea shop&quot;,&quot;url&quot;:&quot;http://127.0.0.1:3000/&quot;}</code></pre></div><p><code>--format</code> also takes <code>markdown</code>, <code>text</code> and <code>html</code>.</p></section><section id="eval"><h2>eval and run</h2><p>Run JavaScript in a loaded page. The result prints as JSON, and a promise is awaited.</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;document.title&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>&quot;Tea shop&quot;</code></pre></div><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>stint eval http://127.0.0.1:3000/ --script &#x27;fetch(&quot;/api/teas&quot;).then(r =&gt; r.json())&#x27;</code></pre></div><div class="out"><span class="lang">prints</span><pre><code>[{&quot;id&quot;:1,&quot;name&quot;:&quot;Assam&quot;,&quot;price&quot;:4.5},{&quot;id&quot;:2,&quot;name&quot;:&quot;Sencha&quot;,&quot;price&quot;:6,&quot;sale&quot;:true}]</code></pre></div><h3>Fill a form and click, from a file</h3><div class="code"><span class="lang">javascript</span><button type="button">Copy</button><pre><code>// search.js
 (async () =&gt; {
   document.querySelector(&#x27;#search&#x27;).value = &#x27;assam&#x27;;
   document.querySelector(&#x27;#go&#x27;).click();
@@ -233,15 +341,23 @@ fn main() {
 }</code></pre></div><p>Save it as <code>crates/stint-core/examples/read.rs</code> and run:</p><div class="code"><span class="lang">shell</span><button type="button">Copy</button><pre><code>cargo run --release -p stint-core --example read</code></pre></div></section><section id="speed"><h2>Speed</h2><p>29 pages of the Lightpanda demo site, five loads each, on an Apple Silicon Mac, from launching the program to its exit.</p><figure><div class="scroll"><svg viewBox="0 0 700 135" style="min-width:640px" role="img" aria-label="Total of the median load times over 29 pages. Lower is better"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="head"/></marker></defs><text x="150" y="28" class="s end">Stint 0.1.0</text><rect x="162" y="14" width="75" height="20" rx="4" class="bar accent"/><text x="245" y="29" class="s start">820 ms</text><text x="150" y="68" class="s end">Lightpanda 1.0.11</text><rect x="162" y="54" width="113" height="20" rx="4" class="bar "/><text x="283" y="69" class="s start">1,236 ms</text><text x="150" y="108" class="s end">Blood 0.1.12</text><rect x="162" y="94" width="450" height="20" rx="4" class="bar "/><text x="620" y="109" class="s start">4,926 ms</text></svg></div><figcaption>Total of the median load times over 29 pages. Lower is better</figcaption></figure><div class="scroll"><table><thead><tr><th></th><th>Stint 0.1.0</th><th>Lightpanda 1.0.11</th><th>Blood 0.1.12</th></tr></thead><tbody><tr><td>Pages where it was fastest</td><td><b>17</b></td><td>1</td><td>11</td></tr><tr><td>Most memory used</td><td><b>62 MiB</b></td><td>72 MiB</td><td>115 MiB</td></tr></tbody></table></div><p>Not every page favours Stint. The site is a local copy, so these numbers leave out the network. <a href="https://github.com/vdsd82/stint/blob/main/benchmarks/COMPATIBILITY.md">Method and full report</a>.</p></section><section id="limits"><h2>Limits</h2><ul><li>Parts of the web platform are missing, so some sites do not work.</li><li>WebSockets do not connect. Iframes and workers are incomplete.</li><li>Layout is partial. The built-in renderer handles simple pages.</li><li>Redirects of <code>fetch</code>/XHR, streamed bodies and synchronous XHR are unsupported.</li><li>Clicking a link does not open it. Navigate to its address.</li><li>File uploads are not supported.</li><li>Sites that check for robots may refuse it. Stint does not try to get past those checks.</li><li>Load and automate only sites you are allowed to.</li></ul></section>
 <p class="lead" style="margin-top:48px;font-size:14px">Describes Stint 0.1.0 on <code>main</code> at 44e332d. Apache 2.0.</p>
 </main>
+</div>
+<footer>Stint is open source. <a href="https://github.com/vdsd82/stint">Read the code on GitHub</a></footer>
 <script>
-const links = [...document.querySelectorAll('.links a')];
-const spy = new IntersectionObserver(entries => {
-  for (const e of entries) if (e.isIntersecting) for (const a of links) {
-    const on = a.hash === '#' + e.target.id; a.classList.toggle('on', on);
-    if (on) a.parentElement.scrollTo({left: a.offsetLeft - a.parentElement.offsetLeft - 80});
+const nav = document.querySelector('.links');
+const links = [...nav.querySelectorAll('a')];
+const sections = [...document.querySelectorAll('section')];
+function spy() {
+  const end = innerHeight + scrollY >= document.body.scrollHeight - 4;
+  const now = end ? sections.at(-1) : sections.filter(s => s.getBoundingClientRect().top < 160).at(-1);
+  for (const a of links) {
+    const on = !!now && a.hash === '#' + now.id;
+    if (on && !a.classList.contains('on') && nav.scrollWidth > nav.clientWidth) nav.scrollTo({left: a.offsetLeft - 80});
+    a.classList.toggle('on', on);
   }
-}, {rootMargin: '-70px 0px -70% 0px'});
-document.querySelectorAll('section').forEach(s => spy.observe(s));
+}
+addEventListener('scroll', spy, {passive: true});
+spy();
 document.addEventListener('click', e => {
   const b = e.target.closest('.code button'); if (!b) return;
   navigator.clipboard.writeText(b.parentElement.querySelector('code').textContent).then(() => { b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy', 1200); });
