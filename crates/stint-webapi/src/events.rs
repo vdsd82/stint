@@ -1098,6 +1098,13 @@ pub fn dispatch(
             }
             let failed =
                 interop::call_listener(scope, &listener.callback, this.cast(), &[wrapper.cast()]);
+            if listener.how.handler
+                && matches!(failed, Ok(true))
+                && let Some(data) = world_mut(scope).event_mut(event)
+                && data.cancelable
+            {
+                data.default_prevented = true;
+            }
             let terminated = failed.as_ref().is_err_and(|error| error.terminated);
             // A stopped listener is not an uncaught error: whoever stopped
             // it says so.

@@ -138,7 +138,10 @@ impl Client {
     /// Send a request and wait for its head.
     pub async fn send(&self, request: &Request) -> Result<Response, NetError> {
         check_url(request.url())?;
-        let mut outgoing = self.inner.get(request.url());
+        let mut outgoing = match request.body() {
+            Some(body) => self.inner.post(request.url()).body(body.data.clone()),
+            None => self.inner.get(request.url()),
+        };
         // Script-created requests must never follow an unchecked cross-origin redirect.
         if matches!(
             request.destination(),

@@ -205,6 +205,23 @@
   property('open', el => isDialog(el) || el.localName === 'details',
     el => el.hasAttribute('open'), (el, on) => { el.toggleAttribute('open', !!on); });
   property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
+  const isForm = el => el.localName === 'form';
+  const isControl = el => /^(button|fieldset|input|object|output|select|textarea)$/.test(el.localName);
+  const formOf = el => {
+    const id = el.getAttribute('form');
+    const form = id === null ? el.closest('form') : document.getElementById(id);
+    return form && isForm(form) ? form : null;
+  };
+  property('form', isControl, formOf, () => {});
+  property('elements', isForm, form => {
+    const list = [...form.ownerDocument.querySelectorAll('button,fieldset,input,object,output,select,textarea')]
+      .filter(el => formOf(el) === form && el.type !== 'image');
+    list.item = i => list[i] ?? null;
+    list.namedItem = name => list.find(el => el.id === name || el.getAttribute('name') === name) ?? null;
+    for (const el of list) for (const name of [el.id, el.getAttribute('name')])
+      if (name && !(name in list)) Object.defineProperty(list, name, {value: el, configurable: true});
+    return list;
+  }, () => {});
   const isSelect = el => el.localName === 'select';
   const options = el => el.querySelectorAll('option');
   property('options', isSelect, options, () => {});

@@ -84,8 +84,9 @@ the feature comparison, and [`stint-bench`](#measure-it) repeats the run.
 ## Limits
 
 - Pages can request data only with `GET`, and only from their own site.
-- Forms are not submitted. See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in)
-  for what works instead.
+- Forms are sent only in live sessions, by a click, Enter or a script. File
+  uploads are not supported. See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in).
+- Clicking a link does not open it. Navigate to its address instead.
 - WebSockets do not connect, and iframes and workers are incomplete.
 - Layout is partial. The built-in renderer handles simple pages. For
   full CSS, screenshots use WebKit on macOS, or
@@ -286,14 +287,15 @@ client.disconnect()
 
 The [client tests](benchmarks/smoke.mjs) cover navigation and response
 status, headers and body, title, page content, selectors, promises,
-clicks, keyboard typing, initialization scripts,
+clicks, keyboard typing, form logins, initialization scripts,
 object handles and storage across two tabs. Each tab has a V8 isolate.
 Tabs in a browser context share local storage. Automation worlds within a
 tab share its JavaScript realm. Commands drive the event loop. Network
 events describe the main document and are emitted after loading.
 Several setup commands for fonts, emulation, downloads and instrumentation
 are acknowledged without implementing their underlying behavior.
-Mouse clicks and keyboard input use DOM hit testing and event dispatch.
+Mouse clicks and keyboard input use DOM hit testing and event dispatch, and
+send forms as a browser would.
 Scrolling outside the viewport, complex gestures, native text editing,
 downloads, runtime bindings and full CDP coverage remain open.
 
@@ -323,13 +325,14 @@ Configure an MCP client with the absolute Stint executable and argument
 `fetch`, `read`, `click`, `fill`, `api`, `evaluate` and `screenshot`.
 `screenshot` first keeps the page running for up to two seconds, or for
 the milliseconds in its `settle` argument.
-Click and fill dispatch DOM events. Use navigate for links that require a new document.
+`click` also checks boxes and sends forms, and then returns the address and
+status of the page that opened. Use `navigate` to follow a link.
 
 `serve` provides JSON responses over Streamable HTTP MCP at
 `http://127.0.0.1:4444/mcp`, a JSON extraction endpoint at `POST /fetch`
 and a WebDriver subset at the server root. Selenium clients should request
 browser name `stint`. Tests cover CSS element lookup, text, script execution,
-form input and DOM clicks. HTTP requests are processed sequentially.
+form input, DOM clicks and form logins. HTTP requests are processed sequentially.
 
 ```sh
 curl -H 'Content-Type: application/json' -d '{"url":"https://example.com/","format":"links"}' http://127.0.0.1:4444/fetch

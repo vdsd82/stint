@@ -67,6 +67,16 @@ impl Driver {
         }
     }
     fn command(&mut self, method: &str, path: &[&str], body: &Value) -> Result<Value, String> {
+        let acts = method == "POST" && path != ["url"];
+        // A form may have been sent by a script that was still waiting.
+        self.tab.follow(false)?;
+        let result = self.perform(method, path, body)?;
+        if acts {
+            self.tab.follow(path.first() == Some(&"element"))?;
+        }
+        Ok(result)
+    }
+    fn perform(&mut self, method: &str, path: &[&str], body: &Value) -> Result<Value, String> {
         match (method, path) {
             ("POST", ["url"]) => {
                 self.tab.load(body["url"].as_str().ok_or("Missing URL")?)?;
@@ -123,10 +133,7 @@ impl Driver {
                     ("GET", ["property", prop]) => format!("el[{}]", json!(prop)),
                     ("POST", ["click"]) => "el.click()".into(),
                     ("POST", ["clear"]) => "void(el.value='')".into(),
-                    ("POST", ["value"]) => format!(
-                        "void(el.value=(el.value||'')+{},el.dispatchEvent(new Event('input',{{bubbles:true}})))",
-                        body["text"]
-                    ),
+                    ("POST", ["value"]) => format!("__stintType(el,{})", body["text"]),
                     _ => return Err("unknown command".into()),
                 };
                 self.invoke(format!("(el=>{expr})"), vec![id.to_string()])

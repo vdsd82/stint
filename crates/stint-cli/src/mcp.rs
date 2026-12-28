@@ -1,5 +1,8 @@
 //! JSON-RPC over newline-delimited stdio. The session owns a single tab.
-use crate::{query, tab::Tab};
+use crate::{
+    query,
+    tab::{Followed, Tab},
+};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -34,7 +37,7 @@ fn tools() -> Value {
         ),
         (
             "click",
-            "Dispatch a DOM click on the first match",
+            "Click the first match. When that sends a form, the page it leads to opens and its url and status are returned. Links are not followed: use navigate",
             json!({"selector":selector}),
             json!(["selector"]),
         ),
@@ -82,6 +85,10 @@ fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             return Ok(json!({"url":tab.url,"status":tab.status}).to_string());
         }
     }
+    // A form may have been sent by a script that was still waiting.
+    if name != "fetch" && args["url"].is_null() {
+        tab.follow(false)?;
+    }
     match name {
         "fetch" | "read" => query::read(
             tab,
@@ -117,7 +124,11 @@ fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             crate::render::snapshot(tab, "png", true, tab.size, settle > 0)
                 .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
         }
-        "evaluate" => query::evaluate(tab, required("script")?.into()).map(|v| v.to_string()),
+        "evaluate" => {
+            let value = query::evaluate(tab, required("script")?.into())?;
+            tab.follow(false)?;
+            Ok(value.to_string())
+        }
         "click" | "fill" => {
             let selector = json!(required("selector")?);
             let action = if name == "click" {
@@ -134,7 +145,16 @@ fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
                     "(()=>{{const el=document.querySelector({selector}); if(!el)throw Error('No matching element'); {action}; return true}})()"
                 ),
             )?;
-            Ok("ok".into())
+            if name == "fill" {
+                return Ok("ok".into());
+            }
+            Ok(match tab.follow(true)? {
+                Followed::Opened => json!({"url":tab.url,"status":tab.status}).to_string(),
+                Followed::Stayed => "ok".into(),
+                Followed::Missing(field) => {
+                    format!("The form was not sent: check the field {field}")
+                }
+            })
         }
         _ => Err("Unknown tool".into()),
     }

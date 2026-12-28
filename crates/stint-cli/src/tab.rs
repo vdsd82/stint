@@ -9,13 +9,13 @@ use stint_core::{
     Options,
     loader::{LivePage, inspect, inspect_with},
 };
-use stint_net::Client;
+use stint_net::{Client, Destination, Request};
 use stint_webapi::storage::Storage;
 
 type Action = Box<dyn FnOnce(&mut LivePage<'_>) + Send>;
 type Navigation = Sender<Result<(String, u16), String>>;
 enum Job {
-    Load(String, Navigation, Vec<String>, (u32, u32), bool, Duration),
+    Load(Request, Navigation, Vec<String>, (u32, u32), bool, Duration),
     Run(Action),
 }
 
@@ -44,6 +44,20 @@ impl Shared {
     }
 }
 
+/// What came of a page's forms.
+pub enum Submitted {
+    Nothing,
+    Form(Request),
+    /// A field that has to be filled in first.
+    Missing(String),
+}
+
+pub enum Followed {
+    Opened,
+    Stayed,
+    Missing(String),
+}
+
 pub struct Tab {
     tx: Sender<Job>,
     pub url: String,
@@ -57,14 +71,14 @@ pub struct Tab {
 }
 fn control(
     io: &tokio::runtime::Handle,
-    url: &str,
+    request: &Request,
     options: &Options,
     session: &Shared,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> stint_core::LoadOutcome {
     match session.client(options) {
-        Some(client) => inspect_with(io, url, options, client, controller),
-        None => inspect(io, url, options, controller),
+        Some(client) => inspect_with(io, request, options, client, controller),
+        None => inspect(io, request.url(), options, controller),
     }
 }
 impl Tab {
@@ -78,7 +92,7 @@ impl Tab {
             };
             let mut next = rx.recv();
             while let Ok(job) = next {
-                let Job::Load(url, reply, init, size, trace, settle) = job else {
+                let Job::Load(request, reply, init, size, trace, settle) = job else {
                     drop(job);
                     next = rx.recv();
                     continue;
@@ -90,7 +104,7 @@ impl Tab {
                 options.settle = settle;
                 let mut loaded = false;
                 next = Err(mpsc::RecvError);
-                let outcome = control(&io, &url, &options, &session, |page| {
+                let outcome = control(&io, &request, &options, &session, |page| {
                     loaded = true;
                     let _ = reply.send(Ok((page.url().into(), page.status().unwrap_or(0))));
                     loop {
@@ -122,12 +136,62 @@ impl Tab {
         }
     }
     pub fn load(&mut self, url: &str) -> Result<(), String> {
+        self.open(Request::new(url, Destination::Document))
+    }
+    /// The form the page has submitted since this was last asked, if it may
+    /// be sent. As in a browser, sending one to another site takes a click
+    /// or a key press: a script alone cannot do that here, since the tab's
+    /// cookies would go with it.
+    pub fn submitted(&self, by_hand: bool) -> Result<Submitted, String> {
+        if self.url.is_empty() {
+            return Ok(Submitted::Nothing);
+        }
+        let form = crate::query::evaluate(self, "globalThis.__stintSubmitted?.()".into())?;
+        if let Some(name) = form["missing"].as_str() {
+            return Ok(Submitted::Missing(name.into()));
+        }
+        let Some(url) = form["url"].as_str() else {
+            return Ok(Submitted::Nothing);
+        };
+        let parse = |url: &str| url::Url::parse(url).map_err(|e| e.to_string());
+        let (from, to) = (parse(&self.url)?, parse(url)?);
+        if !matches!(to.scheme(), "http" | "https") {
+            return Err("The form was not sent: its address is not HTTP".into());
+        }
+        if from.scheme() == "https" && to.scheme() == "http" {
+            return Err("The form was not sent: it would leave HTTPS for HTTP".into());
+        }
+        if !by_hand && from.origin() != to.origin() {
+            return Err(format!(
+                "The form was not sent: a script tried to submit it to {}",
+                to.origin().ascii_serialization()
+            ));
+        }
+        let mut request = Request::new(url, Destination::Document).with_referrer(&self.url);
+        if let (Some(mime), Some(body)) = (form["mime"].as_str(), form["body"].as_str()) {
+            request = request.with_form(mime, body);
+        }
+        Ok(Submitted::Form(request))
+    }
+    /// Open what the page has submitted. The name of a field that has to be
+    /// filled in first, if that is what stopped it.
+    pub fn follow(&mut self, by_hand: bool) -> Result<Followed, String> {
+        Ok(match self.submitted(by_hand)? {
+            Submitted::Form(request) => {
+                self.open(request)?;
+                Followed::Opened
+            }
+            Submitted::Nothing => Followed::Stayed,
+            Submitted::Missing(name) => Followed::Missing(name),
+        })
+    }
+    pub fn open(&mut self, request: Request) -> Result<(), String> {
         self.url.clear();
         self.status = 0;
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Job::Load(
-                url.into(),
+                request,
                 tx,
                 self.scripts.values().cloned().collect(),
                 self.size,

@@ -125,7 +125,7 @@ fn audit() -> String {
                 const documented = new Set(['constructor']);
                 // Written in `web.js`, not bound from the IDL.
                 if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot']) documented.add(own);
-                if (info.name === 'HTMLElement') for (const own of ['open', 'returnValue', 'show', 'showModal', 'close', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
+                if (info.name === 'HTMLElement') for (const own of ['open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
                 if (info.name === 'URL') documented.add('searchParams');
                 for (const member of info.members) {{
                     if (member.kind === 'constructor') {{

@@ -29,7 +29,7 @@ use crate::scripts::{Scripts, Stop, decode};
 /// runtime that runs elsewhere.
 ///
 pub fn load(io: &tokio::runtime::Handle, url: &str, options: &Options) -> LoadOutcome {
-    load_inner(io, url, options, None, false, |_| {})
+    load_inner(io, &document(url), options, None, false, |_| {})
 }
 
 /// Run a controller on the isolate thread before the live realm is released.
@@ -39,19 +39,19 @@ pub fn inspect(
     options: &Options,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> LoadOutcome {
-    load_inner(io, url, options, None, true, controller)
+    load_inner(io, &document(url), options, None, true, controller)
 }
 
 /// [`inspect`] with a client of the caller's, which keeps its cookies and
-/// connections from one load to the next.
+/// connections from one load to the next. The request may be a form's.
 pub fn inspect_with(
     io: &tokio::runtime::Handle,
-    url: &str,
+    request: &Request,
     options: &Options,
     client: &Client,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> LoadOutcome {
-    load_inner(io, url, options, Some(client), true, controller)
+    load_inner(io, request, options, Some(client), true, controller)
 }
 
 /// A sequence of loads sharing one transport, connection pool and cookie jar.
@@ -71,20 +71,32 @@ impl<'a> Batch<'a> {
     }
     pub fn load(&self, url: &str) -> LoadOutcome {
         match &self.client {
-            Ok(client) => load_inner(self.io, url, self.options, Some(client), false, |_| {}),
+            Ok(client) => load_inner(
+                self.io,
+                &document(url),
+                self.options,
+                Some(client),
+                false,
+                |_| {},
+            ),
             Err(error) => LoadOutcome::failed(url, error.to_string()),
         }
     }
 }
 
+fn document(url: &str) -> Request {
+    Request::new(url, Destination::Document)
+}
+
 fn load_inner(
     io: &tokio::runtime::Handle,
-    url: &str,
+    request: &Request,
     options: &Options,
     shared: Option<&Client>,
     live: bool,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> LoadOutcome {
+    let url = request.url();
     let started = Instant::now();
     tracing::debug!(url, "loading");
     let client = match shared.cloned().map_or_else(
@@ -118,11 +130,10 @@ fn load_inner(
         }
         .finish(controller);
     }
-    let request = Request::new(url, Destination::Document);
     let response = io.block_on(async {
         tokio::time::timeout(
             options.budget.remaining(started.elapsed()),
-            client.send(&request),
+            client.send(request),
         )
         .await
     });

@@ -272,6 +272,154 @@
     active=this;emit(this,'focus');
   });
   define(HTMLElement.prototype,'blur',function(){if(active===this){active=null;emit(this,'blur')}});
+  // Forms. A page's own handlers see each step first and can stop it. What
+  // is left to send waits here for the tab, which opens the answer.
+  let submitted=null;
+  define(globalThis,'__stintSubmitted',()=>{const form=submitted; submitted=null; return form});
+  const formOf=el=>{
+    const id=el.getAttribute('form');
+    const form=id===null?el.closest('form'):document.getElementById(id);
+    return form?.localName==='form'?form:null;
+  };
+  const off=el=>el.hasAttribute('disabled')||!!el.closest('fieldset[disabled]');
+  const kind=el=>(el.getAttribute('type')||'').toLowerCase();
+  const submits=el=>el.localName==='button'?!['button','reset'].includes(kind(el)):el.localName==='input'&&['submit','image'].includes(kind(el));
+  const ticks=el=>el.localName==='input'&&['checkbox','radio'].includes(kind(el));
+  const fields=form=>[...document.querySelectorAll('input,select,textarea,button')].filter(el=>formOf(el)===form);
+  const group=el=>[...document.querySelectorAll('input[type=radio]')].filter(other=>
+    other.getAttribute('name')===el.getAttribute('name')&&formOf(other)===formOf(el));
+  function missing(form) {
+    return fields(form).find(el=>{
+      if(off(el)||el.localName==='button'||el.hasAttribute('readonly')) return false;
+      if(kind(el)==='email'&&el.value&&!/^[^\s@]+@[^\s@]+$/.test(el.value)) return true;
+      if(!el.hasAttribute('required')) return false;
+      if(kind(el)==='radio') return !group(el).some(other=>other.checked);
+      return ticks(el)?!el.checked:!el.value;
+    });
+  }
+  function entries(form,submitter) {
+    const list=[];
+    for(const el of fields(form)) {
+      const name=el.getAttribute('name');
+      if(off(el)||el.closest('datalist')) continue;
+      if(el===submitter&&kind(el)==='image') {
+        list.push([name?name+'.x':'x','0'],[name?name+'.y':'y','0']);
+        continue;
+      }
+      if(!name) continue;
+      if(el.localName==='button'||['submit','button','reset','image'].includes(kind(el))) {
+        if(el===submitter) list.push([name,el.getAttribute('value')??'']);
+      } else if(ticks(el)) {
+        if(el.checked) list.push([name,el.getAttribute('value')??'on']);
+      } else if(el.localName==='select') {
+        for(const option of el.selectedOptions) if(!off(option)) list.push([name,option.value]);
+      } else list.push([name,kind(el)==='file'?'':String(el.value).replace(/\r\n?|\n/g,'\r\n')]);
+    }
+    return list;
+  }
+  function send(form,submitter) {
+    const ask=name=>submitter?.getAttribute('form'+name)??form.getAttribute(name)??'';
+    const method=ask('method').toLowerCase();
+    if(method==='dialog') { form.closest('dialog')?.close(submitter?.getAttribute('value')??undefined); return; }
+    const url=new URL(ask('action')||document.URL,document.baseURI||document.URL);
+    const list=entries(form,submitter);
+    if(method!=='post') {
+      url.search=new URLSearchParams(list).toString();
+      submitted={url:url.href};
+    } else if(ask('enctype').toLowerCase()==='multipart/form-data') {
+      const line='----StintForm'+Math.random().toString(36).slice(2)+Date.now().toString(36);
+      const quoted=name=>name.replace(/\r\n?|\n/g,'%0D%0A').replace(/"/g,'%22');
+      submitted={url:url.href,mime:'multipart/form-data; boundary='+line,body:list.map(([name,value])=>
+        `--${line}\r\nContent-Disposition: form-data; name="${quoted(name)}"\r\n\r\n${value}\r\n`).join('')+`--${line}--\r\n`};
+    } else submitted={url:url.href,mime:'application/x-www-form-urlencoded',body:new URLSearchParams(list).toString()};
+  }
+  function request(form,submitter) {
+    if(!form.isConnected) return;
+    if(!form.hasAttribute('novalidate')&&!submitter?.hasAttribute('formnovalidate')) {
+      const el=missing(form);
+      if(el) {
+        el.dispatchEvent(new Event('invalid',{cancelable:true}));
+        submitted={missing:JSON.stringify(el.getAttribute('name')||el.id||el.localName)};
+        return;
+      }
+    }
+    if(form.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter}))) send(form,submitter);
+  }
+  const only=form=>{if(form.localName!=='form') throw new TypeError('Illegal invocation'); return form};
+  define(HTMLElement.prototype,'submit',function submit(){if(only(this).isConnected) send(this,null)});
+  define(HTMLElement.prototype,'requestSubmit',function requestSubmit(submitter=null){
+    if(submitter&&(!submits(submitter)||formOf(submitter)!==this)) throw new TypeError('Not a submit button of this form');
+    request(only(this),submitter);
+  });
+  // A click with what a browser does after it.
+  function press(el,props={}) {
+    const control=el.closest('button,input,select,textarea');
+    if(control&&off(control)) return;
+    const tick=ticks(el), before=tick&&(kind(el)==='radio'?group(el).filter(other=>other.checked):el.checked);
+    const mark=(on,was)=>{
+      if(kind(el)!=='radio') el.checked=on;
+      else for(const other of group(el)) other.checked=on?other===el:was.includes(other);
+    };
+    if(tick) mark(kind(el)==='radio'||!before);
+    if(!el.dispatchEvent(new MouseEvent('click',{...props,bubbles:true,cancelable:true,composed:true}))) {
+      if(tick) kind(el)==='radio'?mark(false,before):mark(before);
+      return;
+    }
+    if(tick) {
+      if(kind(el)!=='radio'||!before.includes(el)) { emit(el,'input'); emit(el,'change'); }
+      return;
+    }
+    if(control) {
+      const form=submits(control)&&formOf(control);
+      if(form) request(form,control);
+      return;
+    }
+    const label=!el.closest('a[href]')&&el.closest('label');
+    if(!label) return;
+    const id=label.getAttribute('for');
+    const target=id===null?label.querySelector('input,select,textarea,button'):document.getElementById(id);
+    if(target) { target.focus?.(); press(target); }
+  }
+  define(HTMLElement.prototype,'click',function click(){press(this)});
+  // Enter in a field presses the form's button.
+  function enter(el) {
+    if(el.localName==='button'||submits(el)) return press(el);
+    const form=el.localName==='input'&&formOf(el);
+    if(!form) return;
+    const all=fields(form), button=all.find(submits);
+    if(button) press(button);
+    else if(all.filter(other=>other.localName==='input'&&!ticks(other)&&!['hidden','button','reset','file','range','color'].includes(kind(other))).length===1) request(form,null);
+  }
+  define(globalThis,'__stintType',(el,text)=>{
+    el.focus?.();
+    // WebDriver's own codes for Return and Enter.
+    const parts=el.localName==='textarea'?[text.replace(/[\uE006\uE007]/g,'\n')]:text.split(/[\n\uE006\uE007]/);
+    parts.forEach((part,i)=>{
+      if(part){ el.value=(el.value||'')+part; emit(el,'input',{data:part}); }
+      if(i<parts.length-1 && emit(el,'keydown',{key:'Enter',code:'Enter'})) { emit(el,'change'); enter(el); }
+    });
+  });
+  // What is selected in a field, which typing replaces.
+  const picked=new WeakMap();
+  const isField=el=>el.localName==='input'||el.localName==='textarea';
+  const range=el=>{
+    const length=el.value.length, [from,to]=picked.get(el)??[length,length];
+    return [Math.min(from,length),Math.min(to,length)];
+  };
+  define(HTMLElement.prototype,'select',function select(){
+    if(!isField(this)) throw new TypeError('Illegal invocation');
+    picked.set(this,[0,this.value.length]);
+    emit(this,'select');
+  });
+  define(HTMLElement.prototype,'setSelectionRange',function setSelectionRange(from,to){
+    if(!isField(this)) throw new TypeError('Illegal invocation');
+    const end=Math.max(0,to>>>0);
+    picked.set(this,[Math.min(from>>>0,end),end]);
+  });
+  for(const [i,key] of ['selectionStart','selectionEnd'].entries())
+    Object.defineProperty(HTMLElement.prototype,key,{configurable:true,
+      get(){return isField(this)?range(this)[i]:undefined},
+      set(at){if(isField(this)){const now=range(this);now[i]=at>>>0;if(now[0]>now[1])now[1-i]=now[i];picked.set(this,now)}}});
   define(globalThis,'__stintInput',p=>{
     if(p.type?.startsWith('mouse')){
       const el=document.elementFromPoint(p.x,p.y);
@@ -280,7 +428,7 @@
       if(p.type==='mousePressed'){pressed=el; if(emit(el,'mousedown',props)) el.focus?.();}
       else if(p.type==='mouseReleased'){
         emit(el,'mouseup',props);
-        if(pressed===el && !el.hasAttribute('disabled')) el.dispatchEvent(new MouseEvent('click',{...props,bubbles:true,cancelable:true}));
+        if(pressed===el) press(el,props);
         pressed=null;
       }else emit(el,'mousemove',props);
       return;
@@ -289,12 +437,20 @@
     if(!el)return;
     if(p.type==='keyUp'){emit(el,'keyup',{key:p.key,code:p.code});return}
     if(p.key && !emit(el,'keydown',{key:p.key,code:p.code}))return;
+    if(p.key==='Enter'&&el.localName==='button') return enter(el);
     if(!['input','textarea'].includes(el.localName)||el.hasAttribute('readonly')||el.hasAttribute('disabled'))return;
-    if(p.key==='Enter'){emit(el,'change');return}
-    if(!p.text && p.key!=='Backspace')return;
+    if(p.key==='Enter'&&el.localName!=='textarea'){emit(el,'change');enter(el);return}
+    if(p.key==='Enter') p.text='\n';
+    const erases=p.key==='Backspace'||p.key==='Delete';
+    if(!p.text && !erases)return;
     if(!emit(el,'beforeinput',{data:p.text}))return;
-    const old=el.value??el.getAttribute('value')??'';
-    el.value=p.key==='Backspace'?old.slice(0,-1):old+p.text;
+    const old=el.value;
+    let [from,to]=range(el);
+    if(erases && from===to) p.key==='Backspace'?from=Math.max(0,from-1):to++;
+    const text=erases?'':p.text;
+    el.value=old.slice(0,from)+text+old.slice(to);
+    if(from+text.length===el.value.length) picked.delete(el);
+    else picked.set(el,[from+text.length,from+text.length]);
     emit(el,'input',{data:p.text});
   });
 })();

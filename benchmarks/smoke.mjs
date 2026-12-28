@@ -17,7 +17,19 @@ import { chromium } from 'playwright-core';
 import puppeteer from 'puppeteer-core';
 
 const bin = resolve(process.env.STINT || 'target/debug/stint');
-const site = createServer((req, res) => {
+const site = createServer(async (req, res) => {
+  if (req.url === '/login') {
+    let body = '';
+    for await (const part of req) body += part;
+    if (body === 'user=tea-fan&password=demo') res.setHeader('Set-Cookie', 'session=demo; HttpOnly');
+    if (req.method === 'POST') { res.writeHead(302, {Location: '/account'}); return res.end(); }
+    res.setHeader('Content-Type', 'text/html');
+    return res.end('<title>Sign in</title><form method="post"><input name="user" required><input name="password" type="password"><button>Go</button></form>');
+  }
+  if (req.url === '/account') {
+    res.setHeader('Content-Type', 'text/html');
+    return res.end(`<title>${req.headers.cookie === 'session=demo' ? 'Account' : 'Signed out'}</title>`);
+  }
   if (req.url === '/value.js') {
     res.setHeader('Content-Type', 'text/javascript');
     res.end('export const value = 42');
@@ -82,6 +94,14 @@ try {
       assert.equal(await peer.evaluate(()=>sessionStorage.getItem('tab')),null);
       await peer.close();
       assert.equal(await page.evaluate(()=>sessionStorage.tab),'first');
+      await page.goto(url+'login',{timeout:5000});
+      for (const [field,value] of [['user','tea-fan'],['password','demo']]) {
+        if (name==='playwright') await page.fill(`[name=${field}]`,value,{timeout:2000});
+        else await page.type(`[name=${field}]`,value);
+      }
+      if (name==='playwright') { await page.click('button',{timeout:2000}); await page.waitForURL('**/account',{timeout:5000}); }
+      else await Promise.all([page.waitForNavigation({timeout:5000}),page.click('button')]);
+      assert.equal(await page.title(),'Account');
       await page.close();
       console.log(name,'passed');
     } catch(err) {
@@ -139,6 +159,10 @@ try {
     await driver.findElement(selenium.By.css('input')).sendKeys('Selenium');
     await driver.findElement(selenium.By.css('button')).click();
     assert.equal(await driver.getTitle(),'Selenium');
+    await driver.get(url+'login');
+    await driver.findElement(selenium.By.css('[name=user]')).sendKeys('tea-fan');
+    await driver.findElement(selenium.By.css('[name=password]')).sendKeys('demo',selenium.Key.RETURN);
+    assert.equal(await driver.getTitle(),'Account');
     console.log('Selenium passed');
   } finally { await driver.quit(); }
   const response=await fetch((await apiURL)+'/fetch',{method:'POST',body:JSON.stringify({url,format:'text'})});

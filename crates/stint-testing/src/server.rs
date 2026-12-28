@@ -35,6 +35,9 @@ pub enum Route {
     /// Answer with `Set-Cookie: cookie` and the request headers as
     /// [`Route::EchoHeaders`] reports them.
     SetCookie { cookie: String },
+    /// Answer with the request: its method and path, its headers sorted, an
+    /// empty line, and its body.
+    EchoRequest,
     /// Wait, then answer 200 with an empty body.
     Delay { milliseconds: u64 },
     /// The file at the request's path under `root`, typed by its
@@ -145,8 +148,10 @@ impl FixtureServer {
 }
 
 struct Request {
+    method: String,
     path: String,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 /// Read one request head. `Ok(None)` when the client closed the connection.
@@ -157,16 +162,32 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
             let mut lines = head.split("\r\n");
-            let path = lines
-                .next()
-                .and_then(|line| line.split(' ').nth(1))
-                .unwrap_or_default()
-                .to_owned();
-            let headers = lines
+            let mut first = lines.next().unwrap_or_default().split(' ');
+            let method = first.next().unwrap_or_default().to_owned();
+            let path = first.next().unwrap_or_default().to_owned();
+            let headers: Vec<(String, String)> = lines
                 .filter_map(|line| line.split_once(':'))
                 .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
                 .collect();
-            return Ok(Some(Request { path, headers }));
+            let length = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .and_then(|(_, value)| value.parse().ok())
+                .unwrap_or(0);
+            let mut body = buffer.split_off(end + 4);
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            return Ok(Some(Request {
+                method,
+                path,
+                headers,
+                body,
+            }));
         }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
@@ -249,6 +270,28 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                     ),
                     ("cache-control".to_owned(), "no-store".to_owned()),
                 ];
+                write(&mut stream, 200, &headers, body.as_bytes(), false)
+                    .await
+                    .is_ok()
+            }
+            Route::EchoRequest => {
+                let mut lines: Vec<_> = request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}:{value}"))
+                    .collect();
+                lines.sort();
+                let body = format!(
+                    "{} {}\n{}\n\n{}",
+                    request.method,
+                    request.path,
+                    lines.join("\n"),
+                    String::from_utf8_lossy(&request.body)
+                );
+                let headers = [(
+                    "content-type".to_owned(),
+                    "text/plain; charset=utf-8".to_owned(),
+                )];
                 write(&mut stream, 200, &headers, body.as_bytes(), false)
                     .await
                     .is_ok()

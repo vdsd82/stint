@@ -586,7 +586,7 @@ for assam, and write a Python client for the API it uses."
 | `navigate` | `url` | Opens a page in the session's tab |
 | `fetch` | `url`, `format`, `selector` | Opens a page and extracts from it |
 | `read` | `format`, `selector` | Extracts from the open page |
-| `click` | `selector` | Clicks the first match |
+| `click` | `selector` | Clicks the first match. If that sends a form, opens the page it leads to |
 | `fill` | `selector`, `value` | Sets a field |
 | `evaluate` | `script` | Runs JavaScript and returns its result |
 | `screenshot` | `settle` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
@@ -852,6 +852,59 @@ stint fetch http://127.0.0.1:3001/account
 Sign in
 ```
 
+### With the login form
+
+A live session fills in the form and sends it, as you would. Over MCP:
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"navigate","arguments":{"url":"http://127.0.0.1:3001/login"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fill","arguments":{"selector":"[name=user]","value":"tea-fan"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fill","arguments":{"selector":"[name=password]","value":"demo-password"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"click","arguments":{"selector":"button"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read","arguments":{"format":"text"}}}
+```
+
+Save it as `login.jsonl` and run `stint mcp < login.jsonl`. The fifth
+answer names the page that opened, `http://127.0.0.1:3001/account`, and the
+sixth holds `Hello tea-fan` and `1 orders`. Read the page to know whether a
+login worked: many sites answer a wrong password with status 200.
+
+With Playwright, and `stint cdp --port 9333` running:
+
+```js
+// form.mjs
+import {chromium} from 'playwright-core';
+
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
+const page = await (await browser.newContext()).newPage();
+await page.goto('http://127.0.0.1:3001/login');
+await page.fill('[name=user]', 'tea-fan');
+await page.fill('[name=password]', process.env.DEMO_PASSWORD);
+await page.click('button');
+await page.waitForURL('**/account');
+console.log(await page.title());
+await browser.close();
+```
+
+```sh
+DEMO_PASSWORD=demo-password node form.mjs
+```
+
+It prints `Account`. In Puppeteer, use `page.type` for the fields and wait
+with `page.waitForNavigation()`. In Selenium, with `stint serve` running,
+use `sendKeys` and click the button, or send `Key.RETURN` in the last field.
+
+Three things to know:
+
+- A field that is `required`, or holds a malformed email address, stops the
+  form as it does in a browser. MCP's `click` then names the field.
+- A form that leads to another site is sent only when you click or press
+  Enter, not when a script sends it. Stint never sends a form from an
+  `https` page to an `http` address.
+- `stint fetch`, `query` and `eval` never send forms, so opening a page
+  cannot submit anything.
+
 ### With a token
 
 ```sh
@@ -914,9 +967,12 @@ It prints `Account` and `Sign in`.
 
 ### What does not work yet
 
-- Filling in a login form and clicking its button. Stint does not submit
-  forms, and pages cannot send `POST`. Sign in with curl or your browser
-  and pass the cookie on, as above.
+- Login pages that send the password with `fetch` or `XMLHttpRequest`
+  instead of a form. Pages' own requests can only be `GET`. Sign in with
+  your browser and pass the cookie on, as above.
+- Logins that go on by clicking a link or by a script changing `location`.
+  Navigate to the address yourself.
+- Uploading files in a form.
 - `document.cookie` is always empty to scripts, though cookies are kept
   and sent.
 - Playwright's `addCookies`, `cookies`, `storageState` and
@@ -969,7 +1025,8 @@ cargo run --release -p stint-core --example read
 
 - Pages can make same-origin `GET` requests, with headers of their own.
   Sites that load data with `POST` or from another domain will look
-  incomplete. Check with `--console`.
+  incomplete. Check with `--console`. Forms are the exception: a live
+  session can [send them](#with-the-login-form).
 - Some sites, search engines among them, answer an unknown browser with a
   check page that has no text. Stint does not try to get past those.
 - A WebSocket a page opens never connects, so prices or messages that

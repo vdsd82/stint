@@ -710,15 +710,16 @@ pub fn call<'s>(
 }
 
 /// Call a listener and hold on to an exception instead of letting it loose.
+/// Whether it returned `false`, which is how an `on*` handler says no.
 pub fn call_listener<'s>(
     scope: &mut PinScope<'s, '_>,
     function: &Global<v8::Function>,
     this: Local<'s, Value>,
     args: &[Local<'s, Value>],
-) -> Result<(), JsError> {
+) -> Result<bool, JsError> {
     v8::tc_scope!(let tc, scope);
     match call(tc, function, this, args) {
-        Some(_) => Ok(()),
+        Some(value) => Ok(value.is_false()),
         None => Err(stint_js::caught!(tc)),
     }
 }

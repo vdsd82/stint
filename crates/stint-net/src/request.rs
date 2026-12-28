@@ -5,7 +5,20 @@ use url::Url;
 use crate::destination::Destination;
 use crate::identity::Identity;
 
-/// A GET, described the way a page causes it.
+/// What a form sends. It may hold a password, so it never prints.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Body {
+    pub(crate) mime: String,
+    pub(crate) data: String,
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Body({}, {} bytes)", self.mime, self.data.len())
+    }
+}
+
+/// A GET, or a POST when it has a body, described the way a page causes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     url: String,
@@ -14,6 +27,7 @@ pub struct Request {
     referrer: Option<String>,
     /// Headers the caller insists on.
     headers: Vec<(String, String)>,
+    body: Option<Body>,
 }
 
 impl Request {
@@ -23,7 +37,25 @@ impl Request {
             destination,
             referrer: None,
             headers: Vec::new(),
+            body: None,
         }
+    }
+
+    /// Send `data` with POST, as a submitted form is.
+    pub fn with_form(mut self, mime: impl Into<String>, data: impl Into<String>) -> Self {
+        self.body = Some(Body {
+            mime: mime.into(),
+            data: data.into(),
+        });
+        self
+    }
+
+    pub fn is_post(&self) -> bool {
+        self.body.is_some()
+    }
+
+    pub(crate) fn body(&self) -> Option<&Body> {
+        self.body.as_ref()
     }
 
     /// The request was caused by the page or script at `referrer`.
@@ -60,7 +92,7 @@ impl Request {
         // than anything we could write for it.
         let keeps_profile_accept =
             self.destination == Destination::Document && !identity.is_honest();
-        let mut headers = Vec::with_capacity(5);
+        let mut headers = Vec::with_capacity(7);
         if !keeps_profile_accept {
             headers.push(("accept", self.destination.accept().to_owned()));
         }
@@ -69,6 +101,13 @@ impl Request {
         headers.push(("sec-fetch-site", fetch_site(self.referrer(), &self.url)));
         if let Some(referer) = referer_for(self.referrer(), &self.url) {
             headers.push(("referer", referer));
+        }
+        // Sites check where a form came from before they act on it.
+        if let Some(body) = &self.body {
+            if let Some(from) = self.referrer().and_then(|from| Url::parse(from).ok()) {
+                headers.push(("origin", from.origin().ascii_serialization()));
+            }
+            headers.push(("content-type", body.mime.clone()));
         }
         headers
     }

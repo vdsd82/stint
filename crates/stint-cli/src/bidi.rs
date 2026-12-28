@@ -69,13 +69,14 @@ impl Session {
                 Ok(json!({"navigation":id,"url":tab.url}))
             }
             "script.evaluate" => {
-                let tab = self.tabs.get(key).ok_or("no such frame")?;
+                let tab = self.tabs.get_mut(key).ok_or("no such frame")?;
                 let source = p["expression"]
                     .as_str()
                     .ok_or("invalid argument")?
                     .to_owned();
                 let wait = p["awaitPromise"] == true;
                 let result = tab.run(move |page| page.evaluate(&source, wait, true))?;
+                tab.follow(false)?;
                 let value = match result {
                     Ok(JsValue::String(text)) => {
                         typed(&serde_json::from_str(&text).map_err(|_| "invalid argument")?)

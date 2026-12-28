@@ -2,8 +2,8 @@
 //! No server threads or listeners exist in the normal fetch command.
 mod dom;
 mod runtime;
-use crate::tab::Shared;
 use crate::tab::Tab;
+use crate::tab::{Shared, Submitted};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::{
@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use stint_js::JsValue;
+use stint_net::{Destination, Request};
 use tungstenite::{Message, WebSocket};
 
 type Error = Box<dyn std::error::Error>;
@@ -237,7 +238,32 @@ impl Target {
         )
     }
     fn navigate(&mut self, s: &mut Socket, session: &Value, url: &str) -> Result<Value, Error> {
-        if let Err(e) = self.tab.load(url) {
+        self.open(s, session, Request::new(url, Destination::Document))
+    }
+    fn visited(&mut self, typed: &str, how: &str) {
+        self.history.truncate(self.current + 1);
+        self.history.push(json!({"id":self.loader+1,"url":self.tab.url,"userTypedURL":typed,"title":"","transitionType":how}));
+        self.current += 1;
+    }
+    /// Open what the page has submitted, and say on its console why not.
+    fn follow(&mut self, s: &mut Socket, session: &Value, by_hand: bool) -> Result<(), Error> {
+        match self.tab.submitted(by_hand) {
+            Ok(Submitted::Form(request)) => {
+                if self.open(s, session, request)?.get("errorText").is_none() {
+                    self.visited(&self.tab.url.clone(), "form_submit");
+                }
+            }
+            // The page has been told, as in a browser.
+            Ok(Submitted::Nothing | Submitted::Missing(_)) => {}
+            Err(why) => {
+                let _ = crate::query::evaluate(&self.tab, format!("console.error({})", json!(why)));
+            }
+        }
+        Ok(())
+    }
+    fn open(&mut self, s: &mut Socket, session: &Value, request: Request) -> Result<Value, Error> {
+        let method = if request.is_post() { "POST" } else { "GET" };
+        if let Err(e) = self.tab.open(request) {
             return Ok(json!({"frameId":self.id,"errorText":e}));
         }
         self.nodes.clear();
@@ -273,7 +299,7 @@ impl Target {
             s,
             session,
             "Network.requestWillBeSent",
-            json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"wallTime":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),"type":"Document","documentURL":url,"request":{"url":url,"method":"GET","headers":{},"initialPriority":"VeryHigh","referrerPolicy":"no-referrer"},"initiator":{"type":"other"}}),
+            json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"wallTime":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),"type":"Document","documentURL":url,"request":{"url":url,"method":method,"headers":{},"initialPriority":"VeryHigh","referrerPolicy":"no-referrer"},"initiator":{"type":"other"}}),
         )?;
         event(
             s,
@@ -646,9 +672,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                         let url = p["url"].as_str().unwrap_or(&t.tab.url).to_string();
                         let result=t.navigate(s, session, &url)?;
                         if method=="Page.navigate" && result.get("errorText").is_none(){
-                            t.history.truncate(t.current+1);
-                            t.history.push(json!({"id":t.loader+1,"url":t.tab.url,"userTypedURL":url,"title":"","transitionType":"typed"}));
-                            t.current+=1;
+                            t.visited(&url, "typed");
                         }
                         result
                     }
@@ -680,7 +704,15 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                             json!({"identifier":t.serial.to_string()})
                         }
                     }
-                    "Runtime.evaluate" | "Runtime.callFunctionOn" => t.evaluate(p)?,
+                    "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                        // The script's answer comes from the page it ran in,
+                        // before a form it sent replaces that page.
+                        let result = t.evaluate(p)?;
+                        t.emit_bindings(s, session)?;
+                        send_to(s, session, json!({"id":id,"result":result}))?;
+                        t.follow(s, session, false)?;
+                        continue;
+                    }
                     "Page.removeScriptToEvaluateOnNewDocument" => {
                         if let Some(n) = p["identifier"].as_str().and_then(|id| id.parse().ok()).filter(|n|*n!=0) {
                             t.tab.scripts.remove(&n);
@@ -706,6 +738,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                             )?;
                             continue;
                         }
+                        t.follow(s, session, true)?;
                         json!({})
                     }
                     "Page.getLayoutMetrics" => {

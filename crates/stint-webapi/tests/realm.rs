@@ -277,6 +277,22 @@ fn selects_know_their_options_and_dialogs_open() {
 }
 
 #[test]
+fn a_handler_that_returns_false_prevents_what_the_event_would_do() {
+    let mut page = Page::new("https://example.com/");
+    assert_eq!(
+        page.string(
+            "(() => { const send = (type, set) => { const el = document.createElement('form'); set(el); \
+             return el.dispatchEvent(new Event(type, {cancelable: true})); }; \
+             return [send('submit', el => { el.onsubmit = () => false; }), \
+             send('submit', el => { el.setAttribute('onsubmit', 'return false'); }), \
+             send('submit', el => { el.onsubmit = () => 0; }), \
+             send('submit', el => { el.addEventListener('submit', () => false); })].join(' '); })()"
+        ),
+        "false false true true"
+    );
+}
+
+#[test]
 fn shadow_roots_take_markup_and_input_events_are_ui_events() {
     let mut page = Page::new("https://example.com/");
     assert_eq!(
