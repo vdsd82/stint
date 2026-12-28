@@ -463,11 +463,11 @@ fn main() {
 <section id="limits"><h2>Browser support and limits</h2>
 <p>Stint loads the heavier bindings only when a script uses them. These features run in Stint’s native engine.</p>
 <h3>Rendering and motion</h3>
-<p>Controlled tabs resolve mixed grid tracks, flex growth, media queries, CSS variables, box sizing and simple <code>calc()</code> expressions. Full CSS remains incomplete. See <a href="#images">snapshot options</a> for complex layouts.</p>
-<p>Canvas 2D draws paths, curves, gradients and text, applies transforms, and exports PNGs. WebGL is unavailable. Animations interpolate compatible keyframes and support pause, seeking and cancellation.</p>
+<p>Controlled tabs resolve grid spans, minmax tracks, flex wrapping and alignment, media queries, CSS variables, box sizing and nested CSS math. Full CSS remains incomplete. See <a href="#images">snapshot options</a> for complex layouts.</p>
+<p>Canvas 2D draws paths, curves, gradients and text, applies transforms, and exports PNGs. Software WebGL supports scissored clears, pixel readback and flat-color triangles with a position attribute. General GLSL, textures, depth testing and WebGL 2 remain unsupported. Animations interpolate compatible keyframes and support pause, seeking and cancellation.</p>
 <h3>Storage and crypto</h3>
-<p>IndexedDB stays in memory by default. Set <code>STINT_IDB_DIR</code> to a private directory for persistence between runs. A snapshot holds up to 32 MiB per origin. Cursors and compound keys are unavailable.</p>
-<p>Web Crypto supports SHA digests, HMAC and AES-GCM with raw secret keys. Asymmetric cryptography and key derivation are unavailable.</p>
+<p>IndexedDB stays in memory by default. Set <code>STINT_IDB_DIR</code> to a private directory for persistence between runs. A snapshot holds up to 32 MiB per origin. Stores support compound, binary and date keys, multi-entry indexes and forward or reverse cursors with updates and deletes.</p>
+<p>Web Crypto supports SHA digests, HMAC and AES-GCM with raw secret keys. BoringSSL supports ECDSA, Ed25519, RSA-PSS and RSASSA-PKCS1-v1_5 signatures, ECDH and X25519 agreement, and PKCS#8 and SPKI keys. RSA-OAEP and JWK remain unsupported.</p>
 <h3>Requests and interaction</h3>
 <ul><li>Fetch streams binary chunks. Fetch and XHR check each redirect. Synchronous XHR runs within the load and script deadlines.</li>
 <li>WebSockets support text and binary messages across origins. They send the page origin and omit cookies. The direct transport is disabled with explicit proxy URLs, rate limits or robots enforcement.</li>
