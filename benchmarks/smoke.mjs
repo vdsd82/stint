@@ -165,6 +165,69 @@ try {
     assert.equal(await driver.getTitle(),'Account');
     console.log('Selenium passed');
   } finally { await driver.quit(); }
+  {
+    const base=(await apiURL)+'/v1/';
+    async function post(route,body,status=200){
+      const response=await fetch(base+route,{method:'POST',body:JSON.stringify(body)});
+      const value=await response.json();
+      assert.equal(response.status,status,JSON.stringify(value).slice(0,300));
+      return value;
+    }
+    const health=await (await fetch(base+'health')).json();
+    assert.ok(health.formats.includes('jsonld'));
+    const {data}=await post('scrape',{url,formats:['markdown','html','links','tables','metadata','snapshot','headings','map','article','images','jsonld']});
+    assert.match(data.markdown,/# Answer 42/);
+    assert.equal(data.headings[0].text,'Answer 42');
+    assert.equal(data.snapshot.nodes[0].role,'heading');
+    assert.deepEqual(data.tables,[[['test']]]);
+    assert.equal(data.metadata.title,'Local test');
+    assert.deepEqual(data.map,[url+'a']);
+    assert.match(data.article.text,/Answer 42/);
+    assert.deepEqual(data.images,[]);
+    assert.deepEqual(data.jsonld,[]);
+    const fields={title:{selector:'h1'},href:{selector:'a',attribute:'href'},missing:{selector:'figure'},rows:{selector:'td',all:true}};
+    const extracted=await post('extract',{url,fields});
+    assert.deepEqual(extracted.data.fields,{title:'Answer 42',href:'/a',missing:null,rows:['test']});
+    const rows=await post('extract',{url,rows:'tr',fields:{value:{selector:'td'}}});
+    assert.deepEqual(rows.data.fields,[{value:'test'}]);
+    const batch=await post('batch/scrape',{urls:[url,'file:///invalid',url+'login'],formats:['metadata']});
+    assert.equal(batch.results[0].data.metadata.title,'Local test');
+    assert.ok(batch.results[1].error);
+    assert.equal(batch.results[2].data.metadata.title,'Sign in');
+    const {session}=await post('sessions',{});
+    await post('scrape',{url,session,formats:['text']});
+    const next=await post('scrape',{session,formats:['metadata'],previous:{metadata:data.metadata},actions:[
+      {name:'fill',arguments:{selector:'#name',value:'Red'}},
+      {name:'click',arguments:{selector:'#btn'}},
+      {name:'wait_for',arguments:{selector:'h1',text:'Answer',timeout:100}},
+    ]});
+    assert.equal(next.data.metadata.title,'Red');
+    assert.deepEqual(next.changed,['metadata']);
+    const stable=await post('scrape',{session,formats:['metadata'],previous:next.data});
+    assert.deepEqual(stable.changed,[]);
+    assert.equal((await fetch(base+'sessions/'+session,{method:'DELETE'})).status,204);
+    await post('scrape',{session},400);
+    await post('scrape',{url,formats:['unknown']},400);
+    await post('scrape',{url,actions:[{name:'evaluate'}]},400);
+    await post('batch/scrape',{urls:Array(21).fill(url)},400);
+    await post('content',{url,viewport:[0,10]},400);
+    for(const [route,format,signature] of [['screenshot','png','PNG'],['pdf','pdf','%PDF']]){
+      const page=await post(route,{url,viewport:[640,480]});
+      assert.ok(Buffer.from(page.data[format],'base64').subarray(0,8).includes(signature));
+    }
+    const html='<title>Shop</title><article><h1>Tea</h1><p>Oolong</p></article>'+
+      '<script>document.title="Executed"</script><script type="application/ld+json">'+
+      '{"@graph":[{"@type":"Product","name":"Oolong"}]}</script>';
+    const parsed=await post('parse',{html,formats:['text','markdown','article','metadata','products','jsonld'],fields:{tea:{selector:'p'}}});
+    assert.equal(parsed.data.metadata.title,'Shop');
+    assert.equal(parsed.data.fields.tea,'Oolong');
+    assert.equal(parsed.data.products[0].name,'Oolong');
+    assert.match(parsed.data.markdown,/# Tea/);
+    assert.match(parsed.data.text,/Oolong/);
+    assert.equal(parsed.data.article.title,'Tea');
+    await post('parse',{url,html},400);
+    console.log('Versioned API passed');
+  }
   const response=await fetch((await apiURL)+'/fetch',{method:'POST',body:JSON.stringify({url,format:'text'})});
   assert.match((await response.json()).content,/Answer 42/);
   const rejected=await fetch((await apiURL)+'/fetch',{method:'POST',headers:{Origin:'https://example.org'},body:'{}'});

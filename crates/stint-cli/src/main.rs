@@ -17,6 +17,7 @@ mod paint;
 mod query;
 mod render;
 mod sdk;
+mod service;
 mod snapshot;
 mod tab;
 mod webdriver;

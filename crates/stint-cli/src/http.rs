@@ -22,6 +22,7 @@ pub fn serve(port: u16) -> ExitCode {
     let mut server = Server {
         io: runtime.handle().clone(),
         drivers: HashMap::new(),
+        pages: HashMap::new(),
         sessions: HashMap::new(),
     };
     eprintln!(
@@ -66,6 +67,7 @@ struct Server {
     io: tokio::runtime::Handle,
     drivers: HashMap<String, webdriver::Driver>,
     sessions: HashMap<String, Tab>,
+    pages: HashMap<String, Tab>,
 }
 impl Server {
     fn handle(&mut self, stream: &mut TcpStream) -> io::Result<()> {
@@ -125,6 +127,11 @@ impl Server {
         };
         let path = req.path.unwrap_or("");
         let method = req.method.unwrap_or("");
+        if let Some(route) = path.strip_prefix("/v1/") {
+            let (status, value) =
+                crate::service::dispatch(&self.io, &mut self.pages, method, route, data);
+            return send(stream, status, value, None);
+        }
         if path == "/mcp" {
             let key = header("mcp-session-id").unwrap_or("");
             if method == "DELETE" {

@@ -729,6 +729,124 @@ curl -d '{"url":"http://127.0.0.1:3000/","selector":"#teas li"}' http://127.0.0.
 `content` is a string. For selectors, links, metadata and tables it holds
 JSON, so parse it once more.
 
+### Versioned local HTTP API
+
+Start `stint serve --port 4444` and the local tea shop from section 1.
+Use the loopback address exactly as shown. Keep the service private to your
+machine. It has no user authentication or tenant isolation. Requests with
+a browser Origin header are rejected. The existing `/fetch`, WebDriver
+and MCP endpoints continue to work.
+
+```sh
+base=http://127.0.0.1:4444/v1
+curl -s "$base/health"
+curl -s "$base/scrape" --json '{
+  "url":"http://127.0.0.1:3000/",
+  "formats":["markdown","links","metadata","tables","headings","snapshot"],
+  "fields":{"teas":{"selector":"#teas li","all":true}}
+}'
+```
+
+`status` is the HTTP status of the loaded document. `url` is its loaded
+address. `data` contains one value per requested format and, if requested,
+a `fields` object or array. JSON results are already decoded. A successful
+API call can still describe a page with a 404 status. Invalid requests
+return an error object. The server handles one request at a time.
+
+| Method and path under `/v1` | Result |
+|---|---|
+| GET `/health` | Stint version, formats and batch limit |
+| POST `/scrape` | Multiple formats from one rendered page. Defaults to Markdown when fields and formats are absent |
+| POST `/extract` | Named CSS fields, optionally repeated for each row |
+| POST `/batch/scrape` | Ordered results for 1–20 explicit URLs, one isolated tab per item |
+| POST `/parse` | Static extraction from an HTML string, without executing its scripts |
+| POST `/content`, `/markdown`, `/links` | Rendered HTML, Markdown or links |
+| POST `/map` | Unique same-origin HTTP(S) links on this page, with fragments removed. No recursive requests |
+| POST `/screenshot`, `/pdf` | Base64 PNG or PDF in the JSON response |
+| POST `/sessions` | A new tab and session ID |
+| DELETE `/sessions/{id}` | Close a tab and release its state |
+
+Use `formats` on the general routes. Shortcuts such as `/content` already
+choose a format. The available keys are `text`, `html`, `markdown`, `links`,
+`metadata`, `tables`, `snapshot`, `images`, `headings`, `article`, `jsonld`,
+`products`, `map`, `png`, `jpeg` and `pdf`. Article extraction prefers
+`article`, then `main`, then the body, removing common navigation and hidden
+elements. Products come from explicit JSON-LD Product records, including
+arrays and graphs. Invalid JSON-LD blocks are skipped. These are deterministic
+rules and cannot infer missing product details.
+
+#### Rows and supplied HTML
+
+```sh
+curl -s "$base/extract" --json '{
+  "url":"http://127.0.0.1:3000/",
+  "rows":"#teas li",
+  "fields":{"tea":{}},
+  "limit":10
+}'
+curl -s "$base/parse" --json '{
+  "html":"<article><h1>Tea</h1><p>Fresh stock</p></article>",
+  "formats":["article","text","markdown"],
+  "fields":{"heading":{"selector":"h1"}}
+}'
+```
+
+Each field reads text from its first match, or an attribute when supplied
+as `"attribute":"href"`. Set `all` to true for an array. Missing matches
+produce null or an empty array. An omitted selector uses the row itself.
+The default limit of 100 applies to rows, matches per field, images,
+headings, JSON-LD blocks, products and map entries. Use 1–1000. The
+snapshot format has its own 100-node cap. Static parsing accepts no URL,
+session, viewport, actions, timers, binary formats, map or snapshot.
+Relative links in supplied HTML may stay relative.
+
+#### Batch requests and comparisons
+
+```sh
+curl -s "$base/batch/scrape" --json '{
+  "urls":["http://127.0.0.1:3000/","http://127.0.0.1:3000/about"],
+  "formats":["metadata","headings"]
+}'
+curl -s "$base/scrape" --json '{
+  "url":"http://127.0.0.1:3000/about",
+  "formats":["headings"],
+  "previous":{"headings":[{"level":1,"text":"About"}]}
+}'
+```
+
+Batch processing is synchronous. Check each entry in `results` for `error`.
+Batches accept no actions, session or previous data. For single requests,
+pass a saved `data` object as `previous`. The response lists newly requested
+or changed top-level keys in `changed`. Unrequested keys are ignored.
+
+#### Keep a page open
+
+```sh
+session=$(curl -s "$base/sessions" --json '{}' | jq -r .session)
+curl -s "$base/scrape" --json "{
+  \"session\":\"$session\",\"url\":\"http://127.0.0.1:3000/\",
+  \"viewport\":[1280,720],\"settle\":100,\"formats\":[\"metadata\"]
+}"
+curl -s "$base/scrape" --json "$(jq -n --arg id "$session" '{
+  session:$id, formats:["metadata"], actions:[
+    {name:"fill",arguments:{selector:"#search",value:"Assam"}},
+    {name:"click",arguments:{selector:"#go"}},
+    {name:"wait_for",arguments:{selector:"#late",text:"Fresh stock",timeout:1500}}
+  ]}')"
+curl -X DELETE "$base/sessions/$session"
+```
+
+A session without a URL reuses its current page. Actions use the MCP
+arguments from section 8. They can submit forms. An error does not undo
+earlier actions. Close sessions explicitly. Up to 16 can remain open
+until the server exits. Keep IDs private. This service is intended for
+trusted local clients, with no remote access, proxy or hosted job queue.
+
+Each viewport dimension accepts 1–4096 pixels. The settle budget is 0–5000 ms.
+Requests allow 64 fields, 10 actions and a 2 MiB JSON body. Keep output
+below 16 MiB, including Base64 overhead. This size check happens after
+extraction and does not bound peak memory.
+
 ### MCP over HTTP
 
 Point a client that supports Streamable HTTP at

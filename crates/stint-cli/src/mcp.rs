@@ -124,7 +124,7 @@ fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
     }
 }
 
-fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
+pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
     let name = params["name"].as_str().unwrap_or("");
     let args = &params["arguments"];
     let required = |key: &str| {
