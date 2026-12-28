@@ -123,6 +123,11 @@
       };
     };
     for (const key of ['setAttribute','removeAttribute','toggleAttribute']) wrap(Element.prototype,key,attr);
+    // Reflected native setters bypass the JS setAttribute method.
+    for (const [key, name] of [['id','id'],['className','class'],['slot','slot']])
+      wrap(Element.prototype, key, el => attr(el, [name]), true);
+    for (const key of ['title','lang','dir','hidden','href','src','name'])
+      wrap(HTMLElement.prototype, key, el => attr(el, [key]), true);
     const children = node => {
       if (node.nodeType === 3 || node.nodeType === 8) {
         const oldValue = node.data;

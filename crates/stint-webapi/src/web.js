@@ -1,6 +1,6 @@
 // This closure owns the native request bridge. Page scripts can only queue
 // requests. The loader validates the URL again and owns all network I/O.
-((submit, storage, platform, retarget) => {
+((submit, storage, platform, retarget, templateContent) => {
   'use strict';
   function expose(name, value) {
     Object.defineProperty(globalThis, name, {value, configurable: true, writable: true});
@@ -234,6 +234,9 @@
   property('open', el => isDialog(el) || el.localName === 'details',
     el => el.hasAttribute('open'), (el, on) => { el.toggleAttribute('open', !!on); });
   property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
+  property('content', el => el.localName === 'template' || el.localName === 'meta',
+    el => el.localName === 'meta' ? el.getAttribute('content') ?? '' : templateContent(el),
+    (el, value) => { if (el.localName === 'meta') el.setAttribute('content', value); });
   const isForm = el => el.localName === 'form';
   const isControl = el => /^(button|fieldset|input|object|output|select|textarea)$/.test(el.localName);
   const formOf = el => {

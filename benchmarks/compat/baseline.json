@@ -1,6 +1,6 @@
 {
   "suite": "f678a36e0f0a0d11b57a883b93697cd9737660d9325887cc0704ce7d5cbea5d9",
-  "date": "2026-12-28T14:56:20.968Z",
+  "date": "2026-12-28T15:11:20.583Z",
   "rows": [
     {
       "name": "Title",
@@ -32,11 +32,11 @@
     },
     {
       "name": "Template content",
-      "pass": false
+      "pass": true
     },
     {
       "name": "HTML parsing",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Document fragments",
@@ -48,7 +48,7 @@
     },
     {
       "name": "Mutation records",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Input default",
@@ -88,11 +88,11 @@
     },
     {
       "name": "Anchor pathname",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Anchor fragment",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Repeated query keys",
@@ -100,7 +100,7 @@
     },
     {
       "name": "Push state",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Location protocol",
@@ -128,7 +128,7 @@
     },
     {
       "name": "CSS escaping",
-      "pass": false
+      "pass": true
     },
     {
       "name": "Shadow root",
@@ -136,7 +136,7 @@
     },
     {
       "name": "Range selection",
-      "pass": false
+      "pass": true
     }
   ]
 }

@@ -26,9 +26,16 @@ a GitHub Actions run and writes the summary even when the comparison fails.
 The [34 local checks](compat/cases.mjs) start with the same loopback HTML.
 Each Stint sample launches a new CLI process. Each optional Chrome reference
 uses a fresh page context and runs once per check. Expectations are explicit,
-independent of Chrome. The initial [baseline](compat/baseline.json) has 26
-passes. The eight remaining gaps involve templates, DOMParser, mutation
-records, anchor paths and fragments, pushState, CSS escaping and ranges.
+independent of Chrome. The [reviewed baseline](compat/baseline.json) now requires all 34 checks.
+The previous baseline passed 26. The eight additional passes cover template
+fragments, detached HTML parsing, reflected attribute mutation records,
+anchor paths and fragments, same-document history, CSS escaping and ranges.
+
+DOMParser currently handles text/html with a detached tree backed by the
+current arena. It does not provide an independent browsing context or XML.
+Ranges implement text boundaries and selection without layout or automatic
+boundary adjustment during DOM edits. History traversal runs synchronously.
+The observer instrumentation covers common reflected setters and DOM methods.
 This is a selected feature sample. It cannot predict the fraction of
 real websites that will work. The timings include process startup and are
 separate from the performance measurements below.

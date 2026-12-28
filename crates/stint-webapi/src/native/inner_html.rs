@@ -13,6 +13,8 @@ pub fn set_inner_html(cx: &mut Cx<'_, '_, '_>, this: NodeKey, html: String) -> R
     let parsed = fragment(cx, this, &html);
     let children = fragment_children(&parsed);
     cx.change(|document| {
+        // A template's markup is its contents, not its children.
+        let this = document.ensure_template_contents(this).unwrap_or(this);
         document.clear_children(this);
         for child in &children {
             if let Some(copy) = import_subtree(document, &parsed, *child) {

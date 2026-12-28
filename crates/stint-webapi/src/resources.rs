@@ -215,6 +215,66 @@ fn platform<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
     });
 }
 
+/// `HTMLTemplateElement.content`.
+fn template_content<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let element = interop::node_arg(scope, &args, 0)?;
+        let contents = interop::world_mut(scope)
+            .with_document_mut(|document| document.ensure_template_contents(element));
+        Ok(contents
+            .and_then(|key| interop::wrap_node(scope, key))
+            .map_or_else(|| interop::undefined(scope), Into::into))
+    });
+}
+
+/// Parse HTML without running loaders or connecting any imported nodes.
+fn parse_document<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let source = interop::string_arg(scope, &args, 0)?;
+        let parsed = stint_dom::parse_html(source.as_bytes()).document;
+        let root = interop::world_mut(scope).with_document_mut(|doc| {
+            let fragment = doc.create_document_fragment();
+            if let Some(html) = parsed.document_element()
+                && let Some(copy) = stint_dom::import_subtree(doc, &parsed, html)
+            {
+                doc.append_child(fragment, copy);
+            }
+            fragment
+        });
+        interop::wrap_node(scope, root)
+            .map(Into::into)
+            .ok_or_else(|| interop::throw(scope, "Cannot create detached document"))
+    });
+}
+
+/// History writes must stay within the original document's origin, even
+/// if a page replaces the JS URL constructor or location properties.
+fn history_url<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let text = interop::string_arg(scope, &args, 0)?;
+        let current = interop::world(scope).url.clone();
+        let Ok(base) = url::Url::parse(&current) else {
+            return Ok(interop::undefined(scope));
+        };
+        let Ok(next) = base.join(&text) else {
+            return Ok(interop::undefined(scope));
+        };
+        let allowed = if matches!(base.scheme(), "http" | "https") {
+            base.origin() == next.origin()
+                && base.username() == next.username()
+                && base.password() == next.password()
+        } else {
+            base[..url::Position::AfterQuery] == next[..url::Position::AfterQuery]
+        };
+        if !allowed {
+            return Ok(interop::undefined(scope));
+        }
+        let href = next.to_string();
+        interop::world_mut(scope).url.clone_from(&href);
+        Ok(interop::string(scope, &href))
+    });
+}
+
 fn bundled<'s>(
     scope: &mut PinScope<'s, '_>,
     js: &str,
@@ -257,6 +317,7 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
     let submit = v8::Function::new(scope, enqueue).unwrap();
     let platform = v8::Function::new(scope, platform).unwrap();
     let retarget = v8::Function::new(scope, crate::events::retarget).unwrap();
+    let content = v8::Function::new(scope, template_content).unwrap();
     factory
         .call(
             scope,
@@ -266,9 +327,26 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>) {
                 storage.cast(),
                 platform.cast(),
                 retarget.cast(),
+                content.cast(),
             ],
         )
         .expect("install web APIs");
+    {
+        let init = bundled(
+            scope,
+            include_str!("document.js"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/document.js.bin")),
+        );
+        let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+        let parse = v8::Function::new(scope, parse_document).unwrap();
+        let update = v8::Function::new(scope, history_url).unwrap();
+        init.call(
+            scope,
+            interop::undefined(scope),
+            &[parse.cast(), update.cast()],
+        )
+        .expect("install document APIs");
+    }
 }
 
 /// A number that changes whenever the document does.

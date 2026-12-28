@@ -11,7 +11,7 @@ fn cache_scripts() {
     if native {
         stint_js::platform::init(&stint_js::platform::headless_defaults());
     }
-    for name in ["observers.js", "web.js", "platform.js"] {
+    for name in ["observers.js", "web.js", "platform.js", "document.js"] {
         println!("cargo:rerun-if-changed=src/{name}");
         let data = if native {
             let isolate = &mut v8::Isolate::new(Default::default());

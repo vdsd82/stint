@@ -1,7 +1,7 @@
 //! HTML serialization and plain-text extraction.
 
 use crate::arena::NodeKey;
-use crate::document::{Document, Step};
+use crate::document::Document;
 use crate::node::NodeKind;
 
 /// Elements the HTML serializer never closes and never escapes text in.
@@ -77,18 +77,25 @@ pub fn to_marked_html(document: &Document) -> String {
 }
 
 /// `marks` counts the elements written so far, when they are numbered.
+/// A `<template>` is written with its contents between its tags.
 fn write_node(document: &Document, root: NodeKey, out: &mut String, marks: &mut Option<usize>) {
-    document.visit(root, |step| match step {
-        Step::Enter(key) => open_node(document, key, out, marks),
-        Step::Leave(key) => {
+    // A stack of its own, since templates may nest far deeper than ours.
+    let mut todo = vec![(root, false)];
+    while let Some((key, ending)) = todo.pop() {
+        if ending {
             if let Some(element) = document.element(key) {
                 out.push_str("</");
                 push_lowercase(&element.name.local, out);
                 out.push('>');
             }
-            true
+        } else if open_node(document, key, out, marks) {
+            todo.push((key, true));
+            let from = document.template_contents(key).unwrap_or(key);
+            let first = todo.len();
+            todo.extend(document.children(from).map(|child| (child, false)));
+            todo[first..].reverse();
         }
-    });
+    }
 }
 
 fn push_lowercase(name: &str, out: &mut String) {
@@ -195,7 +202,8 @@ fn open_node(
 /// Serialize the children of a node only, as `innerHTML` does.
 pub fn to_inner_html(document: &Document, root: NodeKey) -> String {
     let mut out = String::new();
-    for child in document.children(root) {
+    let from = document.template_contents(root).unwrap_or(root);
+    for child in document.children(from) {
         write_node(document, child, &mut out, &mut None);
     }
     out

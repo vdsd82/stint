@@ -99,6 +99,8 @@ pub struct Document {
     /// Incremented by every mutation; lets caches know they are stale.
     version: u64,
     document: NodeKey,
+    /// Each `<template>` that has contents, to the fragment holding them.
+    templates: std::collections::HashMap<NodeKey, NodeKey>,
 }
 
 impl Default for Document {
@@ -166,10 +168,55 @@ impl Document {
             strings: Arena::new(),
             instructions: Arena::new(),
             doctypes: Arena::new(),
+            templates: Default::default(),
             quirks_mode: QuirksMode::NoQuirks,
             version: 0,
             document,
         }
+    }
+
+    // --------------------------------------------------------------- templates
+
+    /// The fragment holding what is inside a `<template>`, if it has one.
+    /// Its nodes are not children of the element.
+    pub fn template_contents(&self, key: NodeKey) -> Option<NodeKey> {
+        self.templates.get(&key).copied()
+    }
+
+    /// A fragment's template host participates in insertion cycle checks
+    /// even though the fragment has no DOM parent.
+    pub fn would_cycle(&self, child: NodeKey, mut parent: NodeKey) -> bool {
+        if self.templates.is_empty() {
+            return self.contains_node(child, parent);
+        }
+        loop {
+            if child == parent {
+                return true;
+            }
+            if let Some(next) = self.parent(parent) {
+                parent = next;
+            } else if self.kind(parent) == Some(NodeKind::Fragment)
+                && let Some((host, _)) = self.templates.iter().find(|(_, root)| **root == parent)
+            {
+                parent = *host;
+            } else {
+                return false;
+            }
+        }
+    }
+
+    /// [`Document::template_contents`], made now if need be. `None` when
+    /// `key` is not an HTML `<template>`.
+    pub fn ensure_template_contents(&mut self, key: NodeKey) -> Option<NodeKey> {
+        if !self.element(key)?.is_html("template") {
+            return None;
+        }
+        if let Some(contents) = self.template_contents(key) {
+            return Some(contents);
+        }
+        let contents = self.create_document_fragment();
+        self.templates.insert(key, contents);
+        Some(contents)
     }
 
     // ---------------------------------------------------------------- queries
@@ -781,6 +828,7 @@ impl Document {
         if self.nodes.remove(key).is_none() {
             return false;
         }
+        self.templates.remove(&key);
         match kind {
             NodeKind::Element => {
                 self.elements.remove_at(store);

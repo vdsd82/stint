@@ -48,8 +48,6 @@ pub struct ParsedDocument {
 /// Builds a [`Document`] from html5ever's tree construction steps.
 pub struct HtmlBuilder {
     document: RefCell<Document>,
-    /// `<template>` element to its content fragment.
-    contents: RefCell<HashMap<NodeKey, NodeKey>>,
     /// The content fragments with their elements, to recognise inserts into
     /// them.
     fragments: RefCell<HashMap<NodeKey, NodeKey>>,
@@ -77,7 +75,6 @@ impl HtmlBuilder {
         Self {
             last: Cell::new(document.document_node()),
             document: RefCell::new(document),
-            contents: RefCell::new(HashMap::new()),
             fragments: RefCell::new(HashMap::new()),
             scripts: RefCell::new(Vec::new()),
             started: RefCell::new(HashSet::new()),
@@ -258,13 +255,13 @@ impl TreeSink for HtmlBuilder {
     }
 
     fn get_template_contents(&self, target: &NodeKey) -> NodeKey {
-        if let Some(fragment) = self.contents.borrow().get(target) {
-            return *fragment;
-        }
-        let fragment = self.document.borrow_mut().create_document_fragment();
-        self.contents.borrow_mut().insert(*target, fragment);
-        self.fragments.borrow_mut().insert(fragment, *target);
-        fragment
+        let mut document = self.document.borrow_mut();
+        // The parser only asks this of a template.
+        let Some(contents) = document.ensure_template_contents(*target) else {
+            return *target;
+        };
+        self.fragments.borrow_mut().insert(contents, *target);
+        contents
     }
 
     fn same_node(&self, x: &NodeKey, y: &NodeKey) -> bool {

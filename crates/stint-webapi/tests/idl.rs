@@ -125,6 +125,17 @@ fn audit() -> String {
                 const documented = new Set(['constructor']);
                 // Written in `web.js`, not bound from the IDL.
                 if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot']) documented.add(own);
+                // Script-installed document and hyperlink APIs, outside the generated IDL.
+                if (info.name === 'Document') {{
+                    documented.add('createRange');
+                    check(typeof proto.createRange === 'function', 'missing createRange');
+                }}
+                if (info.name === 'HTMLElement') {{
+                    for (const part of ['protocol','host','hostname','port','pathname','search','hash','origin','username','password','content']) {{
+                        documented.add(part);
+                        check(typeof Object.getOwnPropertyDescriptor(proto,part)?.get === 'function', 'missing getter for ' + part);
+                    }}
+                }}
                 if (info.name === 'HTMLElement') for (const own of ['open', 'returnValue', 'show', 'showModal', 'close', 'form', 'elements', 'options', 'selectedOptions', 'selectedIndex', 'index', 'text']) documented.add(own);
                 if (info.name === 'URL') documented.add('searchParams');
                 for (const member of info.members) {{

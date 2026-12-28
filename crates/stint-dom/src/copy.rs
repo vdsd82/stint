@@ -7,10 +7,29 @@ use crate::arena::NodeKey;
 use crate::document::{Document, Step};
 use crate::node::NodeKind;
 
-/// Rebuild `root` and its subtree in `into`, taking the parts from `from`.
+/// Rebuild `root` and its subtree in `into`, taking the parts from `from`,
+/// contents of templates included.
 ///
 /// `None` when `root` is not a node of `from`, or is a document.
 pub fn import_subtree(into: &mut Document, from: &Document, root: NodeKey) -> Option<NodeKey> {
+    // Template contents still to copy: from which fragment into which.
+    let mut pending = Vec::new();
+    let top = import_tree(into, from, root, &mut pending)?;
+    while let Some((source, target)) = pending.pop() {
+        for child in from.children(source) {
+            let copy = import_tree(into, from, child, &mut pending)?;
+            into.append_child(target, copy);
+        }
+    }
+    Some(top)
+}
+
+fn import_tree(
+    into: &mut Document,
+    from: &Document,
+    root: NodeKey,
+    pending: &mut Vec<(NodeKey, NodeKey)>,
+) -> Option<NodeKey> {
     let mut top = None;
     // The copies of the nodes the walk is inside of.
     let mut open = Vec::new();
@@ -21,6 +40,11 @@ pub fn import_subtree(into: &mut Document, from: &Document, root: NodeKey) -> Op
                 whole = false;
                 return false;
             };
+            if let Some(source) = from.template_contents(key)
+                && let Some(target) = into.ensure_template_contents(copy)
+            {
+                pending.push((source, target));
+            }
             match open.last() {
                 Some(parent) => into.append_child(*parent, copy),
                 None => top = Some(copy),

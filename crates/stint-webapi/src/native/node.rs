@@ -330,7 +330,7 @@ fn may_adopt(
     ) {
         return false;
     }
-    if document.contains_node(child, parent) {
+    if document.would_cycle(child, parent) {
         return false;
     }
     before.is_none_or(|before| document.parent(before) == Some(parent))
