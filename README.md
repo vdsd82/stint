@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://vdsd82.github.io/stint/">Guide</a> &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;
   <a href="EXAMPLES.md">Examples</a> &nbsp;
   <a href="#speed">Speed</a> &nbsp;
