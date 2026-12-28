@@ -629,25 +629,22 @@ For a file, use `stint extract < page.html`. On macOS,
 
 ## 8. Connect an AI agent: `stint mcp`
 
-For Claude Code, from the repository's root:
+Follow the [Codex, Claude Code or Google Antigravity setup](README.md#connect-an-ai-agent).
+Start the [demo shop](#the-demo-shop) and keep one MCP session open.
+Ask your agent to search for Assam and identify the search endpoint.
+Here is the sequence the agent can use.
 
-```sh
-claude mcp add stint -- "$PWD/target/release/stint" mcp
-```
+| Tool | JSON arguments | What to check |
+|---|---|---|
+| `api` | `{"url":"http://127.0.0.1:3000/"}` | Initial same-origin GET requests |
+| `snapshot` | `{"interactive":true}` | Search field and button selectors |
+| `fill` | `{"selector":"#search","value":"Assam"}` | Field updated |
+| `click` | `{"selector":"#go"}` | Search triggered |
+| `wait_for` | `{"selector":"title","text":"1 found"}` | Asynchronous result arrived |
+| `read` | `{"format":"metadata"}` | Title is `1 found` |
+| `api` | `{}` | `GET /api/search` includes the query parameter `q` |
 
-Other MCP clients usually take a configuration like this one. Use the
-absolute path.
-
-```json
-{
-  "mcpServers": {
-    "stint": {"command": "/path/to/stint/target/release/stint", "args": ["mcp"]}
-  }
-}
-```
-
-Then ask, for example: "Use stint to open http://127.0.0.1:3000/, search
-for assam, and write a Python client for the API it uses."
+### MCP tool reference
 
 | Tool | Arguments | Does |
 |---|---|---|
@@ -658,6 +655,7 @@ for assam, and write a Python client for the API it uses."
 | `wait_for` | `selector`, `text`, `absent`, `timeout` | Waits for a DOM condition |
 | `click` | `selector` | Clicks the first match. If that sends a form, opens the page it leads to |
 | `fill` | `selector`, `value` | Sets a field |
+| `set_files` | `selector`, `files` | Selects inline files by name and base64 data. Pass an empty array to clear them |
 | `evaluate` | `script` | Runs JavaScript and returns its result |
 | `screenshot` | `settle` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
 | `api` | `url`, `language` | Describes the page's endpoints, or writes a client |

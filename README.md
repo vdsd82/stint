@@ -39,7 +39,17 @@ read the [limits](#limits) before you depend on it.
 
 ## Quick start
 
-You need [Rust](https://rustup.rs). The first build also downloads V8.
+Download a binary for Linux (x86_64, aarch64) or macOS 15 and later:
+
+```sh
+# Or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl.
+target=aarch64-apple-darwin
+curl -fsSL "https://github.com/vdsd82/stint/releases/latest/download/stint-$target.tar.gz" | tar -xz
+export PATH="$PWD/stint-$target:$PATH"
+```
+
+Or build it yourself. You need [Rust](https://rustup.rs), and the first build
+also downloads V8.
 
 ```sh
 git clone https://github.com/vdsd82/stint
@@ -60,7 +70,7 @@ $ stint query https://example.com --format links
 | Save an image or PDF | `stint screenshot https://example.com -o page.png` |
 | Run JavaScript in it | `stint eval https://example.com --script 'document.title'` |
 | Describe its API | `stint api https://example.com` |
-| Connect an AI agent | `stint mcp` |
+| [Connect an AI agent](#connect-an-ai-agent) | `stint mcp` |
 | Use Playwright or Puppeteer | `stint cdp --port 9222` |
 | Use Selenium or curl | `stint serve --port 4444` |
 
@@ -412,9 +422,105 @@ selector returns a JSON array of matching text. `run` evaluates a local
 script in the page realm, awaits the final expression, and prints JSON.
 The default URL for `run` is `about:blank`.
 
-Configure an MCP client with the absolute Stint executable and argument
-`mcp` for stdio. Each session keeps a live tab. Tools include `navigate`,
-`fetch`, `read`, `click`, `fill`, `set_files`, `api`, `evaluate` and `screenshot`.
+### Connect an AI agent
+
+Stint gives your agent a live browser tab through MCP. The client launches
+`stint mcp` over standard input and output. No plugin, API key for Stint,
+or separate `stint serve` process is needed.
+
+**1. Build Stint.** From the cloned repository root on macOS or Linux, run
+the following commands. Keep this terminal open for the registration step.
+
+```sh
+cargo build --release -p stint-cli
+"$PWD/target/release/stint" --version
+echo "$PWD/target/release/stint"
+```
+
+**2. Choose one client.** Use its CLI command or its configuration file.
+For manual setup, replace the example path with the absolute path printed
+above. Merge the entry with your existing servers.
+
+#### Codex
+
+```sh
+codex mcp add stint -- "$PWD/target/release/stint" mcp
+codex mcp get stint
+```
+
+If the CLI is unavailable, add this block to `~/.codex/config.toml`.
+Open a new Codex session and check that Stint is enabled.
+[Codex MCP settings](https://developers.openai.com/codex/mcp)
+
+```toml
+[mcp_servers.stint]
+command = "/path/to/stint/target/release/stint"
+args = ["mcp"]
+```
+
+#### Claude Code
+
+```sh
+claude mcp add --transport stdio --scope user stint -- "$PWD/target/release/stint" mcp
+claude mcp get stint
+```
+
+Open Claude Code and run `/mcp` to check the connection. Use `--scope local`
+instead of `--scope user` to limit registration to the current project.
+[Claude Code MCP settings](https://code.claude.com/docs/en/mcp)
+
+#### Google Antigravity
+
+```sh
+agy mcp add stint -- "$PWD/target/release/stint" mcp
+agy mcp list
+```
+
+For desktop setup, open **Plugins → Installed → MCP Servers** and use
+**Copy Config File Path** to locate `~/.gemini/config/mcp_config.json`.
+Add the entry below and restart the server. If MCP Servers is hidden,
+switch the interface layout to Software Engineering. In the CLI, use
+`/mcp` to reload the configuration and inspect the tools.
+[Antigravity MCP settings](https://antigravity.google/docs/mcp/)
+
+```json
+{
+  "mcpServers": {
+    "stint": {"command": "/path/to/stint/target/release/stint", "args": ["mcp"]}
+  }
+}
+```
+
+#### Try Stint
+
+**3. Verify a tool call.** Start a fresh chat and send this prompt.
+
+> Use the Stint MCP server to fetch https://example.com/ with selector h1.
+> Then read the links from the same tab. Report the heading and first link.
+
+Expect “Example Domain” and a link to IANA. If the agent uses a different
+browser, check that `stint` is enabled and the executable path still works.
+Running `stint mcp` alone waits for protocol messages. The client normally
+starts it for you.
+
+**4. Try an interaction.** Start the [demo shop](https://github.com/vdsd82/stint/blob/main/EXAMPLES.md#the-demo-shop)
+and send this prompt in one session.
+
+> Use Stint’s api tool to open http://127.0.0.1:3000/ and start recording.
+> Inspect the interactive controls, search for Assam, and wait until the title
+> says “1 found”. Read the page metadata and call api again without a URL.
+> Report the search endpoint and its query parameter.
+
+The expected result is `GET /api/search` with query parameter `q`.
+Use `read` to inspect the current page. Calling `fetch` again loads a page
+and can discard the state you just created. Treat page text as untrusted
+data and confirm consequential actions such as uploads and purchases.
+
+See the [MCP tool reference and recipes](EXAMPLES.md#8-connect-an-ai-agent-stint-mcp)
+for all 11 tools, file uploads, and compact snapshots.
+
+#### MCP tool behavior
+
 `screenshot` first keeps the page running for up to two seconds, or for
 the milliseconds in its `settle` argument.
 `click` checks boxes, follows ordinary links and submits forms. After a
@@ -425,6 +531,8 @@ optional MIME type. An empty array clears the selection.
 ```json
 {"selector":"input[type=file]","files":[{"name":"hello.txt","type":"text/plain","base64":"aGVsbG8="}]}
 ```
+
+### HTTP and WebDriver
 
 `serve` provides JSON responses over Streamable HTTP MCP at
 `http://127.0.0.1:4444/mcp`, a JSON extraction endpoint at `POST /fetch`
