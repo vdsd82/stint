@@ -1,0 +1,13 @@
+[package]
+name = "stint-testing"
+description = "Local fixture HTTP server and test pages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "io-std", "net", "rt", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

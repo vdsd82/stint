@@ -1,0 +1,297 @@
+// Element, the attribute objects, the rectangles, and the mixins the DOM
+// Standard spreads over the nodes that can hold children or be one.
+// Transcribed from the DOM Standard. What it leaves out says so.
+
+dictionary ScrollToOptions {
+    unrestricted double left;
+    unrestricted double top;
+    ScrollBehavior behavior = "auto";
+};
+
+dictionary ScrollIntoViewOptions {
+    ScrollLogicalPosition block = "start";
+    ScrollLogicalPosition inline = "nearest";
+};
+
+enum ScrollBehavior { "auto", "instant", "smooth" };
+
+enum ScrollLogicalPosition { "start", "center", "end", "nearest" };
+
+[Exposed=Window]
+interface Element : Node {
+    readonly attribute DOMString? namespaceURI;
+    readonly attribute DOMString? prefix;
+    readonly attribute DOMString localName;
+    readonly attribute DOMString tagName;
+
+    [CEReactions] attribute DOMString id;
+    [CEReactions] attribute DOMString className;
+    // From the HTML Standard, which adds to `Element`.
+    [CEReactions] attribute DOMString outerHTML;
+    [SameObject, PutForwards=tokenList] readonly attribute DOMTokenList classList;
+    [SameObject] readonly attribute NamedNodeMap attributes;
+    [CEReactions] attribute DOMString? slot;
+
+    boolean hasAttributes();
+    [CEReactions] sequence<DOMString> getAttributeNames();
+    DOMString? getAttribute(DOMString qualifiedName);
+    DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
+    [CEReactions] undefined setAttribute(DOMString qualifiedName, DOMString value);
+    [CEReactions] undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, DOMString value);
+    [CEReactions] undefined removeAttribute(DOMString qualifiedName);
+    [CEReactions] undefined removeAttributeNS(DOMString? namespace, DOMString localName);
+    boolean hasAttribute(DOMString qualifiedName);
+    boolean hasAttributeNS(DOMString? namespace, DOMString localName);
+    [CEReactions] boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
+    Attr? getAttributeNode(DOMString qualifiedName);
+    Attr? getAttributeNodeNS(DOMString? namespace, DOMString localName);
+    [CEReactions] Attr? setAttributeNode(Attr attr);
+    [CEReactions] Attr? setAttributeNodeNS(Attr attr);
+    [CEReactions] Attr removeAttributeNode(Attr attr);
+
+    NodeList getElementsByTagName(DOMString qualifiedName);
+    NodeList getElementsByTagNameNS(DOMString? namespace, DOMString qualifiedName);
+    HTMLCollection getElementsByClassName(DOMString classNames);
+    [CEReactions] Element? closest(DOMString selectors);
+    [CEReactions] boolean matches(DOMString selectors);
+    [CEReactions] DOMString? insertAdjacentHTML(DOMString where, DOMString html);
+    [CEReactions] Element? insertAdjacentElement(DOMString where, Element element);
+    [CEReactions] undefined insertAdjacentText(DOMString where, DOMString text);
+
+    // There is no layout, so nothing scrolls: the methods are here for a
+    // page that calls them, and the positions all read as zero.
+    undefined scroll(optional ScrollToOptions options = {});
+    undefined scroll(unrestricted double x, unrestricted double y);
+    undefined scrollTo(optional ScrollToOptions options = {});
+    undefined scrollTo(unrestricted double x, unrestricted double y);
+    undefined scrollBy(optional ScrollToOptions options = {});
+    undefined scrollBy(unrestricted double x, unrestricted double y);
+    attribute unrestricted double scrollTop;
+    attribute unrestricted double scrollLeft;
+    readonly attribute long scrollWidth;
+    readonly attribute long scrollHeight;
+    readonly attribute long clientTop;
+    readonly attribute long clientLeft;
+    readonly attribute long clientWidth;
+    readonly attribute long clientHeight;
+    undefined scrollIntoView(optional (boolean or ScrollIntoViewOptions) arg = {});
+
+    DOMRectList getClientRects();
+    DOMRect getBoundingClientRect();
+
+    // Shadow DOM is not here yet: `attachShadow`, `shadowRoot`, `slotAssignment`.
+};
+
+[Exposed=Window]
+interface mixin ParentNode {
+    [SameObject] readonly attribute HTMLCollection children;
+    readonly attribute Element? firstElementChild;
+    readonly attribute Element? lastElementChild;
+    readonly attribute unsigned long childElementCount;
+    [CEReactions] undefined prepend((Node or DOMString)... nodes);
+    [CEReactions] undefined append((Node or DOMString)... nodes);
+    [CEReactions] undefined replaceChildren((Node or DOMString)... nodes);
+    Element? querySelector(DOMString selectors);
+    NodeList querySelectorAll(DOMString selectors);
+};
+
+[Exposed=Window]
+interface mixin NonDocumentTypeChildNode {
+    readonly attribute Element? previousElementSibling;
+    readonly attribute Element? nextElementSibling;
+};
+
+[Exposed=Window]
+interface mixin NonElementParentNode {
+    Element? getElementById(DOMString elementId);
+};
+
+// From the HTML Standard.
+[Exposed=Window]
+interface mixin InnerHTML {
+    [CEReactions] attribute DOMString innerHTML;
+};
+
+[Exposed=Window]
+interface mixin ChildNode {
+    [CEReactions] undefined before((Node or DOMString)... nodes);
+    [CEReactions] undefined after((Node or DOMString)... nodes);
+    [CEReactions] undefined replaceWith((Node or DOMString)... nodes);
+    [CEReactions] undefined remove();
+};
+
+Element includes ParentNode;
+Element includes NonDocumentTypeChildNode;
+Element includes ChildNode;
+Element includes InnerHTML;
+DocumentFragment includes ParentNode;
+DocumentFragment includes NonElementParentNode;
+DocumentType includes ChildNode;
+CharacterData includes NonDocumentTypeChildNode;
+CharacterData includes ChildNode;
+
+// An `Attr` is a node in a browser. Here its instances are platform
+// objects that stand for an element's attribute, so the members `Node`
+// has are inherited but refuse an `Attr`: there is no attribute node in
+// the arena.
+[Exposed=Window]
+interface Attr : Node {
+    readonly attribute DOMString? namespaceURI;
+    readonly attribute DOMString? prefix;
+    readonly attribute DOMString localName;
+    readonly attribute DOMString name;
+    [LegacyNullToEmptyString] attribute DOMString value;
+    [LegacyNullToEmptyString] attribute DOMString nodeValue;
+    [LegacyNullToEmptyString] attribute DOMString textContent;
+    readonly attribute boolean specified;
+    readonly attribute Element? ownerElement;
+};
+
+[Exposed=Window]
+interface NamedNodeMap {
+    readonly attribute unsigned long length;
+    getter Attr? item(unsigned long index);
+    getter Attr? getNamedItem(DOMString qualifiedName);
+    Attr? getNamedItemNS(DOMString? namespace, DOMString localName);
+    [CEReactions] Attr? setNamedItem(Attr attr);
+    [CEReactions] Attr? setNamedItemNS(Attr attr);
+    [CEReactions] Attr removeNamedItem(DOMString qualifiedName);
+    [CEReactions] Attr removeNamedItemNS(DOMString? namespace, DOMString localName);
+};
+
+dictionary DOMRectInit {
+    unrestricted double x = 0;
+    unrestricted double y = 0;
+    unrestricted double width = 0;
+    unrestricted double height = 0;
+};
+
+[Exposed=Window]
+interface DOMRect {
+    constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
+    attribute unrestricted double x;
+    attribute unrestricted double y;
+    attribute unrestricted double width;
+    attribute unrestricted double height;
+    readonly attribute unrestricted double top;
+    readonly attribute unrestricted double right;
+    readonly attribute unrestricted double bottom;
+    readonly attribute unrestricted double left;
+    DOMRectInit toJSON();
+};
+
+[Exposed=Window]
+interface DOMRectList {
+    readonly attribute unsigned long length;
+    getter DOMRect? item(unsigned long index);
+};
+
+// `HTMLElement`, with what the HTML Standard gives it through mixins.
+// The interface for each kind of HTML element is not here yet, so the
+// attributes those interfaces reflect sit on `HTMLElement` until they are.
+dictionary FocusOptions {
+    boolean preventScroll = false;
+};
+
+[Exposed=Window]
+interface mixin ElementCSSInlineStyle {
+    [SameObject, PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+};
+
+[Exposed=Window]
+interface mixin HTMLElementMixin {
+    [SameObject] readonly attribute DOMStringMap dataset;
+};
+
+[Exposed=Window]
+interface mixin InnerText {
+    [CEReactions] attribute DOMString innerText;
+};
+
+[Exposed=Window]
+interface HTMLElement : Element {
+    [CEReactions] attribute DOMString title;
+    [CEReactions] attribute DOMString lang;
+    [CEReactions] attribute boolean translate;
+    [CEReactions] attribute DOMString dir;
+    [CEReactions] attribute DOMString accessKey;
+    readonly attribute DOMString accessKeyLabel;
+    [CEReactions] attribute boolean draggable;
+    [CEReactions] attribute boolean hidden;
+    [CEReactions] attribute boolean inert;
+    [CEReactions] attribute boolean spellcheck;
+    [CEReactions] attribute long tabIndex;
+    [CEReactions] attribute DOMString outerText;
+    readonly attribute Element? offsetParent;
+    readonly attribute long offsetTop;
+    readonly attribute long offsetLeft;
+    readonly attribute long offsetWidth;
+    readonly attribute long offsetHeight;
+    undefined click();
+    undefined focus(optional FocusOptions options = {});
+    undefined blur();
+
+    // Reflected from the element interfaces.
+    [CEReactions] attribute DOMString alt;
+    [CEReactions] attribute boolean async;
+    [CEReactions] attribute DOMString autoComplete;
+    [CEReactions] attribute boolean autoplay;
+    [CEReactions] attribute boolean checked;
+    [CEReactions] attribute unsigned long colSpan;
+    [CEReactions] attribute DOMString contentEditable;
+    [CEReactions] attribute boolean controls;
+    [CEReactions] attribute DOMString crossOrigin;
+    [CEReactions] attribute boolean defer;
+    [CEReactions] attribute boolean disabled;
+    [CEReactions] attribute DOMString download;
+    [CEReactions] attribute DOMString height;
+    [CEReactions] attribute USVString href;
+    [CEReactions] attribute DOMString htmlFor;
+    [CEReactions] attribute DOMString inputMode;
+    [CEReactions] attribute DOMString integrity;
+    [CEReactions] attribute DOMString kind;
+    [CEReactions] attribute DOMString label;
+    [CEReactions] attribute DOMString loading;
+    [CEReactions] attribute boolean loop;
+    [CEReactions] attribute DOMString max;
+    [CEReactions] attribute long maxLength;
+    [CEReactions] attribute DOMString media;
+    [CEReactions] attribute DOMString method;
+    [CEReactions] attribute DOMString min;
+    [CEReactions] attribute boolean multiple;
+    [CEReactions] attribute boolean muted;
+    [CEReactions] attribute DOMString name;
+    [CEReactions] attribute boolean noValidate;
+    [CEReactions] attribute DOMString pattern;
+    [CEReactions] attribute DOMString placeholder;
+    [CEReactions] attribute boolean playsInline;
+    [CEReactions] attribute USVString poster;
+    [CEReactions] attribute DOMString preload;
+    [CEReactions] attribute boolean readOnly;
+    [CEReactions] attribute DOMString ref;
+    [CEReactions] attribute DOMString referrerPolicy;
+    [CEReactions] attribute DOMString rel;
+    [CEReactions] attribute boolean required;
+    [CEReactions] attribute boolean reversed;
+    [CEReactions] attribute DOMString role;
+    [CEReactions] attribute unsigned long rowSpan;
+    [CEReactions] attribute boolean selected;
+    [CEReactions] attribute DOMString sizes;
+    [CEReactions] attribute USVString src;
+    [CEReactions] attribute DOMString srcSet;
+    [CEReactions] attribute DOMString start;
+    [CEReactions] attribute DOMString step;
+    [CEReactions] attribute DOMString target;
+    [CEReactions] attribute DOMString type;
+    [CEReactions] attribute DOMString useMap;
+    [CEReactions] attribute DOMString value;
+    [CEReactions] attribute DOMString width;
+};
+
+HTMLElement includes ElementCSSInlineStyle;
+// The standards give these to SVG elements, which are plain `Element`s here.
+Element includes ElementCSSInlineStyle;
+Element includes HTMLElementMixin;
+HTMLElement includes HTMLElementMixin;
+HTMLElement includes GlobalEventHandlers;
+HTMLElement includes InnerText;

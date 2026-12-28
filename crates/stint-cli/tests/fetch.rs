@@ -1,0 +1,401 @@
+//! The `stint fetch` command, run the way a user runs it: the binary, a
+//! local server, and what comes out.
+
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use stint_testing::{FixtureServer, Route};
+
+/// The binary under test.
+const STINT: &str = env!("CARGO_BIN_EXE_stint");
+
+/// A page that says on the console who it is told is looking at it, and
+/// echoes the request's headers as its text.
+const ECHO: &str = "/echo";
+
+/// A runtime for the fixture server.
+struct Pages {
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Pages {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        Self { runtime }
+    }
+
+    fn server(&self, routes: Vec<(&str, Route)>) -> FixtureServer {
+        self.runtime
+            .block_on(FixtureServer::start(routes))
+            .expect("the fixture server")
+    }
+}
+
+/// Run `stint` with these arguments.
+fn stint(args: &[&str]) -> Output {
+    Command::new(STINT)
+        .args(args)
+        .output()
+        .expect("the stint binary runs")
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn err(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().unwrap_or(-1)
+}
+
+/// A server with a page its scripts change, and the echo route.
+fn changing() -> (Pages, FixtureServer) {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/page",
+            Route::html(
+                r#"<body><h1 id="title">Before</h1><p>kept</p>
+<script>document.getElementById("title").textContent = "After"; console.log("changed")</script>
+<script src="/late.js"></script></body>"#,
+            ),
+        ),
+        (
+            "/late.js",
+            Route::script(
+                r#"var p = document.createElement("p"); p.textContent = "inserted"; document.body.appendChild(p);"#,
+            ),
+        ),
+        (
+            "/timed",
+            Route::html(r#"<body><script>setTimeout(() => { document.body.dataset.done = "yes"; }, 50);</script></body>"#),
+        ),
+        (
+            "/loop",
+            Route::html(r#"<body><p>before</p><script>for (;;) {}</script></body>"#),
+        ),
+        (ECHO, Route::EchoHeaders),
+    ]);
+    (pages, server)
+}
+
+#[test]
+fn prints_the_text_scripts_leave_behind() {
+    let (_pages, server) = changing();
+    let output = stint(&["fetch", &server.url("/page")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "After\nkept\ninserted\n");
+    assert!(err(&output).is_empty(), "{}", err(&output));
+}
+
+#[test]
+fn dumps_the_document_as_html() {
+    let (_pages, server) = changing();
+    let output = stint(&["fetch", "--dump", "html", &server.url("/page")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let html = text(&output);
+    assert!(html.starts_with("<html>"), "{html}");
+    assert!(html.contains(r#"<h1 id="title">After</h1>"#), "{html}");
+    assert!(html.contains("<p>inserted</p>"), "{html}");
+    assert!(html.ends_with("</html>\n"), "{html}");
+}
+
+#[test]
+fn the_console_goes_to_stderr_and_nothing_to_stdout() {
+    let (_pages, server) = changing();
+    let output = stint(&["fetch", "--dump", "none", "--console", &server.url("/page")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "");
+    assert_eq!(err(&output), "[log] changed\n");
+}
+
+#[test]
+fn json_is_one_object_a_page() {
+    let (_pages, server) = changing();
+    let output = stint(&[
+        "fetch",
+        "--json",
+        "--dump",
+        "html",
+        &server.url("/page"),
+        &format!("{}{}", server.base(), "/missing"),
+    ]);
+    // A 404 is still a page: only a load that could not happen fails.
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let out = text(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        err(&output).is_empty(),
+        "the report says it all: {}",
+        err(&output)
+    );
+
+    let page: Value = serde_json::from_str(lines[0]).expect("a JSON object");
+    assert_eq!(page["url"], server.url("/page").as_str());
+    assert_eq!(page["status"], 200);
+    assert_eq!(page["mime"], "text/html");
+    assert_eq!(page["state"], "loaded");
+    assert_eq!(page["error"], Value::Null);
+    assert_eq!(page["scripts"], 2);
+    assert_eq!(page["console"][0]["level"], "log");
+    assert_eq!(page["console"][0]["text"], "changed");
+    assert!(
+        page["html"]
+            .as_str()
+            .is_some_and(|html| html.contains("<p>inserted</p>"))
+    );
+    assert!(page.get("text").is_none());
+    let timings = &page["timings"];
+    assert!(
+        timings["response_ms"].is_u64() && timings["load_ms"].is_u64(),
+        "{timings}"
+    );
+
+    let missing: Value = serde_json::from_str(lines[1]).expect("a JSON object");
+    assert_eq!(
+        missing["url"],
+        format!("{}/missing", server.base()).as_str()
+    );
+    assert_eq!(missing["status"], 404);
+    assert_eq!(missing["state"], "loaded");
+    assert!(
+        missing["console"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["level"] == "error"
+                && entry["text"].as_str().unwrap().contains("404"))
+    );
+}
+
+#[test]
+fn a_load_that_cannot_start_exits_unhappily_and_says_why() {
+    // A port that was listening a moment ago, and is not any more.
+    let address = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let url = format!("http://{address}/page");
+    let output = stint(&["fetch", &url]);
+    assert_eq!(code(&output), 1);
+    assert_eq!(text(&output), "");
+    assert!(
+        err(&output).starts_with("stint: http://"),
+        "{}",
+        err(&output)
+    );
+
+    let output = stint(&["fetch", "--json", &url]);
+    assert_eq!(code(&output), 1);
+    let report: Value = serde_json::from_str(&text(&output)).expect("a JSON object");
+    assert_eq!(report["state"], "failed");
+    assert_eq!(report["status"], Value::Null);
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+}
+
+#[test]
+fn scripts_and_timers_can_be_switched_off() {
+    let (_pages, server) = changing();
+    let output = stint(&["fetch", "--no-scripts", &server.url("/page")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "Before\nkept\n");
+
+    let output = stint(&["fetch", "--no-timers", &server.url("/timed")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let plain = stint(&["fetch", "--dump", "none", "--json", &server.url("/timed")]);
+    let report: Value = serde_json::from_str(&text(&plain)).expect("a JSON object");
+    assert_eq!(report["timers"], 0);
+}
+
+#[test]
+fn settle_lets_timers_finish() {
+    let (_pages, server) = changing();
+    let at_once = stint(&["fetch", "--dump", "html", &server.url("/timed")]);
+    assert!(!text(&at_once).contains("data-done"), "{}", text(&at_once));
+    let settled = stint(&[
+        "fetch",
+        "--dump",
+        "html",
+        "--settle",
+        "500",
+        &server.url("/timed"),
+    ]);
+    assert_eq!(code(&settled), 0, "{}", err(&settled));
+    assert!(
+        text(&settled).contains(r#"data-done="yes""#),
+        "{}",
+        text(&settled)
+    );
+}
+
+#[test]
+fn identity_flags_reach_the_page() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/who",
+        Route::html(
+            r#"<body><script>console.log(navigator.userAgent, navigator.platform, navigator.language)</script></body>"#,
+        ),
+    )]);
+    let output = stint(&[
+        "fetch",
+        "--dump",
+        "none",
+        "--console",
+        "--user-agent",
+        "Stint/1.0 (test)",
+        "--platform",
+        "linux",
+        "--language",
+        "fr-FR,fr;q=0.9",
+        &server.url("/who"),
+    ]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "");
+    assert_eq!(err(&output), "[log] Stint/1.0 (test) Linux x86_64 fr-FR\n");
+
+    // With nothing said, the honest identity and this machine's platform.
+    let output = stint(&["fetch", "--dump", "none", "--console", &server.url("/who")]);
+    let line = err(&output);
+    assert!(
+        line.starts_with(&format!("[log] Stint/{} ", stint_core::VERSION)),
+        "{line}"
+    );
+    assert!(line.ends_with(" en-US\n"), "{line}");
+}
+
+#[test]
+fn a_header_flag_is_sent_with_the_request() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(ECHO, Route::EchoHeaders)]);
+    let output = stint(&[
+        "fetch",
+        "--header",
+        "X-Probe: yes",
+        "--user-agent",
+        "Stint/probe",
+        &server.url(ECHO),
+    ]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let text = text(&output);
+    assert!(text.contains("x-probe:yes\n"), "{text}");
+    assert!(text.contains("user-agent:Stint/probe\n"), "{text}");
+    assert!(text.contains("accept-language:en-US,en;q=0.9\n"), "{text}");
+
+    let output = stint(&["fetch", "--header", "X-Probe", &server.url(ECHO)]);
+    assert_eq!(code(&output), 2);
+    assert!(err(&output).contains("--header wants"), "{}", err(&output));
+}
+
+#[test]
+fn a_runaway_script_is_cut_off_and_reported() {
+    let (_pages, server) = changing();
+    let output = stint(&[
+        "fetch",
+        "--json",
+        "--dump",
+        "text",
+        "--script-timeout",
+        "0.1",
+        &server.url("/loop"),
+    ]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let report: Value = serde_json::from_str(&text(&output)).expect("a JSON object");
+    assert_eq!(report["state"], "script-limit");
+    assert_eq!(report["scripts"], 1);
+    assert_eq!(report["text"], "before\n");
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("Stopped: a script ran past the 100 ms"))
+    );
+}
+
+#[test]
+fn bad_arguments_are_refused() {
+    let output = stint(&[]);
+    assert_eq!(code(&output), 2);
+    assert!(err(&output).contains("fetch"), "{}", err(&output));
+
+    let output = stint(&["fetch", "--timeout", "0", "http://127.0.0.1:1/"]);
+    assert_eq!(code(&output), 2);
+    assert!(
+        err(&output).contains("--timeout must be more than zero"),
+        "{}",
+        err(&output)
+    );
+
+    let output = stint(&["fetch", "--dump", "markdown", "http://127.0.0.1:1/"]);
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn help_and_version_speak_for_themselves() {
+    let help = stint(&["fetch", "--help"]);
+    assert_eq!(code(&help), 0);
+    for flag in [
+        "--dump",
+        "--json",
+        "--console",
+        "--user-agent",
+        "--browser",
+        "--proxy",
+        "--settle",
+    ] {
+        assert!(text(&help).contains(flag), "{flag}");
+    }
+    let version = stint(&["--version"]);
+    assert_eq!(code(&version), 0);
+    let version = text(&version);
+    assert!(
+        version.starts_with(&format!("stint {} ", stint_core::VERSION)),
+        "{version}"
+    );
+    assert!(version.contains("v8 "), "{version}");
+}
+
+#[test]
+fn http_failure_is_visible_without_polluting_the_dump() {
+    let pages = Pages::new();
+    let server = pages.server(vec![("/", Route::status(403, "Unavailable"))]);
+    let output = stint(&["fetch", &server.url("/")]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(text(&output), "Unavailable\n");
+    assert!(err(&output).contains("HTTP 403"));
+}
+
+#[test]
+fn stream_reports_each_page_before_eof() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let (_pages, server) = changing();
+    let mut child = Command::new(STINT)
+        .args(["fetch", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for path in ["/page", ECHO] {
+        let url = server.url(path);
+        writeln!(input, "{url}").unwrap();
+        let report: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(report["url"], url);
+        assert_eq!(report["status"], 200);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert!(!stint(&["fetch", "--stdin"]).status.success());
+}

@@ -1,0 +1,25 @@
+// The URL Standard's `URL`, from https://url.spec.whatwg.org/#api, as
+// Stint implements it. `searchParams` is in `web.js`, and
+// `href` is on the prototype here, not unforgeable.
+
+[Exposed=*]
+interface URL {
+  constructor(USVString url, optional USVString base);
+
+  static URL? parse(USVString url, optional USVString base);
+  static boolean canParse(USVString url, optional USVString base);
+
+  stringifier attribute USVString href;
+  readonly attribute USVString origin;
+  attribute USVString protocol;
+  attribute USVString username;
+  attribute USVString password;
+  attribute USVString host;
+  attribute USVString hostname;
+  attribute USVString port;
+  attribute USVString pathname;
+  attribute USVString search;
+  attribute USVString hash;
+
+  USVString toJSON();
+};

@@ -1,0 +1,41 @@
+// What hangs off an element: its `classList`, its `dataset` and its
+// `style`. Transcribed from the DOM Standard (`DOMTokenList`), the HTML
+// Standard (`DOMStringMap`) and CSSOM (`CSSStyleDeclaration`). The named
+// and indexed properties are answered by the instance's property handler,
+// not by a member; what it leaves out says so.
+
+[Exposed=Window]
+interface DOMTokenList {
+  readonly attribute unsigned long length;
+  getter DOMString? item(unsigned long index);
+  [CEReactions] stringifier attribute DOMString value;
+  boolean contains(DOMString token);
+  [CEReactions] undefined add(DOMString... tokens);
+  [CEReactions] undefined remove(DOMString... tokens);
+  [CEReactions] boolean toggle(DOMString token, optional boolean force);
+  [CEReactions] boolean replace(DOMString token, DOMString newToken);
+  iterable<DOMString>;
+};
+
+// Only named properties: a `getter`, a `setter` and a `deleter` with no
+// name, which the property handler answers.
+[Exposed=Window]
+interface DOMStringMap {
+  getter DOMString? (DOMString name);
+  setter undefined (DOMString name, DOMString value);
+  deleter boolean (DOMString name);
+};
+
+// `parentRule` and `computedStyleMap` are not here yet, and neither are
+// the camel-cased and dashed properties, which the property handler
+// answers.
+[Exposed=Window]
+interface CSSStyleDeclaration {
+  [CEReactions] attribute DOMString cssText;
+  readonly attribute unsigned long length;
+  getter DOMString item(unsigned long index);
+  DOMString getPropertyValue(DOMString property);
+  DOMString getPropertyPriority(DOMString property);
+  [CEReactions] undefined setProperty(DOMString property, [LegacyNullToEmptyString] DOMString value, optional DOMString priority = "");
+  [CEReactions] DOMString removeProperty(DOMString property);
+};

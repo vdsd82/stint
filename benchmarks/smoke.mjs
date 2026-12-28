@@ -1,0 +1,167 @@
+// Run against Stint directly. Neither client launches a browser.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import selenium from 'selenium-webdriver';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
+import { chromium } from 'playwright-core';
+import puppeteer from 'puppeteer-core';
+
+const bin = resolve(process.env.STINT || 'target/debug/stint');
+const site = createServer((req, res) => {
+  if (req.url === '/value.js') {
+    res.setHeader('Content-Type', 'text/javascript');
+    res.end('export const value = 42');
+  } else {
+    res.setHeader('Content-Type', 'text/html');
+    res.end(`<title>Local test</title><h1>loading</h1><a href="/a">Test</a>
+      <table><tr><td>test</td></tr></table><button id="btn">Go</button><input id="name">
+      <script>document.querySelector('button').addEventListener('click',()=>document.title=document.querySelector('input').value)</script>
+      <script type="module">import {value} from './value.js'; document.querySelector('h1').textContent='Answer '+value</script>`);
+  }
+});
+site.listen(0, '127.0.0.1');
+await once(site, 'listening');
+const url = 'http://127.0.0.1:' + site.address().port + '/';
+const server = spawn(bin, ['cdp', '--port', '0']);
+const stderr = createInterface({input:server.stderr});
+stderr.on('line', line => {if(process.env.STINT_CDP_TRACE) console.error(line)});
+const api = spawn(bin,['serve','--port','0']);
+const apiURL = once(createInterface({input:api.stderr}), 'line').then(([line])=>line.split(' ').at(-1));
+const timeout = setTimeout(() => {server.kill();api.kill();process.exit(2)}, 45000);
+try {
+  const [line] = await once(stderr, 'line');
+  const endpoint = 'http://' + new URL(line.split(' ').at(-1)).host;
+  for(const name of ['playwright','puppeteer']){
+    let browser;
+    try {
+      console.log('Testing',name);
+      browser = name === 'playwright' ?
+        await chromium.connectOverCDP(endpoint, {timeout:5000}) :
+        await puppeteer.connect({browserURL:endpoint,protocolTimeout:5000});
+      const context = name === 'playwright' ? await browser.newContext() : browser;
+      const page = await context.newPage();
+      const init=()=>{globalThis.started=true};
+      if(name==='playwright') await page.addInitScript(init);
+      else await page.evaluateOnNewDocument(init);
+      const response = await page.goto(url, {timeout:5000});
+      assert.equal(response?.status(),200);
+      assert.equal(response.headers()['content-type'],'text/html');
+      assert.match(await response.text(),/<h1>loading<\/h1>/);
+      assert.equal(await page.evaluate(()=>globalThis.started),true);
+      assert.equal(await page.title(),'Local test');
+      assert.equal(await page.evaluate(sel => document.querySelector(sel).textContent, 'h1'),'Answer 42');
+      assert.deepEqual(await page.evaluate(async x => ({n:await Promise.resolve(x+1)}),41), {n:42});
+      const handle=await page.evaluateHandle(()=>({answer:42}));
+      assert.equal(await page.evaluate(obj=>obj.answer,handle),42);
+      await handle.dispose();
+      assert.match(await page.content(), /Answer 42/);
+      if(name==='playwright') assert.equal(await page.locator('h1').textContent({timeout:2000}),'Answer 42');
+      else assert.equal(await page.$eval('h1', el=>el.textContent),'Answer 42');
+      if (name==='puppeteer') {
+        const data=await page.screenshot();
+        assert.equal(Buffer.from(data).subarray(1,4).toString(),'PNG');
+      }
+      await page.click('#name',{timeout:2000});
+      await page.keyboard.type('typed');
+      await page.click('#btn',{timeout:2000});
+      assert.equal(await page.title(),'typed');
+      const peer = name === 'playwright' ? await page.context().newPage() : await browser.newPage();
+      await page.evaluate(()=>{localStorage.shared='yes';sessionStorage.tab='first'});
+      await peer.goto(url,{timeout:5000});
+      assert.equal(await peer.evaluate(()=>localStorage.shared),'yes');
+      assert.equal(await peer.evaluate(()=>sessionStorage.getItem('tab')),null);
+      await peer.close();
+      assert.equal(await page.evaluate(()=>sessionStorage.tab),'first');
+      await page.close();
+      console.log(name,'passed');
+    } catch(err) {
+      console.error(err);
+      process.exitCode=1;
+    } finally {
+      if (browser) await (name==='playwright'?browser.close():browser.disconnect());
+    }
+  }
+  const client = new Client({name:'stint-test',version:'1'});
+  try {
+    await client.connect(new StdioClientTransport({command:bin,args:['mcp'],env:Object.fromEntries(['STINT_RENDER_PYTHON','STINT_CSS_CHROME','STINT_PLAYWRIGHT','PATH'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))}));
+    const empty=await client.callTool({name:'read',arguments:{}});
+    assert.equal(empty.isError,true);
+    const names=(await client.listTools()).tools.map(t=>t.name);
+    assert.ok(names.includes('navigate') && names.includes('read'));
+    async function call(name,args={}) {
+      const result=await client.callTool({name,arguments:args});
+      assert.equal(result.isError,false,result.content[0].text);
+      return result.content[0].text;
+    }
+    assert.equal(await call('fetch',{url,selector:'h1'}),'["Answer 42"]');
+    assert.equal(JSON.parse(await call('read',{format:'links'}))[0].href,url+'a');
+    assert.match(await call('read',{format:'markdown'}),/# Answer 42/);
+    assert.deepEqual(JSON.parse(await call('read',{format:'tables'})),[[['test']]]);
+    assert.equal(JSON.parse(await call('read',{format:'metadata'})).title,'Local test');
+    await call('fill',{selector:'#name',value:'changed'});
+    await call('click',{selector:'#btn'});
+    assert.equal(await call('evaluate',{script:'document.title'}),'"changed"');
+    {
+      const snap=await client.callTool({name:'screenshot',arguments:{}});
+      assert.equal(snap.content[0].type,'image');
+      const png=Buffer.from(snap.content[0].data,'base64');
+      assert.equal(png.readUInt32BE(16),1280);
+      assert.equal(png.readUInt32BE(20),720);
+    }
+    console.log('MCP passed');
+  } finally { await client.close() }
+  const httpClient = new Client({name:'stint-http-test',version:'1'});
+  const transport = new StreamableHTTPClientTransport(new URL((await apiURL)+'/mcp'));
+  try {
+    await httpClient.connect(transport);
+    const result=await httpClient.callTool({name:'fetch',arguments:{url,selector:'h1'}});
+    assert.equal(result.content[0].text,'["Answer 42"]');
+    await transport.terminateSession();
+    console.log('MCP HTTP passed');
+  } finally { await httpClient.close(); }
+  const driver = await new selenium.Builder().usingServer(await apiURL).forBrowser("stint").build();
+  try {
+    await driver.get(url);
+    assert.equal(await driver.getTitle(),'Local test');
+    const title=await driver.findElement(selenium.By.css('h1'));
+    assert.equal(await title.getText(),'Answer 42');
+    assert.equal(await driver.executeScript('return arguments[0].textContent',title),'Answer 42');
+    await driver.findElement(selenium.By.css('input')).sendKeys('Selenium');
+    await driver.findElement(selenium.By.css('button')).click();
+    assert.equal(await driver.getTitle(),'Selenium');
+    console.log('Selenium passed');
+  } finally { await driver.quit(); }
+  const response=await fetch((await apiURL)+'/fetch',{method:'POST',body:JSON.stringify({url,format:'text'})});
+  assert.match((await response.json()).content,/Answer 42/);
+  const rejected=await fetch((await apiURL)+'/fetch',{method:'POST',headers:{Origin:'https://example.org'},body:'{}'});
+  assert.equal(rejected.status,403);
+  console.log('HTTP extraction and Origin check passed');
+  {
+    const dir = mkdtempSync(tmpdir()+'/stint-');
+    try {
+      for (const [cmd,signature] of [['pdf','%PDF'],['screenshot','PNG']]) {
+        const file=dir+'/'+cmd;
+        await promisify(execFile)(bin,[cmd,url,'-o',file],{timeout:15000});
+        assert.ok(readFileSync(file).subarray(0,8).includes(signature));
+      }
+      await promisify(execFile)(bin,['screenshot',url,'--format','jpeg','-o',dir+'/jpeg'],{timeout:15000});
+      assert.equal(readFileSync(dir+'/jpeg').readUInt16BE(),0xffd8);
+      console.log('PDF, PNG and JPEG passed');
+    } finally {rmSync(dir,{recursive:true,force:true});}
+  }
+} finally {
+  api.kill();
+  clearTimeout(timeout);
+  site.close();
+  server.kill();
+}

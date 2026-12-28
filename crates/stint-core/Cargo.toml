@@ -1,0 +1,24 @@
+[package]
+name = "stint-core"
+description = "Browser, session, page and frame lifecycle, loader, scheduler and budgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde_json.workspace = true
+url.workspace = true
+stint-dom.workspace = true
+stint-js.workspace = true
+stint-net.workspace = true
+stint-webapi.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+stint-testing.workspace = true
+
+[lints]
+workspace = true

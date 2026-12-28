@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "@context-dot-dev/blood-browser": "0.1.12",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "playwright-core": "1.66.1",
+    "puppeteer-core": "24.43.1",
+    "selenium-webdriver": "4.27.0"
+  }
+}

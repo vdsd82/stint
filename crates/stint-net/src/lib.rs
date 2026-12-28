@@ -1,0 +1,32 @@
+//! HTTP for the engine: who we say we are, what a request is for, and bodies
+//! that stream.
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use stint_net::{Client, ClientOptions, Destination, Identity, Request};
+//!
+//! let client = Client::new(Identity::honest(), &ClientOptions::default())?;
+//! let response = client
+//!     .send(&Request::new("https://example.com/", Destination::Document))
+//!     .await?;
+//! let html = response.bytes(Some(4 << 20)).await?;
+//! # let _ = html;
+//! # Ok(())
+//! # }
+//! # fn main() {}
+//! ```
+
+mod client;
+mod destination;
+mod error;
+mod identity;
+mod request;
+mod response;
+
+pub use bytes::Bytes;
+pub use client::{Client, ClientOptions, ProxySetting};
+pub use destination::Destination;
+pub use error::{ErrorKind, NetError};
+pub use identity::{Browser, HONEST_USER_AGENT, Identity, Platform};
+pub use request::Request;
+pub use response::{Body, Response};

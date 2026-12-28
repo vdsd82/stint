@@ -1,0 +1,38 @@
+[package]
+name = "stint-cli"
+description = "Command line interface for the Stint browser engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "stint"
+path = "src/main.rs"
+
+[dependencies]
+stint-core.workspace = true
+stint-dom.workspace = true
+stint-js.workspace = true
+stint-net.workspace = true
+stint-webapi.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+httparse = "1.10.1"
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif"] }
+fontdue = { version = "0.9", default-features = false, features = ["std"] }
+base64 = "0.22"
+
+[dev-dependencies]
+stint-testing.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"

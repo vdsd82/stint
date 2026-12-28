@@ -1,0 +1,43 @@
+# What the engine's dependencies must be like. `cargo deny check` enforces it.
+
+[graph]
+all-features = true
+
+[output]
+feature-depth = 1
+
+# A dependency with a published advisory is refused.
+[advisories]
+yanked = "deny"
+
+# Permissive licenses only, so the engine can be shipped inside anything.
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# Several versions of one crate is a smell, not a failure.
+multiple-versions = "warn"
+# Every dependency is inherited from the workspace table, which is where
+# each version is pinned, once; cargo-deny reads that form as a wildcard.
+wildcards = "allow"
+
+# Only crates.io.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

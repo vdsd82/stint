@@ -1,0 +1,39 @@
+//! Document arena, node model, HTML tree building and serialization.
+//!
+//! A [`Document`] owns every node of one page. Nodes live in a generational
+//! arena and are addressed by [`NodeKey`]; the kind-specific data (element
+//! names and attributes, text) lives in separate typed stores so a node
+//! record is 28 bytes regardless of its kind.
+//!
+//! ```no_run
+//! let parsed = stint_dom::parse_html(b"<p>Hello <b>world</b></p>");
+//! let id = parsed.document.element_by_id("missing");
+//! let html = stint_dom::to_html(&parsed.document, None);
+//! ```
+
+pub mod arena;
+pub mod builder;
+pub mod copy;
+pub mod document;
+mod guard;
+pub mod node;
+pub mod query;
+pub mod script_boundary;
+pub mod serialize;
+pub mod text;
+
+pub use arena::{Arena, NULL, NodeKey};
+pub use builder::{HtmlBuilder, HtmlParser, ParsedDocument, parse_html};
+pub use copy::import_subtree;
+pub use document::{
+    Doctype, Document, ElementData, HTML_NAMESPACE, MATHML_NAMESPACE, ProcessingInstruction,
+    SVG_NAMESPACE, Step, attribute_name, html_name,
+};
+pub use node::{Node, NodeKind};
+pub use query::SelectorList;
+pub use script_boundary::split as split_at_script_end;
+pub use serialize::{to_html, to_inner_html, to_marked_html};
+pub use text::to_text;
+
+/// The crate version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

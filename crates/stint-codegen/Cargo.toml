@@ -1,0 +1,18 @@
+[package]
+name = "stint-codegen"
+description = "Reads Web IDL and writes the Rust that binds an interface's members to native functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "stint_codegen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stint-codegen"
+path = "src/main.rs"
+
+[lints]
+workspace = true

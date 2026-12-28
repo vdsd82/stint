@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.DS_Store
+/benchmarks/results
+/benchmarks/.cache
+/benchmarks/node_modules
+/.zcode

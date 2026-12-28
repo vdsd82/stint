@@ -1,0 +1,13 @@
+[package]
+name = "stint-js"
+description = "V8 embedding: isolate, realms, microtasks, wrapper table, conversions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+v8.workspace = true
+
+[lints]
+workspace = true

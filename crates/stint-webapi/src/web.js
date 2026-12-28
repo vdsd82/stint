@@ -1,0 +1,484 @@
+// This closure owns the native request bridge. Page scripts can only queue
+// requests. The loader validates the URL again and owns all network I/O.
+((submit, storage, platform, retarget) => {
+  'use strict';
+  function expose(name, value) {
+    Object.defineProperty(globalThis, name, {value, configurable: true, writable: true});
+  }
+
+  // Every element is an HTMLElement here. These classes tell them apart by
+  // tag, and are made when a page first asks for one.
+  function lazy(name, make) {
+    Object.defineProperty(globalThis, name, {
+      get() { const value = make(); expose(name, value); return value; },
+      set(value) { expose(name, value); },
+      configurable: true,
+    });
+  }
+  function elementClass(name, matches, base = HTMLElement) {
+    const made = {[name]: function() { throw new TypeError('Illegal constructor'); }}[name];
+    Object.setPrototypeOf(made, base);
+    made.prototype = Object.create(base.prototype, {
+      constructor: {value: made, configurable: true, writable: true},
+    });
+    Object.defineProperty(made, 'prototype', {writable: false});
+    Object.defineProperty(made, Symbol.hasInstance, {
+      value: el => el instanceof HTMLElement && matches(el[Symbol.toStringTag]),
+    });
+    return made;
+  }
+  for (const tag of `
+    Anchor Area Audio BR Base Body Button Canvas DList Data DataList Details Dialog Div
+    Embed FieldSet Form HR Head Heading Html IFrame Image Input LI Label Legend Link Map
+    Menu Meta Meter Mod OList Object OptGroup Option Output Paragraph Picture Pre
+    Progress Quote Script Select Slot Source Span Style Table TableCaption TableCell
+    TableCol TableRow TableSection Template TextArea Time Title Track UList Video`.trim().split(/\s+/)) {
+    const name = `HTML${tag}Element`;
+    const media = tag === 'Audio' || tag === 'Video';
+    lazy(name, () => elementClass(name, own => own === name, media ? HTMLMediaElement : HTMLElement));
+  }
+  lazy('HTMLMediaElement', () => elementClass('HTMLMediaElement',
+    own => own === 'HTMLAudioElement' || own === 'HTMLVideoElement'));
+
+  // SVG elements are plain elements here; these are for `instanceof`.
+  const svgClass = (name, base, matches) => lazy(name, () => {
+    const made = {[name]: function () { throw new TypeError('Illegal constructor'); }}[name];
+    Object.setPrototypeOf(made, base());
+    made.prototype = Object.create(base().prototype, {
+      constructor: {value: made, configurable: true, writable: true},
+    });
+    Object.defineProperty(made, Symbol.hasInstance, {
+      value: el => el instanceof Element && el.namespaceURI === 'http://www.w3.org/2000/svg' && matches(el.localName),
+    });
+    return made;
+  });
+  svgClass('SVGElement', () => Element, () => true);
+  svgClass('SVGSVGElement', () => SVGElement, name => name === 'svg');
+
+  let rest;
+  for (const name of `
+    TextEncoder TextDecoder TextEncoderStream TextDecoderStream ReadableStream
+    WritableStream TransformStream AbortController AbortSignal MessageChannel
+    MessagePort postMessage structuredClone reportError Blob File FileReader FormData
+    ResizeObserver WebSocket Image Option ErrorEvent PromiseRejectionEvent MessageEvent
+    ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent
+    SubmitEvent CloseEvent AnimationEvent TransitionEvent ClipboardEvent FocusEvent
+    InputEvent CompositionEvent TouchEvent PointerEvent WheelEvent DragEvent`.trim().split(/\s+/))
+    lazy(name, () => (rest ??= platform()(retarget))[name]);
+  const {prototype} = EventTarget;
+  expose('EventTarget', function EventTarget() {
+    if (!new.target) throw new TypeError("Class constructor EventTarget cannot be invoked without 'new'");
+    return (rest ??= platform()(retarget)).eventTarget(new.target);
+  });
+  EventTarget.prototype = prototype;
+
+  // Header names a page may not send, as the Fetch standard lists them.
+  const FORBIDDEN = /^(accept-charset|accept-encoding|access-control-request-.*|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*)$/;
+  const headerName = name => {
+    name = String(name).toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) throw new TypeError('Invalid header name');
+    return name;
+  };
+  const headerValue = value => {
+    value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+    if (/[\0\r\n]|[^\0-\xff]/.test(value)) throw new TypeError('Invalid header value');
+    return value;
+  };
+  class Headers {
+    #map = new Map();
+    constructor(init) {
+      if (init) for (const [k, v] of init[Symbol.iterator] ? init : Object.entries(init)) this.append(k, v);
+    }
+    append(k, v) {
+      k = headerName(k);
+      v = headerValue(v);
+      this.#map.set(k, this.#map.has(k) ? this.#map.get(k) + ', ' + v : v);
+    }
+    set(k, v) { this.#map.set(headerName(k), headerValue(v)); }
+    get(k) { return this.#map.get(String(k).toLowerCase()) ?? null; }
+    has(k) { return this.#map.has(String(k).toLowerCase()); }
+    delete(k) { this.#map.delete(String(k).toLowerCase()); }
+    forEach(fn, receiver) { for (const [k, v] of this) fn.call(receiver, v, k, this); }
+    *entries() { yield* [...this.#map].sort(([a], [b]) => a < b ? -1 : 1); }
+    *keys() { for (const [k] of this) yield k; }
+    *values() { for (const [, v] of this) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  expose('Headers', Headers);
+  // What the loader is to send of a page's own headers, one to a line.
+  const sent = headers => {
+    let lines = '';
+    for (const [k, v] of headers) if (!FORBIDDEN.test(k)) lines += k + ':' + v + '\n';
+    return lines;
+  };
+
+  class Request {
+    constructor(input, init = {}) {
+      const from = input instanceof Request ? input : null;
+      this.url = from?.url ?? new URL(input, document.baseURI ?? document.URL).href;
+      this.method = String(init.method ?? from?.method ?? 'GET').toUpperCase();
+      this.headers = new Headers(init.headers ?? from?.headers);
+      this.body = init.body ?? from?.body ?? null;
+      this.signal = init.signal ?? from?.signal ?? null;
+      this.credentials = init.credentials ?? from?.credentials ?? 'same-origin';
+    }
+    clone() { return new Request(this); }
+  }
+  expose('Request', Request);
+
+  class Response {
+    #body;
+    #used = false;
+    constructor(body = '', init = {}) {
+      this.#body = String(body);
+      this.status = init.status ?? 200;
+      this.url = init.url ?? '';
+      this.headers = new Headers(init.headers);
+    }
+    get ok() { return this.status >= 200 && this.status < 300; }
+    get bodyUsed() { return this.#used; }
+    async text() {
+      if (this.#used) throw new TypeError('Body already consumed');
+      this.#used = true;
+      return this.#body;
+    }
+    async json() { return JSON.parse(await this.text()); }
+    async bytes() { return new TextEncoder().encode(await this.text()); }
+    async arrayBuffer() { return (await this.bytes()).buffer; }
+    async blob() { return new Blob([await this.text()], {type: this.headers.get('content-type') ?? ''}); }
+    #stream;
+    get body() {
+      return this.#stream ??= new ReadableStream({pull: async c => { c.enqueue(await this.bytes()); c.close(); }}, {highWaterMark: 0});
+    }
+    clone() {
+      if (this.#used) throw new TypeError('Body already consumed');
+      return new Response(this.#body, this);
+    }
+  }
+  expose('Response', Response);
+  // What is put in a shadow root works for scripts, but is not rendered,
+  // serialized or part of the page's text.
+  const roots = new WeakMap();
+  Object.defineProperty(Element.prototype, 'attachShadow', {
+    configurable: true, writable: true, enumerable: false, value: function attachShadow({mode}) {
+      if (roots.has(this)) throw new DOMException('The element already has a shadow root', 'NotSupportedError');
+      const root = document.createDocumentFragment();
+      const holder = () => document.createElement('div');
+      Object.defineProperties(root, {host: {value: this}, mode: {value: mode}, innerHTML: {
+        get() { const box = holder(); box.append(root.cloneNode(true)); return box.innerHTML; },
+        set(html) { const box = holder(); box.innerHTML = html; root.replaceChildren(...box.childNodes); },
+      }});
+      roots.set(this, root);
+      return root;
+    },
+  });
+  Object.defineProperty(Element.prototype, 'shadowRoot', {
+    configurable: true, enumerable: false, get() {
+      const root = roots.get(this);
+      return root?.mode === 'open' ? root : null;
+    },
+  });
+  const isDialog = el => el.localName === 'dialog';
+  const dialog = el => {
+    if (!isDialog(el)) throw new TypeError('Illegal invocation');
+    return el;
+  };
+  const returned = new WeakMap();
+  const show = modal => function () {
+    if (dialog(this).hasAttribute('open')) {
+      if (modal) throw new DOMException('The dialog is already open', 'InvalidStateError');
+      return;
+    }
+    if (modal && !this.isConnected) throw new DOMException('The dialog is not in a document', 'InvalidStateError');
+    this.setAttribute('open', '');
+  };
+  // Every element shares one prototype, so these are on all of them. An
+  // `open` that means nothing to an element stays an ordinary property.
+  const property = (name, applies, get, set) => Object.defineProperty(HTMLElement.prototype, name, {
+    configurable: true, enumerable: false,
+    get() { return applies(this) ? get(this) : undefined; },
+    set(value) {
+      if (applies(this)) set(this, value);
+      else Object.defineProperty(this, name, {value, configurable: true, writable: true, enumerable: true});
+    },
+  });
+  property('open', el => isDialog(el) || el.localName === 'details',
+    el => el.hasAttribute('open'), (el, on) => { el.toggleAttribute('open', !!on); });
+  property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
+  const isSelect = el => el.localName === 'select';
+  const options = el => el.querySelectorAll('option');
+  property('options', isSelect, options, () => {});
+  property('selectedOptions', isSelect, el => [...options(el)].filter(option => option.selected), () => {});
+  property('selectedIndex', isSelect, el => [...options(el)].findIndex(option => option.selected),
+    (el, at) => { [...options(el)].forEach((option, i) => { option.selected = i === +at; }); });
+  property('index', el => el.localName === 'option',
+    el => Math.max(0, [...el.closest('select')?.querySelectorAll('option') ?? []].indexOf(el)), () => {});
+  property('text', el => /^(option|script|title|a)$/.test(el.localName),
+    el => el.localName === 'option' ? el.textContent.trim().replace(/\s+/g, ' ') : el.textContent,
+    (el, text) => { el.textContent = text; });
+  for (const [name, value] of Object.entries({
+    show: show(false),
+    showModal: show(true),
+    close(result) {
+      if (!dialog(this).hasAttribute('open')) return;
+      this.removeAttribute('open');
+      if (result !== undefined) returned.set(this, String(result));
+      setTimeout(() => this.dispatchEvent(new Event('close')));
+    },
+  })) Object.defineProperty(HTMLElement.prototype, name, {value, configurable: true, writable: true, enumerable: false});
+  expose('fetch', function fetch(input, init = {}) {
+    return new Promise((resolve, reject) => {
+      const request = input instanceof Request ? new Request(input, init) : init ?? {};
+      if (String(request.method ?? 'GET').toUpperCase() !== 'GET' || request.body != null)
+        throw new TypeError('Only GET requests are supported');
+      const headers = request.headers ? sent(new Headers(request.headers)) : '';
+      const signal = request.signal;
+      if (signal?.aborted) throw signal.reason;
+      signal?.addEventListener('abort', () => reject(signal.reason), {once: true});
+      submit(String(input instanceof Request ? input.url : input), false, (status, body, url, type) => {
+        if (!status) return reject(new TypeError('Failed to fetch'));
+        resolve(new Response(body, {status, url, headers: type ? [['content-type',type]] : []}));
+      }, headers);
+    });
+  });
+
+  class XMLHttpRequest {
+    #listeners = new Map();
+    addEventListener(type, fn) {
+      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+      this.#listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.#listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      retarget(event, this);
+      for (const fn of this.#listeners.get(event.type) ?? []) fn.call(this,event);
+      return !event.defaultPrevented;
+    }
+    #version = 0;
+    #sent = false;
+    #url;
+    #method;
+    #async;
+    #headers;
+    #type;
+    status = 0;
+    readyState = 0;
+    responseType = '';
+    response = null;
+    responseText = '';
+    responseURL = '';
+    #fire(type) {
+      const event = new Event(type);
+      this.dispatchEvent(event);
+      if (typeof this['on'+type] === 'function') this['on'+type](event);
+    }
+    #state(n) { this.readyState = n; this.#fire('readystatechange'); }
+    open(method, url, async = true) {
+      this.#method = String(method).toUpperCase();
+      this.#async = !!async;
+      this.#headers = new Headers();
+      this.#type = '';
+      this.#url = String(url);
+      this.#version++;
+      this.#sent = false;
+      this.status = 0;
+      this.response = null;
+      this.responseText = this.responseURL = '';
+      this.#state(1);
+    }
+    setRequestHeader(name, value) {
+      if (this.readyState !== 1 || this.#sent) throw new DOMException('Not open', 'InvalidStateError');
+      this.#headers.append(name, value);
+    }
+    getResponseHeader(name) {
+      return this.#type && String(name).toLowerCase() === 'content-type' ? this.#type : null;
+    }
+    getAllResponseHeaders() { return this.#type ? `content-type: ${this.#type}\r\n` : ''; }
+    abort() {
+      this.#version++;
+      if (this.#sent) {
+        this.#sent = false;
+        this.status = 0;
+        this.#state(4);
+        this.#fire('abort');
+        this.#fire('loadend');
+      }
+      this.readyState = 0;
+    }
+    send() {
+      if (this.readyState !== 1 || this.#sent) throw new DOMException('Not open', 'InvalidStateError');
+      const supported = this.#method === 'GET' && this.#async;
+      if (!supported) console.warn('Only asynchronous GET requests are supported');
+      if (!this.#async) throw new DOMException('Failed to load', 'NetworkError');
+      this.#sent = true;
+      const version = this.#version;
+      const finish = (status, body, url, type = '') => {
+        if (version !== this.#version) return;
+        this.#type = type;
+        this.status = status;
+        if (status) {
+          this.responseURL = url;
+          this.#state(2);
+          if (version !== this.#version) return;
+          this.#state(3);
+          if (version !== this.#version) return;
+          if (this.responseType === 'json') {
+            try { this.response = JSON.parse(body); } catch { this.response = null; }
+          } else this.response = this.responseText = body;
+        }
+        this.#sent = false;
+        this.#state(4);
+        this.#fire(status ? 'load' : 'error');
+        this.#fire('loadend');
+      };
+      if (!supported) return void queueMicrotask(() => finish(0));
+      try { submit(this.#url, true, finish, sent(this.#headers)); }
+      catch { queueMicrotask(() => finish(0)); }
+    }
+  }
+  for (const [i, key] of ['UNSENT','OPENED','HEADERS_RECEIVED','LOADING','DONE'].entries()) {
+    for (const obj of [XMLHttpRequest, XMLHttpRequest.prototype])
+      Object.defineProperty(obj, key, {value:i, enumerable:true});
+  }
+  expose('XMLHttpRequest', XMLHttpRequest);
+
+  const decode = s => {
+    s = s.replace(/\+/g, ' ');
+    try { return decodeURIComponent(s); } catch { return s; }
+  };
+  const encode = s => encodeURIComponent(s).replace(/%20/g, '+')
+    .replace(/[!'()~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  // `url.searchParams`, made when a page first asks for one.
+  let paramsOf;
+  const urlParams = new WeakMap();
+  class URLSearchParams {
+    #pairs = [];
+    // The URL these are of, and its query when last looked at.
+    #url = null;
+    #query = '';
+    static {
+      paramsOf = url => {
+        let params = urlParams.get(url);
+        if (!params) {
+          params = new URLSearchParams();
+          params.#url = url;
+          urlParams.set(url, params);
+        }
+        if (params.#query !== url.search) {
+          params.#query = url.search;
+          params.#pairs = new URLSearchParams(url.search).#pairs;
+        }
+        return params;
+      };
+    }
+    #save() {
+      if (!this.#url) return;
+      this.#url.search = this.toString();
+      this.#query = this.#url.search;
+    }
+    constructor(init = '') {
+      if (init && typeof init === 'object') {
+        for (const pair of init[Symbol.iterator] ? init : Object.entries(init)) {
+          const parts = Array.from(pair, String);
+          if (parts.length !== 2) throw new TypeError('Expected a name and value');
+          this.#pairs.push(parts);
+        }
+      } else for (const pair of String(init).replace(/^\?/, '').split('&')) {
+        if (!pair) continue;
+        const [k, ...rest] = pair.split('=');
+        this.#pairs.push([decode(k),decode(rest.join('='))]);
+      }
+    }
+    get size() { return this.#pairs.length; }
+    get(name) { return this.#pairs.find(([k]) => k === String(name))?.[1] ?? null; }
+    getAll(name) { return this.#pairs.filter(([k]) => k === String(name)).map(p => p[1]); }
+    has(name, value) { return this.#pairs.some(([k,v]) => k === String(name) && (value === undefined || v === String(value))); }
+    append(k, v) { this.#pairs.push([String(k),String(v)]); this.#save(); }
+    delete(name, value) {
+      this.#pairs = this.#pairs.filter(([k,v]) => k !== String(name) || (value !== undefined && v !== String(value)));
+      this.#save();
+    }
+    set(name, value) {
+      const i = this.#pairs.findIndex(([k]) => k === String(name));
+      this.#pairs = this.#pairs.filter(([k]) => k !== String(name));
+      this.#pairs.splice(i < 0 ? this.size : i, 0, [String(name),String(value)]);
+      this.#save();
+    }
+    sort() { this.#pairs.sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0); this.#save(); }
+    *entries() { for (const [k,v] of this.#pairs) yield [k,v]; }
+    *keys() { for (const [k] of this.#pairs) yield k; }
+    *values() { for (const [,v] of this.#pairs) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+    forEach(fn, receiver) { for (const [k,v] of this) fn.call(receiver,v,k,this); }
+    toString() { return this.#pairs.map(([k,v]) => encode(k)+'='+encode(v)).join('&'); }
+  }
+  expose('URLSearchParams', URLSearchParams);
+  Object.defineProperty(URL.prototype, 'searchParams', {
+    configurable: true, enumerable: true, get() { return paramsOf(this); },
+  });
+
+  // Marks and measures are made but not kept: there is no timeline to read.
+  const entry = (name, entryType, startTime, duration, detail = null) => ({name: String(name), entryType, startTime, duration, detail});
+  Object.assign(performance, {
+    mark: (name, options) => entry(name, 'mark', options?.startTime ?? performance.now(), 0, options?.detail),
+    measure: (name, options) => entry(name, 'measure', 0, performance.now(), options?.detail),
+    clearMarks() {}, clearMeasures() {}, clearResourceTimings() {}, setResourceTimingBufferSize() {},
+  });
+  Object.defineProperty(performance, 'timing', {configurable: true, get() {
+    // Without a record of each step, all of them are when the load began.
+    const start = Math.round(performance.timeOrigin);
+    return Object.fromEntries(`navigationStart fetchStart domainLookupStart domainLookupEnd connectStart
+      connectEnd requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart
+      domContentLoadedEventEnd domComplete loadEventStart loadEventEnd`.split(/\s+/).map(name => [name, start]));
+  }});
+
+  const stores = new WeakMap();
+  // No storage copies or lookups unless a page actually accesses an area.
+  class Area extends Map {
+    constructor(local) {
+      super();
+      this.local = local;
+      for (const [k,v] of JSON.parse(storage(local))) super.set(k,v);
+    }
+    save() { storage(this.local, JSON.stringify([...this])); }
+    set(k,v) {
+      const old = this.get(k);
+      super.set(k,v);
+      try { this.save(); } catch (e) {
+        if (old === undefined) super.delete(k); else super.set(k,old);
+        throw e;
+      }
+      return this;
+    }
+    delete(k) { const removed = super.delete(k); if (removed) this.save(); return removed; }
+    clear() { super.clear(); this.save(); }
+  }
+  class Storage {
+    get length() { return stores.get(this).size; }
+    key(i) { return [...stores.get(this).keys()][i >>> 0] ?? null; }
+    getItem(k) { return stores.get(this).get(String(k)) ?? null; }
+    setItem(k,v) { stores.get(this).set(String(k),String(v)); }
+    removeItem(k) { stores.get(this).delete(String(k)); }
+    clear() { stores.get(this).clear(); }
+  }
+  expose('Storage',Storage);
+  for (const name of ['localStorage','sessionStorage']) {
+    let data;
+    const area = new Proxy(new Storage(), {
+      get: (t,k,r) => k in t ? Reflect.get(t,k,r) : data.get(k),
+      set(t,k,v) { data.set(k,String(v)); return true; },
+      deleteProperty(t,k) { data.delete(k); return true; },
+      has: (t,k) => k in t || data.has(k),
+      ownKeys: () => [...data.keys()],
+      getOwnPropertyDescriptor: (t,k) => data.has(k)
+        ? {value:data.get(k), writable:true, enumerable:true, configurable:true} : undefined
+    });
+    Object.defineProperty(globalThis,name,{get() {
+      if (!data) {
+        data = new Area(name === 'localStorage');
+        stores.set(area,data);
+      }
+      return area;
+    }, configurable:true});
+  }
+})

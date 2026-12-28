@@ -1,0 +1,806 @@
+# Stint by example
+
+Every command, with an example you can copy and what it prints. Start with
+[setup](#1-set-up), then jump to what you need.
+
+| I want to | Use |
+|---|---|
+| Read a page as text or HTML | [`stint fetch`](#2-read-pages-stint-fetch) |
+| Get links, tables, Markdown or matching elements | [`stint query`](#3-extract-data-stint-query) |
+| Run JavaScript in a page | [`stint eval`, `stint run`](#4-run-javascript-stint-eval-and-stint-run) |
+| Turn a page's requests into an API client | [`stint api`](#5-write-an-api-client-stint-api) |
+| Save an image or a PDF | [`stint screenshot`, `stint pdf`](#6-save-images-and-pdfs) |
+| Read HTML I already saved | [`stint extract`](#7-read-saved-html-stint-extract) |
+| Give an AI agent a browser | [`stint mcp`](#8-connect-an-ai-agent-stint-mcp) |
+| Call Stint over HTTP, or from Selenium | [`stint serve`](#9-use-it-over-http-stint-serve) |
+| Use Playwright, Puppeteer or raw DevTools | [`stint cdp`](#10-use-playwright-or-puppeteer-stint-cdp) |
+| Call it from Rust | [`stint_core`](#11-use-it-from-rust) |
+
+## 1. Set up
+
+Build Stint from the repository's root and put it on your `PATH`:
+
+```sh
+cargo build --release -p stint-cli
+export PATH="$PWD/target/release:$PATH"
+stint --version
+```
+
+`stint --help` lists the commands and `stint fetch --help` one command's options.
+
+### The demo shop
+
+The examples use a small local site, so their output is the same for you.
+Save this as `shop.py` in an empty folder and run `python3 shop.py` in a
+second terminal. It serves `http://127.0.0.1:3000/`. To try a real site,
+use its address instead.
+
+<details>
+<summary><code>shop.py</code></summary>
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
+
+PAGE = """<!doctype html><html><head><title>Tea shop</title>
+<meta name="description" content="A small demo shop">
+<style>h1 { color: green } table { width: 300px }</style></head><body>
+<h1>Loading</h1>
+<p>Open <b>daily</b>. See <a href="/about">about us</a>.</p>
+<ul id="teas"></ul>
+<table><tr><th>Size</th><th>Price</th></tr><tr><td>Small</td><td>3</td></tr></table>
+<input id="search" placeholder="Search"><button id="go">Search</button>
+<p id="late"></p>
+<script>
+fetch('/api/teas?page=1').then(r => r.json()).then(teas => {
+  document.querySelector('h1').textContent = 'Tea shop';
+  document.querySelector('#teas').innerHTML = teas.map(t => `<li>${t.name}</li>`).join('');
+  console.log('loaded', teas.length);
+});
+fetch('/api/teas/1');
+document.querySelector('#go').addEventListener('click', () => {
+  const q = document.querySelector('#search').value;
+  fetch('/api/search?q=' + encodeURIComponent(q)).then(r => r.json())
+    .then(found => { document.title = found.length + ' found'; });
+});
+setTimeout(() => { document.querySelector('#late').textContent = 'Fresh stock'; }, 500);
+</script></body></html>"""
+TEAS = [
+    {"id": 1, "name": "Assam", "price": 4.5},
+    {"id": 2, "name": "Sencha", "price": 6, "sale": True},
+]
+
+
+class Shop(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        kind, status = "application/json", 200
+        if path == "/":
+            kind, body = "text/html", PAGE
+        elif path == "/about":
+            kind, body = "text/html", "<title>About</title><h1>About us</h1>"
+        elif path == "/api/teas":
+            body = json.dumps(TEAS)
+        elif path == "/api/teas/1":
+            body = json.dumps(TEAS[0])
+        elif path == "/api/search":
+            body = json.dumps(TEAS[:1])
+        else:
+            status, body = 404, "{}"
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", 3000), Shop).serve_forever()
+```
+
+</details>
+
+## 2. Read pages: `stint fetch`
+
+### Text
+
+```sh
+stint fetch http://127.0.0.1:3000/
+```
+
+```text
+Tea shop
+Open daily. See about us.
+Assam
+Sencha
+Size	Price
+Small	3
+Search
+```
+
+The tea names come from the page's own `fetch` call: Stint ran its scripts.
+
+### HTML after the scripts ran
+
+```sh
+stint fetch --dump html http://127.0.0.1:3000/
+```
+
+### Wait for late content
+
+Timers due after the load do not run unless you give the page time. The
+shop adds a line after 500 ms:
+
+```sh
+stint fetch --settle 1000 http://127.0.0.1:3000/
+```
+
+The output now ends with `Fresh stock`. If a page looks incomplete, try
+`--settle` first.
+
+### Without scripts or timers
+
+```sh
+stint fetch --no-scripts http://127.0.0.1:3000/
+stint fetch --no-timers http://127.0.0.1:3000/
+```
+
+Without scripts the heading is still `Loading` and the list is empty.
+
+### What the page logged
+
+```sh
+stint fetch --dump none --console http://127.0.0.1:3000/
+```
+
+```text
+[log] loaded 2
+```
+
+This goes to stderr, and includes uncaught errors. It is the first thing
+to check when a page does not work.
+
+### JSON, for scripts
+
+One line per page:
+
+```sh
+stint fetch --json --dump none http://127.0.0.1:3000/ http://127.0.0.1:3000/about
+```
+
+```json
+{"url":"http://127.0.0.1:3000/about","status":200,"challenge":false,"mime":"text/html","bytes":37,"state":"loaded","error":null,"scripts":0,"timers":0,"timings":{"response_ms":0,"dom_content_loaded_ms":2,"load_ms":2},"console":[]}
+```
+
+With `--dump text` or `--dump html`, the object also has a `text` or `html`
+field. `state` is one of:
+
+| `state` | Meaning |
+|---|---|
+| `loaded` | The whole page arrived |
+| `truncated` | The network ran out of time or bytes. What arrived was parsed |
+| `script-limit` | Scripts were stopped. The rest was parsed without them |
+| `failed` | Nothing could be loaded. See `error` |
+
+### Many pages, one process
+
+This is the fastest way to read many pages: they share the process, its
+connections and its cookies.
+
+```sh
+printf '%s\n' http://127.0.0.1:3000/ http://127.0.0.1:3000/about | stint fetch --stdin --json --dump text
+```
+
+A program can keep stdin open, write one address, and read one line back:
+
+```python
+# many.py
+import json
+import subprocess
+
+stint = subprocess.Popen(
+    ["stint", "fetch", "--stdin", "--json", "--dump", "text"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+)
+for path in ["/", "/about"]:
+    stint.stdin.write(f"http://127.0.0.1:3000{path}\n")
+    stint.stdin.flush()
+    page = json.loads(stint.stdout.readline())
+    print(page["status"], page["text"].splitlines()[0])
+stint.stdin.close()
+stint.wait()
+```
+
+```text
+200 Tea shop
+200 About us
+```
+
+Use separate processes for unrelated users, since cookies are shared.
+
+### Headers, language, browser identity and proxy
+
+```sh
+stint fetch --header 'Authorization: Bearer TOKEN' --header 'X-Team: tea' http://127.0.0.1:3000/
+stint fetch --language 'de-DE,de;q=0.9' http://127.0.0.1:3000/
+stint fetch --user-agent 'my-crawler/1.0' http://127.0.0.1:3000/
+stint fetch --browser chrome --platform windows http://127.0.0.1:3000/
+stint fetch --proxy none http://127.0.0.1:3000/
+```
+
+- `--header` is sent with every request the page causes, so use a secret
+  only on pages whose resources you trust.
+- `--browser` takes `chrome`, `firefox` or `safari`. `--platform` takes
+  `windows`, `macos`, `linux`, `android` or `ios`.
+- For a proxy, pass its address: `--proxy http://127.0.0.1:8080`.
+  `none` connects directly. The default follows your environment.
+
+### Limits
+
+```sh
+stint fetch --timeout 5 --script-timeout 2 --max-bytes 1000000 http://127.0.0.1:3000/
+```
+
+Times are in seconds. The defaults are 30 seconds for a load, 10 for one
+script and 16 MiB for a document.
+
+### Errors and exit codes
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every page loaded, including pages that answered 404 or 500 |
+| 1 | A page could not be loaded |
+| 2 | The command line is wrong |
+
+An HTTP error still prints the body, and is named on stderr. In a script,
+check `status` in the JSON too:
+
+```sh
+stint fetch --json --dump none http://127.0.0.1:3000/nope | python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])'
+```
+
+```text
+404
+```
+
+If `challenge` is `true`, the site wants to verify a browser. Use its
+official API, or [save the page yourself](#7-read-saved-html-stint-extract).
+
+## 3. Extract data: `stint query`
+
+### Elements by CSS selector
+
+```sh
+stint query http://127.0.0.1:3000/ --selector '#teas li'
+```
+
+```json
+["Assam","Sencha"]
+```
+
+### Links
+
+```sh
+stint query http://127.0.0.1:3000/ --format links
+```
+
+```json
+[{"href":"http://127.0.0.1:3000/about","text":"about us"}]
+```
+
+### Tables
+
+```sh
+stint query http://127.0.0.1:3000/ --format tables
+```
+
+```json
+[[["Size","Price"],["Small","3"]]]
+```
+
+That is a list of tables, each a list of rows, each a list of cells.
+
+### Title and meta tags
+
+```sh
+stint query http://127.0.0.1:3000/ --format metadata
+```
+
+```json
+{"canonical":null,"meta":[{"content":"A small demo shop","name":"description"}],"title":"Tea shop","url":"http://127.0.0.1:3000/"}
+```
+
+### Markdown, text and HTML
+
+```sh
+stint query http://127.0.0.1:3000/ --format markdown
+stint query http://127.0.0.1:3000/ --format text
+stint query http://127.0.0.1:3000/ --format html
+stint query --settle 1000 http://127.0.0.1:3000/ --selector '#teas li'
+```
+
+Markdown keeps headings, links, lists and emphasis. It does not lay out
+tables, so use `--format tables` for those.
+
+## 4. Run JavaScript: `stint eval` and `stint run`
+
+### One expression
+
+```sh
+stint eval http://127.0.0.1:3000/ --script 'document.title'
+```
+
+```json
+"Tea shop"
+```
+
+### Await a promise
+
+The result is printed as JSON. A promise is awaited:
+
+```sh
+stint eval http://127.0.0.1:3000/ --script 'fetch("/api/teas").then(r => r.json())'
+```
+
+```json
+[{"id":1,"name":"Assam","price":4.5},{"id":2,"name":"Sencha","price":6,"sale":true}]
+```
+
+### A script file
+
+The value of the last expression is printed.
+
+```js
+// names.js
+Array.from(document.querySelectorAll('#teas li'), li => li.textContent.toUpperCase());
+```
+
+```sh
+stint run names.js --url http://127.0.0.1:3000/
+```
+
+```json
+["ASSAM","SENCHA"]
+```
+
+Without `--url`, the file runs in a blank page.
+
+### Fill a form and click
+
+```js
+// search.js
+(async () => {
+  document.querySelector('#search').value = 'assam';
+  document.querySelector('#go').click();
+  while (document.title === 'Tea shop') await new Promise(done => setTimeout(done, 20));
+  return document.title;
+})();
+```
+
+```sh
+stint run search.js --url http://127.0.0.1:3000/
+```
+
+```json
+"1 found"
+```
+
+## 5. Write an API client: `stint api`
+
+Many pages arrive almost empty and then ask their own server for the data.
+`stint api` finds those requests, so a script can ask for the data itself
+instead of reading it off the page.
+
+It works in four steps:
+
+1. **Load.** The page is loaded and its scripts run, as with `stint fetch`.
+2. **Watch.** Each `fetch` and `XMLHttpRequest` call the page makes is
+   noted. `--settle MS` keeps watching after the load (1000 by default), so
+   raise it for a page that asks late: `--settle 5000`.
+3. **Group.** Calls to one path become one endpoint. Parts that look like
+   identifiers become parameters, and the answers of all its calls are
+   merged into one description of their structure.
+4. **Write.** The description is printed as JSON. With `-o` a ready client
+   is written too.
+
+### See what a page requests
+
+```sh
+stint api http://127.0.0.1:3000/
+```
+
+It prints each endpoint with its parameters and a JSON Schema of its
+answer. This is one of the two, shortened:
+
+```json
+{
+  "method": "GET",
+  "path": "/api/teas/{tea_id}",
+  "query": [],
+  "calls": 1,
+  "statuses": [200],
+  "mime": "application/json",
+  "response": {
+    "type": "object",
+    "properties": {"id": {"type": "integer"}, "name": {"type": "string"}, "price": {"type": "number"}},
+    "required": ["id", "name", "price"]
+  }
+}
+```
+
+The page asked for `/api/teas/1`. The number became a parameter.
+
+| Field | What it says |
+| --- | --- |
+| `path` | The address without the origin. `{tea_id}` is a part you fill in. |
+| `query` | The names after `?`. `always_sent` is false when only some calls had it. |
+| `calls` | How many times the page asked. |
+| `statuses` | The HTTP statuses it got. |
+| `mime` | The type of the answer. |
+| `response` | A JSON Schema of the answer: its fields and their types. |
+
+The values the page sent and received are left out, so a report can be
+shared after a look through it. To see the values, open the
+site in a browser and look at its network panel.
+
+Save the report, or list only the paths with [jq](https://jqlang.org):
+
+```sh
+stint api http://127.0.0.1:3000/ > api.json
+jq -r '.endpoints[] | "\(.calls)  \(.path)"' api.json
+```
+
+### When `endpoints` is empty
+
+The page made no request that Stint can see. The usual reasons are:
+
+- the data was already in the HTML, so `stint query` can read it;
+- the request comes later: try `--settle 5000`;
+- a script stopped with an error: `stint fetch --console URL` shows it;
+- the page uses `POST`, another domain or a WebSocket, which Stint does not
+  support;
+- the site wants a login or answered with a check for robots.
+
+### Write a client
+
+The file's extension picks the language. An existing file is never
+overwritten.
+
+```sh
+stint api -o shop_client.py http://127.0.0.1:3000/
+stint api -o shop_client.mjs http://127.0.0.1:3000/
+stint api -o shop_client.ts http://127.0.0.1:3000/
+```
+
+```python
+# use_client.py
+from shop_client import Client
+
+shop = Client("http://127.0.0.1:3000")
+print(shop.get_teas({"page": 1})[0]["name"])
+print(shop.get_teas_by_id(1)["price"])
+```
+
+```js
+// use_client.mjs
+import {Client} from './shop_client.mjs';
+
+const shop = new Client('http://127.0.0.1:3000');
+console.log((await shop.getTeas({page: 1}))[0].name);
+console.log((await shop.getTeasById(1)).price);
+```
+
+Both print `Assam` and `4.5`. If the API needs a login, pass its headers:
+`Client(origin, headers={"Authorization": "Bearer ..."})` in Python,
+`new Client(origin, {headers: {Authorization: 'Bearer ...'}})` in
+JavaScript.
+
+### Cover several pages, and check the endpoints
+
+```sh
+stint api --check http://127.0.0.1:3000/ http://127.0.0.1:3000/about
+```
+
+Pages must be of one origin. `--check` requests each endpoint again
+without cookies and adds `"check": "ok"`, or the reason it failed, and
+then exits with 1. `HTTP 401` there means the endpoint needs a login.
+
+To include requests that only a click causes, use the
+[MCP `api` tool](#8-connect-an-ai-agent-stint-mcp).
+
+### The simpler forms
+
+`fetch` can list the calls in its report, or write a small JavaScript
+module with one `get(base, path, query)`:
+
+```sh
+stint fetch --json --dump none --trace-api http://127.0.0.1:3000/
+stint fetch --dump none --api-client paths.mjs http://127.0.0.1:3000/
+```
+
+The trace shows paths as they were, identifiers included.
+
+## 6. Save images and PDFs
+
+```sh
+stint screenshot http://127.0.0.1:3000/ -o shop.png
+stint screenshot http://127.0.0.1:3000/ --format jpeg -o shop.jpg
+stint screenshot --settle 6000 http://127.0.0.1:3000/ -o slow.png
+stint pdf http://127.0.0.1:3000/ -o shop.pdf
+```
+
+Images are 1280 × 720, the first screen. The PDF has one page. Existing
+files are not overwritten: `File exists` means you need another name.
+
+Both keep running the page for up to two seconds after it loads, so late
+values can arrive. If some are still missing, raise that with `--settle`,
+in milliseconds. It goes after `screenshot` or `pdf`, not before.
+
+The built-in renderer approximates layout. For exact CSS or PDFs of
+several pages, see [native snapshots](README.md#native-snapshots) for the
+optional Chrome and WeasyPrint renderers.
+
+## 7. Read saved HTML: `stint extract`
+
+No network and no scripts:
+
+```sh
+echo '<h1>Saved</h1><p>page</p>' | stint extract
+```
+
+```text
+Saved
+page
+```
+
+For a file, use `stint extract < page.html`. On macOS,
+`pbpaste | stint extract` reads HTML you copied.
+
+## 8. Connect an AI agent: `stint mcp`
+
+For Claude Code, from the repository's root:
+
+```sh
+claude mcp add stint -- "$PWD/target/release/stint" mcp
+```
+
+Other MCP clients usually take a configuration like this one. Use the
+absolute path.
+
+```json
+{
+  "mcpServers": {
+    "stint": {"command": "/path/to/stint/target/release/stint", "args": ["mcp"]}
+  }
+}
+```
+
+Then ask, for example: "Use stint to open http://127.0.0.1:3000/, search
+for assam, and write a Python client for the API it uses."
+
+| Tool | Arguments | Does |
+|---|---|---|
+| `navigate` | `url` | Opens a page in the session's tab |
+| `fetch` | `url`, `format`, `selector` | Opens a page and extracts from it |
+| `read` | `format`, `selector` | Extracts from the open page |
+| `click` | `selector` | Clicks the first match |
+| `fill` | `selector`, `value` | Sets a field |
+| `evaluate` | `script` | Runs JavaScript and returns its result |
+| `screenshot` | `settle` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
+| `api` | `url`, `language` | Describes the page's endpoints, or writes a client |
+
+`format` takes the same values as `stint query`. For `api`, `language` is
+`javascript`, `typescript` or `python`.
+
+### Try it without a client
+
+MCP is one JSON message per line. This session records a page's requests,
+searches, and asks for a client that includes the search:
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"api","arguments":{"url":"http://127.0.0.1:3000/"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fill","arguments":{"selector":"#search","value":"assam"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"click","arguments":{"selector":"#go"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"document.title"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"api","arguments":{"language":"python"}}}
+```
+
+Save it as `session.jsonl` and run:
+
+```sh
+stint mcp < session.jsonl
+```
+
+The fifth answer holds `"1 found"`, and the sixth a client with a
+`get_search` method.
+
+## 9. Use it over HTTP: `stint serve`
+
+Start it in one terminal. It listens on this machine only.
+
+```sh
+stint serve --port 4444
+```
+
+Use `127.0.0.1` in the examples below. `localhost` answers 403.
+
+### Extract with curl
+
+```sh
+curl -d '{"url":"http://127.0.0.1:3000/","format":"links"}' http://127.0.0.1:4444/fetch
+curl -d '{"url":"http://127.0.0.1:3000/","selector":"#teas li"}' http://127.0.0.1:4444/fetch
+```
+
+```json
+{"content":"[\"Assam\",\"Sencha\"]","status":200,"url":"http://127.0.0.1:3000/"}
+```
+
+`content` is a string. For selectors, links, metadata and tables it holds
+JSON, so parse it once more.
+
+### MCP over HTTP
+
+Point a client that supports Streamable HTTP at
+`http://127.0.0.1:4444/mcp`.
+
+### Selenium
+
+The Node examples from here on need their client library. The repository
+pins tested versions: run `npm ci --prefix benchmarks --ignore-scripts`
+and save the files in `benchmarks/`.
+
+```js
+// selenium.mjs
+import {Builder, By} from 'selenium-webdriver';
+
+const driver = await new Builder().usingServer('http://127.0.0.1:4444').forBrowser('stint').build();
+try {
+  await driver.get('http://127.0.0.1:3000/');
+  console.log(await driver.findElement(By.css('h1')).getText());
+  await driver.findElement(By.css('#search')).sendKeys('assam');
+  await driver.findElement(By.css('#go')).click();
+  console.log(await driver.getTitle());
+} finally {
+  await driver.quit();
+}
+```
+
+It prints `Tea shop` and `1 found`. Only CSS selectors find elements.
+
+## 10. Use Playwright or Puppeteer: `stint cdp`
+
+Start it in one terminal. The default port is 9222, which Chrome's own
+debugging also uses, so these examples take another.
+
+```sh
+stint cdp --port 9333
+```
+
+### Playwright
+
+```js
+// playwright.mjs
+import {chromium} from 'playwright-core';
+
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
+const page = await (await browser.newContext()).newPage();
+await page.goto('http://127.0.0.1:3000/');
+console.log(await page.locator('#teas li').allTextContents());
+await page.click('#search');
+await page.keyboard.type('assam');
+await page.click('#go');
+await page.waitForFunction(() => document.title !== 'Tea shop');
+console.log(await page.title());
+await browser.close();
+```
+
+It prints `[ 'Assam', 'Sencha' ]` and `1 found`.
+
+### Puppeteer
+
+```js
+// puppeteer.mjs
+import puppeteer from 'puppeteer-core';
+import {writeFileSync} from 'node:fs';
+
+const browser = await puppeteer.connect({browserURL: 'http://127.0.0.1:9333'});
+const page = await browser.newPage();
+await page.goto('http://127.0.0.1:3000/');
+console.log(await page.$$eval('#teas li', items => items.map(li => li.textContent)));
+writeFileSync('puppeteer.png', await page.screenshot());
+await page.close();
+browser.disconnect();
+```
+
+### Raw DevTools and WebDriver BiDi
+
+Both speak JSON over a WebSocket: DevTools at `/devtools/page/1`, BiDi at
+`/session`. Wait for each answer before sending the next message.
+
+```js
+// sockets.mjs
+import WebSocket from 'ws';
+
+async function connect(path) {
+  const socket = new WebSocket('ws://127.0.0.1:9333' + path);
+  const waiting = new Map();
+  let id = 0;
+  socket.on('message', data => {
+    const message = JSON.parse(data);
+    waiting.get(message.id)?.(message.result);
+  });
+  await new Promise(done => socket.once('open', done));
+  return {
+    close: () => socket.close(),
+    send: (method, params) => new Promise(done => {
+      waiting.set(++id, done);
+      socket.send(JSON.stringify({id, method, params}));
+    }),
+  };
+}
+
+const url = 'http://127.0.0.1:3000/';
+
+const devtools = await connect('/devtools/page/1');
+await devtools.send('Page.navigate', {url});
+console.log(await devtools.send('Runtime.evaluate', {expression: 'document.title', returnByValue: true}));
+devtools.close();
+
+const bidi = await connect('/session');
+await bidi.send('session.new', {capabilities: {}});
+const {context} = await bidi.send('browsingContext.create', {type: 'tab'});
+await bidi.send('browsingContext.navigate', {context, url});
+console.log(await bidi.send('script.evaluate', {expression: 'document.title', target: {context}, awaitPromise: true}));
+bidi.close();
+```
+
+## 11. Use it from Rust
+
+`stint_core` loads a page on the calling thread. The network needs a tokio
+runtime running elsewhere. Save this as `crates/stint-core/examples/read.rs`
+in the repository:
+
+```rust
+use std::time::Duration;
+
+use stint_core::{Options, load};
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let options = Options {
+        settle: Duration::from_millis(1000),
+        trace_api: true,
+        ..Options::default()
+    };
+    let outcome = load(runtime.handle(), "http://127.0.0.1:3000/", &options);
+    println!("{:?} {:?}", outcome.status, outcome.state);
+    print!("{}", outcome.text());
+    for call in &outcome.api_calls {
+        println!("{} {}", call.status, call.path);
+    }
+}
+```
+
+```sh
+cargo run --release -p stint-core --example read
+```
+
+## What to expect
+
+- Pages can make same-origin `GET` requests, with headers of their own.
+  Sites that load data with `POST` or from another domain will look
+  incomplete. Check with `--console`.
+- Some sites, search engines among them, answer an unknown browser with a
+  check page that has no text. Stint does not try to get past those.
+- A WebSocket a page opens never connects, so prices or messages that
+  arrive only that way stay as they were when the page loaded.
+- `serve` and `cdp` have no password. Keep their ports on this machine.
+- Load and automate only sites you are allowed to.
+
+The [README](README.md) has the details and limits of each part.
