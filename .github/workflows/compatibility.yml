@@ -20,6 +20,9 @@ jobs:
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
+      # The cache keeps V8's build record but drops the library it downloaded
+      # (target/*/build/gn_out), so have its build script run again.
+      - run: cargo clean -p v8
       - run: npm ci --prefix benchmarks --ignore-scripts
       - run: cargo build --locked -p stint-cli
       - run: node benchmarks/compat/run.mjs --chrome --repeat 3 --baseline benchmarks/compat/baseline.json

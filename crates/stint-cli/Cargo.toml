@@ -31,6 +31,7 @@ base64 = "0.22"
 
 [dev-dependencies]
 stint-testing.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

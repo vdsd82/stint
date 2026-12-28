@@ -42,6 +42,9 @@ jobs:
       - uses: taiki-e/install-action@cargo-zigbuild
         if: runner.os == 'Linux'
       - uses: Swatinem/rust-cache@v2
+      # The cache keeps V8's build record but drops the library it downloaded
+      # (target/*/build/gn_out), so have its build script run again.
+      - run: cargo clean -p v8 --release --target ${{ matrix.target }}
       - name: Build
         run: cargo ${{ runner.os == 'Linux' && 'zigbuild' || 'build' }} --locked --release --target ${{ matrix.target }} -p stint-cli
       - name: Package
