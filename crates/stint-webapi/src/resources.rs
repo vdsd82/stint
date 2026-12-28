@@ -4,12 +4,142 @@ use crate::interop::{self, Args, Rv};
 use stint_js::{Engine, JsError};
 use v8::{Global, PinScope};
 
-pub struct Pending {
+/// How a request treats another origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The server must agree to it.
+    Cors,
+    /// The page cannot read the answer.
+    NoCors,
+}
+
+/// When a request carries cookies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Include {
+    Never,
+    SameOrigin,
+    Always,
+}
+
+impl Include {
+    pub fn same_origin(self) -> bool {
+        self != Self::Never
+    }
+    pub fn other_origins(self) -> bool {
+        self == Self::Always
+    }
+}
+
+/// A request a script made.
+#[derive(Clone, Debug)]
+pub struct Call {
     pub url: String,
     pub xhr: bool,
+    pub method: String,
+    pub body: Option<Vec<u8>>,
     /// Headers the page set itself.
     pub headers: Vec<(String, String)>,
+    /// Whether it goes to another origin than the page's.
+    pub cross_origin: bool,
+    pub mode: Mode,
+    pub credentials: Include,
+}
+
+pub struct Pending {
+    pub call: Call,
     callback: Global<v8::Function>,
+}
+
+/// Whether any page may send this header anywhere, since a form could have
+/// caused much the same request.
+pub fn simple_header(name: &str, value: &str) -> bool {
+    let odd = |byte: u8| (byte < 0x20 && byte != b'\t') || b"\"():<>?@[\\]{}\x7f".contains(&byte);
+    if value.len() > 128 {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "accept" => !value.bytes().any(odd),
+        "accept-language" | "content-language" => value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" *,-.;=".contains(&byte)),
+        "content-type" => {
+            let essence = value.split(';').next().unwrap_or_default().trim();
+            !value.bytes().any(odd)
+                && [
+                    "application/x-www-form-urlencoded",
+                    "multipart/form-data",
+                    "text/plain",
+                ]
+                .iter()
+                .any(|simple| essence.eq_ignore_ascii_case(simple))
+        }
+        _ => false,
+    }
+}
+
+/// How far inside a host is: 0 on the internet, 1 on a private network, 2
+/// on this machine. Names are taken at their word, not looked up.
+fn depth(url: &url::Url) -> u8 {
+    let v4 = |ip: std::net::Ipv4Addr| {
+        let [a, b, ..] = ip.octets();
+        if ip.is_loopback() || ip.is_unspecified() {
+            2
+        } else {
+            u8::from(ip.is_private() || ip.is_link_local() || (a == 100 && b & 0xc0 == 64))
+        }
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => v4(ip),
+        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => v4(ip),
+            None if ip.is_loopback() || ip.is_unspecified() => 2,
+            None => u8::from(ip.is_unique_local() || ip.is_unicast_link_local()),
+        },
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            if name == "localhost" || name.ends_with(".localhost") {
+                2
+            } else {
+                u8::from(name.ends_with(".local"))
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Why a page at `base` may not even ask `url`.
+fn refused(base: &url::Url, url: &url::Url) -> Option<&'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        Some("Only http and https requests are supported")
+    } else if !url.username().is_empty() || url.password().is_some() {
+        Some("Request URLs cannot include credentials")
+    } else if base.origin() == url.origin() {
+        None
+    } else if depth(url) > depth(base) {
+        Some("A page cannot reach further into the local network than it is")
+    } else if base.scheme() == "https" && url.scheme() == "http" {
+        Some("A secure page cannot make insecure requests")
+    } else {
+        None
+    }
+}
+
+/// The bytes of a string or of a `Uint8Array`.
+fn body<'s>(
+    scope: &mut PinScope<'s, '_>,
+    args: &Args<'s>,
+    index: i32,
+) -> Result<Option<Vec<u8>>, interop::Thrown> {
+    let value = args.get(index);
+    if value.is_null_or_undefined() {
+        return Ok(None);
+    }
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        let mut bytes = vec![0; view.byte_length()];
+        view.copy_contents(&mut bytes);
+        return Ok(Some(bytes));
+    }
+    interop::string_arg(scope, args, index).map(|text| Some(text.into_bytes()))
 }
 
 fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
@@ -19,30 +149,55 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
         let callback = interop::optional_function_arg(scope, &args, 2)?
             .ok_or_else(|| interop::illegal(scope))?;
         // One to a line; `web.js` has checked them.
-        let headers = interop::string_arg(scope, &args, 3)?
+        let mut headers: Vec<(String, String)> = interop::string_arg(scope, &args, 3)?
             .lines()
             .filter_map(|line| line.split_once(':'))
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
+        let method = interop::string_arg(scope, &args, 4)?;
+        let body = body(scope, &args, 5)?;
+        let credentials = match interop::string_arg(scope, &args, 6)?.as_str() {
+            "omit" => Include::Never,
+            "include" => Include::Always,
+            _ => Include::SameOrigin,
+        };
+        let mode = interop::string_arg(scope, &args, 7)?;
         let base = interop::world(scope).url.clone();
         let base = url::Url::parse(&base).map_err(|_| interop::throw(scope, "Invalid origin"))?;
         let mut url = base
             .join(&input)
             .map_err(|_| interop::throw(scope, "Invalid URL"))?;
-        if base.origin() != url.origin() || !url.username().is_empty() || url.password().is_some() {
-            return Err(interop::throw(
-                scope,
-                "Only same-origin requests are supported",
-            ));
+        if let Some(why) = refused(&base, &url) {
+            return Err(interop::throw(scope, why));
         }
+        let cross_origin = base.origin() != url.origin();
+        if cross_origin && mode == "same-origin" {
+            return Err(interop::throw(scope, "The request is not same-origin"));
+        }
+        let mode = if mode == "no-cors" {
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Err(interop::throw(scope, "The method needs CORS"));
+            }
+            headers.retain(|(name, value)| simple_header(name, value));
+            Mode::NoCors
+        } else {
+            Mode::Cors
+        };
         url.set_fragment(None);
         if interop::world(scope).requests.len() >= 256 {
             return Err(interop::throw(scope, "Too many pending requests"));
         }
         interop::world_mut(scope).requests.push_back(Pending {
-            url: url.into(),
-            xhr,
-            headers,
+            call: Call {
+                url: url.into(),
+                xhr,
+                method,
+                body,
+                headers,
+                cross_origin,
+                mode,
+                credentials,
+            },
             callback,
         });
         Ok(interop::undefined(scope))
@@ -140,21 +295,76 @@ impl crate::Realm {
         request: Pending,
         status: u16,
         body: &str,
-        mime: &str,
+        headers: &[(String, String)],
+        opaque: bool,
     ) -> Result<(), JsError> {
         self.with(engine, |scope| {
             v8::tc_scope!(let tc,scope);
             let callback = interop::local(tc, &request.callback);
+            let headers: String = headers
+                .iter()
+                .map(|(name, value)| format!("{name}:{}\n", value.replace(['\r', '\n'], " ")))
+                .collect();
             let args = [
                 interop::number(tc, status.into()),
                 interop::string(tc, body),
-                interop::string(tc, &request.url),
-                interop::string(tc, mime),
+                interop::string(tc, &request.call.url),
+                interop::string(tc, &headers),
+                v8::Boolean::new(tc, opaque).cast(),
             ];
             if callback.call(tc, interop::undefined(tc), &args).is_none() {
                 return Err(stint_js::caught!(tc));
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_reach_no_further_inside_than_they_are() {
+        let ask =
+            |from: &str, to: &str| refused(&from.parse().unwrap(), &to.parse().unwrap()).is_none();
+        for (from, to, allowed) in [
+            ("https://a.test/", "https://b.test/", true),
+            ("http://a.test/", "https://b.test/", true),
+            ("https://a.test/", "http://b.test/", false),
+            ("https://a.test/", "https://user:pw@a.test/", false),
+            ("https://a.test/", "file:///etc/passwd", false),
+            ("http://a.test/", "http://127.0.0.1:9222/", false),
+            ("http://a.test/", "http://localhost./", false),
+            ("http://a.test/", "http://[::1]/", false),
+            ("http://a.test/", "http://[::ffff:10.0.0.1]/", false),
+            ("http://a.test/", "http://0/", false),
+            ("http://a.test/", "http://192.168.1.1/", false),
+            ("http://a.test/", "http://169.254.169.254/", false),
+            ("http://a.test/", "http://printer.local/", false),
+            ("http://192.168.1.2/", "http://192.168.1.1/", true),
+            ("http://192.168.1.2/", "http://127.0.0.1/", false),
+            ("http://localhost:3000/", "http://127.0.0.1:8080/", true),
+            ("http://localhost:3000/", "https://b.test/", true),
+        ] {
+            assert_eq!(ask(from, to), allowed, "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn only_headers_a_form_could_cause_are_simple() {
+        for (name, value, simple) in [
+            ("Accept", "application/json", true),
+            ("Accept", "a(b)", false),
+            ("Content-Type", "text/plain; charset=utf-8", true),
+            ("Content-Type", "application/json", false),
+            ("Content-Type", "text/plain, application/json", false),
+            ("Accept-Language", "en-US,en;q=0.9", true),
+            ("Authorization", "x", false),
+            ("X-A", "1", false),
+        ] {
+            assert_eq!(simple_header(name, value), simple, "{name}: {value}");
+        }
+        assert!(!simple_header("accept", &"a".repeat(129)));
     }
 }

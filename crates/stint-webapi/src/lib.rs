@@ -16,6 +16,7 @@ mod accessor;
 pub mod bindings;
 mod builder;
 mod collection;
+pub mod cookies;
 mod dom_exception;
 mod element_tag;
 pub mod evaluation;

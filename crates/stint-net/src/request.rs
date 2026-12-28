@@ -1,15 +1,16 @@
 //! A request on behalf of a page.
 
+use bytes::Bytes;
 use url::Url;
 
 use crate::destination::Destination;
 use crate::identity::Identity;
 
-/// What a form sends. It may hold a password, so it never prints.
+/// What a request sends. It may hold a password, so it never prints.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Body {
     pub(crate) mime: String,
-    pub(crate) data: String,
+    pub(crate) data: Bytes,
 }
 
 impl std::fmt::Debug for Body {
@@ -18,7 +19,19 @@ impl std::fmt::Debug for Body {
     }
 }
 
-/// A GET, or a POST when it has a body, described the way a page causes it.
+/// Which of the session's cookies go with a request, and may come back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Credentials {
+    /// All that match the address.
+    #[default]
+    All,
+    /// Those `SameSite` lets a page of another origin use.
+    OtherOrigin,
+    None,
+}
+
+/// A GET, or a POST when it has a body, unless the caller names another
+/// method, described the way a page causes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     url: String,
@@ -28,6 +41,8 @@ pub struct Request {
     /// Headers the caller insists on.
     headers: Vec<(String, String)>,
     body: Option<Body>,
+    method: Option<String>,
+    credentials: Credentials,
 }
 
 impl Request {
@@ -38,6 +53,8 @@ impl Request {
             referrer: None,
             headers: Vec::new(),
             body: None,
+            method: None,
+            credentials: Credentials::All,
         }
     }
 
@@ -45,13 +62,44 @@ impl Request {
     pub fn with_form(mut self, mime: impl Into<String>, data: impl Into<String>) -> Self {
         self.body = Some(Body {
             mime: mime.into(),
+            data: Bytes::from(data.into()),
+        });
+        self
+    }
+
+    /// Send `data` as it is. Its type, if any, is among the headers.
+    pub fn with_body(mut self, data: impl Into<Bytes>) -> Self {
+        self.body = Some(Body {
+            mime: String::new(),
             data: data.into(),
         });
         self
     }
 
+    pub fn with_method(mut self, method: impl Into<String>) -> Self {
+        self.method = Some(method.into());
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn method(&self) -> &str {
+        match &self.method {
+            Some(method) => method,
+            None if self.body.is_some() => "POST",
+            None => "GET",
+        }
+    }
+
+    pub fn credentials(&self) -> Credentials {
+        self.credentials
+    }
+
     pub fn is_post(&self) -> bool {
-        self.body.is_some()
+        self.method() == "POST"
     }
 
     pub(crate) fn body(&self) -> Option<&Body> {
@@ -103,10 +151,14 @@ impl Request {
             headers.push(("referer", referer));
         }
         // Sites check where a form came from before they act on it.
-        if let Some(body) = &self.body {
-            if let Some(from) = self.referrer().and_then(|from| Url::parse(from).ok()) {
-                headers.push(("origin", from.origin().ascii_serialization()));
-            }
+        if !matches!(self.method(), "GET" | "HEAD")
+            && let Some(from) = self.referrer().and_then(|from| Url::parse(from).ok())
+        {
+            headers.push(("origin", from.origin().ascii_serialization()));
+        }
+        if let Some(body) = &self.body
+            && !body.mime.is_empty()
+        {
             headers.push(("content-type", body.mime.clone()));
         }
         headers

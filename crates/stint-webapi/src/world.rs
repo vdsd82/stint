@@ -548,6 +548,8 @@ pub struct World {
     pub handles: HashMap<String, v8::Global<v8::Value>>,
     pub modules: crate::modules::Graph,
     pub storage: crate::storage::Storage,
+    /// The session's cookies, if it keeps any.
+    pub cookies: Option<std::sync::Arc<dyn crate::cookies::Cookies>>,
     pub requests: std::collections::VecDeque<crate::resources::Pending>,
     /// The document's URL.
     pub url: String,
@@ -607,6 +609,7 @@ impl World {
             url: options.url.clone(),
             requests: Default::default(),
             storage: Default::default(),
+            cookies: None,
             referrer: options.referrer.clone(),
             user_agent: options.user_agent.clone(),
             platform: options.platform.clone(),

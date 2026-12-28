@@ -1,18 +1,20 @@
 //! Off-thread subresource downloads. Only owned strings cross threads.
 //! Dropping the queue aborts all outstanding tasks.
 use std::collections::HashMap;
-use stint_net::{Client, Destination, Request};
+use stint_net::Client;
 use stint_webapi::resources::Pending;
 use tokio::task::JoinSet;
 
+use crate::cors;
 use crate::page::Page;
-use crate::scripts::decode;
 
 #[derive(Default)]
 pub(crate) struct Downloads {
     tasks: JoinSet<(usize, Reply)>,
     pending: HashMap<usize, Pending>,
     count: usize,
+    /// The client for other origins, made when one is first asked.
+    outside: Option<Client>,
 }
 
 #[derive(Default)]
@@ -20,6 +22,12 @@ pub(crate) struct Reply {
     pub status: u16,
     pub text: String,
     pub mime: String,
+    /// The headers the page may read.
+    pub headers: Vec<(String, String)>,
+    /// The page learns only that there was an answer.
+    pub opaque: bool,
+    /// What the console is to say about a failure.
+    pub error: Option<String>,
 }
 
 /// A traced load keeps at most this many calls.
@@ -53,7 +61,7 @@ impl std::fmt::Debug for Private {
 
 impl ApiCall {
     pub(crate) fn new(origin: &str, request: &Pending, reply: &Reply) -> Self {
-        let target = request.url.strip_prefix(origin).unwrap_or("/");
+        let target = request.call.url.strip_prefix(origin).unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut names: Vec<String> = url::form_urlencoded::parse(query.as_bytes())
             .map(|(name, _)| name.into_owned())
@@ -63,14 +71,14 @@ impl ApiCall {
         names.dedup();
         let json = (200..300).contains(&reply.status) && reply.mime.contains("json");
         Self {
-            url: Private(request.url.clone()),
+            url: Private(request.call.url.clone()),
             path: path.into(),
             query: names,
             mime: reply.mime.clone(),
             shape: json
                 .then(|| crate::shape::Shape::parse(&reply.text))
                 .flatten(),
-            xhr: request.xhr,
+            xhr: request.call.xhr,
             status: reply.status,
             bytes: reply.text.len(),
         }
@@ -81,7 +89,7 @@ impl Downloads {
     pub fn start(&mut self, page: &mut Page, client: &Client, io: &tokio::runtime::Handle) -> bool {
         let budget = page.budget();
         while self.pending.len() < 6 {
-            let Some(pending) = page.world(|w| w.requests.pop_front()) else {
+            let Some(mut pending) = page.world(|w| w.requests.pop_front()) else {
                 break;
             };
             if self.count >= budget.max_scripts {
@@ -89,35 +97,33 @@ impl Downloads {
             }
             self.count += 1;
             let id = self.count;
-            let kind = if pending.xhr {
-                Destination::Xhr
-            } else {
-                Destination::Fetch
-            };
-            let mut request = Request::new(&pending.url, kind).with_referrer(page.url());
-            for (name, value) in &pending.headers {
-                request = request.with_header(name, value);
-            }
+            let body = pending.call.body.take();
+            let mut call = pending.call.clone();
+            call.body = body;
             self.pending.insert(id, pending);
             let client = client.clone();
+            let outside = if call.cross_origin {
+                if self.outside.is_none() {
+                    self.outside = client.anonymous().ok();
+                }
+                self.outside.clone()
+            } else {
+                None
+            };
+            let page_url = page.url();
+            let origin = page.world(|w| w.origin());
             self.tasks.spawn_on(
                 async move {
-                    let reply = async {
-                        let response = client.send(&request).await.ok()?;
-                        let status = response.status();
-                        if (300..400).contains(&status) {
-                            return None;
-                        }
-                        let mime = response.mime().unwrap_or_default().to_owned();
-                        let bytes = response.bytes(Some(budget.max_bytes)).await.ok()?;
-                        Some(Reply {
-                            status,
-                            mime,
-                            text: decode(&bytes),
-                        })
-                    }
-                    .await
-                    .unwrap_or_default();
+                    let reply = if call.cross_origin && outside.is_none() {
+                        Err(String::new())
+                    } else {
+                        let limit = budget.max_bytes;
+                        cors::send(&client, outside.as_ref(), call, &page_url, &origin, limit).await
+                    };
+                    let reply = reply.unwrap_or_else(|error| Reply {
+                        error: Some(error).filter(|text| !text.is_empty()),
+                        ..Reply::default()
+                    });
                     (id, reply)
                 },
                 io,

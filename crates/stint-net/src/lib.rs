@@ -17,6 +17,7 @@
 //! ```
 
 mod client;
+mod cookies;
 mod destination;
 mod error;
 mod identity;
@@ -25,8 +26,9 @@ mod response;
 
 pub use bytes::Bytes;
 pub use client::{Client, ClientOptions, ProxySetting};
+pub use cookies::Jar;
 pub use destination::Destination;
 pub use error::{ErrorKind, NetError};
 pub use identity::{Browser, HONEST_USER_AGENT, Identity, Platform};
-pub use request::Request;
+pub use request::{Credentials, Request};
 pub use response::{Body, Response};

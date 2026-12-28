@@ -3,12 +3,14 @@
 use std::fmt;
 use std::time::Duration;
 
+use wreq::Method;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::redirect::Policy;
 
+use crate::cookies::{Jar, NoCookies};
 use crate::error::{ErrorKind, NetError};
 use crate::identity::Identity;
-use crate::request::Request;
+use crate::request::{Credentials, Request};
 use crate::response::Response;
 
 /// Where requests go on their way out.
@@ -66,6 +68,7 @@ pub struct Client {
     inner: wreq::Client,
     identity: Identity,
     options: ClientOptions,
+    jar: Jar,
 }
 
 impl fmt::Debug for Client {
@@ -78,11 +81,17 @@ impl fmt::Debug for Client {
 
 impl Client {
     pub fn new(identity: Identity, options: &ClientOptions) -> Result<Self, NetError> {
+        Self::with_jar(identity, options, Jar::default())
+    }
+
+    fn with_jar(identity: Identity, options: &ClientOptions, jar: Jar) -> Result<Self, NetError> {
         let mut builder = wreq::Client::builder()
-            .cookie_store(options.cookies)
             .redirect(Policy::limited(options.max_redirects))
             .pool_idle_timeout(options.pool_idle_timeout)
             .pool_max_idle_per_host(options.pool_max_idle_per_host);
+        if options.cookies {
+            builder = builder.cookie_provider(jar.store());
+        }
         if let Some(emulation) = identity.emulation() {
             builder = builder.emulation(emulation);
         }
@@ -114,21 +123,29 @@ impl Client {
             inner,
             identity,
             options: options.clone(),
+            jar,
         })
     }
 
     /// Anonymous CORS subresources use a fresh cookie-free transport and
-    /// never inherit application headers (including Authorization).
+    /// never inherit application headers (including Authorization). A
+    /// request can still ask for the jar with [`Credentials::OtherOrigin`].
     pub fn anonymous(&self) -> Result<Self, NetError> {
         let mut identity = self.identity.clone();
         identity.extra_headers.clear();
-        Self::new(
+        Self::with_jar(
             identity,
             &ClientOptions {
                 cookies: false,
                 ..self.options.clone()
             },
+            self.jar.clone(),
         )
+    }
+
+    /// The session's cookies, unless it keeps none.
+    pub fn cookies(&self) -> Option<&Jar> {
+        self.options.cookies.then_some(&self.jar)
     }
 
     pub fn identity(&self) -> &Identity {
@@ -138,10 +155,24 @@ impl Client {
     /// Send a request and wait for its head.
     pub async fn send(&self, request: &Request) -> Result<Response, NetError> {
         check_url(request.url())?;
-        let mut outgoing = match request.body() {
-            Some(body) => self.inner.post(request.url()).body(body.data.clone()),
-            None => self.inner.get(request.url()),
-        };
+        let method = Method::from_bytes(request.method().as_bytes())
+            .map_err(|error| NetError::new(ErrorKind::Request, error.to_string()))?;
+        let mut outgoing = self.inner.request(method, request.url());
+        match request.body() {
+            Some(body) => outgoing = outgoing.body(body.data.clone()),
+            // Servers want to hear that nothing follows.
+            None if matches!(request.method(), "POST" | "PUT" | "PATCH") => {
+                outgoing = outgoing.header("content-length", "0");
+            }
+            None => {}
+        }
+        match request.credentials() {
+            Credentials::All => {}
+            Credentials::OtherOrigin => {
+                outgoing = outgoing.cookie_provider(self.jar.for_other_origin(request.referrer()));
+            }
+            Credentials::None => outgoing = outgoing.cookie_provider(NoCookies),
+        }
         // Script-created requests must never follow an unchecked cross-origin redirect.
         if matches!(
             request.destination(),

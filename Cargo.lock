@@ -1817,6 +1817,7 @@ name = "stint-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "cookie",
  "stint-testing",
  "thiserror 2.0.24",
  "tokio",

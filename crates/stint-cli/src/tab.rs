@@ -15,7 +15,14 @@ use stint_webapi::storage::Storage;
 type Action = Box<dyn FnOnce(&mut LivePage<'_>) + Send>;
 type Navigation = Sender<Result<(String, u16), String>>;
 enum Job {
-    Load(Request, Navigation, Vec<String>, (u32, u32), bool, Duration),
+    Load(
+        Box<Request>,
+        Navigation,
+        Vec<String>,
+        (u32, u32),
+        bool,
+        Duration,
+    ),
     Run(Action),
 }
 
@@ -191,7 +198,7 @@ impl Tab {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Job::Load(
-                request,
+                Box::new(request),
                 tx,
                 self.scripts.values().cloned().collect(),
                 self.size,

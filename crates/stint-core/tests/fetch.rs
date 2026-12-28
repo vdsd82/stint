@@ -913,7 +913,7 @@ fn a_page_adds_headers_to_its_requests_and_cannot_forge_the_browsers() {
       fetch('/echo', {headers: {'X-C': 'a\r\nHost: b'}}).catch(e => console.log(e.message));
       const post = new XMLHttpRequest();
       post.open('POST', '/echo');
-      post.onerror = () => console.log('post failed', post.status);
+      post.onload = () => console.log('post', post.status);
       post.send('x');
       console.log(new RangeError('seen'));
     </script>"#;
@@ -928,7 +928,7 @@ fn a_page_adds_headers_to_its_requests_and_cannot_forge_the_browsers() {
         "xhr x-b:1, 2|",
         "text/plain",
         "Invalid header value",
-        "post failed 0",
+        "post 200",
         "RangeError: seen",
     ] {
         assert!(said.contains(message), "{message}: {said}");

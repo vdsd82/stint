@@ -237,7 +237,8 @@ impl Page {
             request,
             reply.status,
             &reply.text,
-            &reply.mime,
+            &reply.headers,
+            reply.opaque,
         );
         self.finish_task(result)
     }

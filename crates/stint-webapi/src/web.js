@@ -112,15 +112,42 @@
     return lines;
   };
 
+  const METHODS = /^(delete|get|head|options|post|put)$/i;
+  const methodName = method => {
+    method = String(method);
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) throw new DOMException('Invalid method', 'SyntaxError');
+    if (/^(connect|trace|track)$/i.test(method)) throw new DOMException('Forbidden method', 'SecurityError');
+    return METHODS.test(method) ? method.toUpperCase() : method;
+  };
+  // A body as text or bytes, and the type it has unless the page says.
+  const payload = body => {
+    if (body == null) return [null, ''];
+    if (typeof body !== 'object') return [String(body), 'text/plain;charset=UTF-8'];
+    if (body instanceof URLSearchParams) return [body.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
+    return (rest ??= platform()(retarget)).bodyOf(body);
+  };
+  let dataOf;
   class Request {
-    constructor(input, init = {}) {
+    #data;
+    static { dataOf = request => request.#data; }
+    constructor(input, init) {
+      init ??= {};
       const from = input instanceof Request ? input : null;
       this.url = from?.url ?? new URL(input, document.baseURI ?? document.URL).href;
-      this.method = String(init.method ?? from?.method ?? 'GET').toUpperCase();
+      // Other names than these are sent as they are spelt.
+      try { this.method = methodName(init.method ?? from?.method ?? 'GET'); }
+      catch (error) { throw new TypeError(error.message); }
       this.headers = new Headers(init.headers ?? from?.headers);
       this.body = init.body ?? from?.body ?? null;
       this.signal = init.signal ?? from?.signal ?? null;
       this.credentials = init.credentials ?? from?.credentials ?? 'same-origin';
+      this.mode = init.mode ?? from?.mode ?? 'cors';
+      if (this.body != null && /^(GET|HEAD)$/.test(this.method))
+        throw new TypeError('Request with GET/HEAD method cannot have body');
+      let type = '';
+      if (init.body == null && from) this.#data = from.#data;
+      else [this.#data, type] = payload(this.body);
+      if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
     }
     clone() { return new Request(this); }
   }
@@ -132,6 +159,8 @@
     constructor(body = '', init = {}) {
       this.#body = String(body);
       this.status = init.status ?? 200;
+      this.statusText = init.statusText ?? '';
+      this.type = init.type ?? 'default';
       this.url = init.url ?? '';
       this.headers = new Headers(init.headers);
     }
@@ -243,19 +272,22 @@
       setTimeout(() => this.dispatchEvent(new Event('close')));
     },
   })) Object.defineProperty(HTMLElement.prototype, name, {value, configurable: true, writable: true, enumerable: false});
-  expose('fetch', function fetch(input, init = {}) {
+  // The headers of an answer, which come one to a line.
+  const received = lines => lines.split('\n').slice(0, -1).map(line => {
+    const at = line.indexOf(':');
+    return [line.slice(0, at), line.slice(at + 1)];
+  });
+  expose('fetch', function fetch(input, init) {
     return new Promise((resolve, reject) => {
-      const request = input instanceof Request ? new Request(input, init) : init ?? {};
-      if (String(request.method ?? 'GET').toUpperCase() !== 'GET' || request.body != null)
-        throw new TypeError('Only GET requests are supported');
-      const headers = request.headers ? sent(new Headers(request.headers)) : '';
+      const request = new Request(input, init);
       const signal = request.signal;
       if (signal?.aborted) throw signal.reason;
       signal?.addEventListener('abort', () => reject(signal.reason), {once: true});
-      submit(String(input instanceof Request ? input.url : input), false, (status, body, url, type) => {
+      submit(request.url, false, (status, body, url, headers, opaque) => {
         if (!status) return reject(new TypeError('Failed to fetch'));
-        resolve(new Response(body, {status, url, headers: type ? [['content-type',type]] : []}));
-      }, headers);
+        resolve(opaque ? new Response('', {status: 0, type: 'opaque'})
+          : new Response(body, {status, url, headers: received(headers), type: new URL(url).origin === new URL(document.URL).origin ? 'basic' : 'cors'}));
+      }, sent(request.headers), request.method, dataOf(request), request.credentials, request.mode);
     });
   });
 
@@ -277,13 +309,14 @@
     #method;
     #async;
     #headers;
-    #type;
+    #received = new Headers();
     status = 0;
     readyState = 0;
     responseType = '';
     response = null;
     responseText = '';
     responseURL = '';
+    withCredentials = false;
     #fire(type) {
       const event = new Event(type);
       this.dispatchEvent(event);
@@ -291,10 +324,10 @@
     }
     #state(n) { this.readyState = n; this.#fire('readystatechange'); }
     open(method, url, async = true) {
-      this.#method = String(method).toUpperCase();
+      this.#method = methodName(method);
       this.#async = !!async;
       this.#headers = new Headers();
-      this.#type = '';
+      this.#received = new Headers();
       this.#url = String(url);
       this.#version++;
       this.#sent = false;
@@ -308,9 +341,9 @@
       this.#headers.append(name, value);
     }
     getResponseHeader(name) {
-      return this.#type && String(name).toLowerCase() === 'content-type' ? this.#type : null;
+      return this.#received.get(name);
     }
-    getAllResponseHeaders() { return this.#type ? `content-type: ${this.#type}\r\n` : ''; }
+    getAllResponseHeaders() { return [...this.#received].map(([k, v]) => `${k}: ${v}\r\n`).join(''); }
     abort() {
       this.#version++;
       if (this.#sent) {
@@ -322,16 +355,19 @@
       }
       this.readyState = 0;
     }
-    send() {
+    send(body = null) {
       if (this.readyState !== 1 || this.#sent) throw new DOMException('Not open', 'InvalidStateError');
-      const supported = this.#method === 'GET' && this.#async;
-      if (!supported) console.warn('Only asynchronous GET requests are supported');
-      if (!this.#async) throw new DOMException('Failed to load', 'NetworkError');
+      if (!this.#async) {
+        console.warn('Only asynchronous requests are supported');
+        throw new DOMException('Failed to load', 'NetworkError');
+      }
+      const [data, kind] = payload(/^(GET|HEAD)$/.test(this.#method) ? null : body);
+      if (kind && !this.#headers.has('content-type')) this.#headers.set('content-type', kind);
       this.#sent = true;
       const version = this.#version;
-      const finish = (status, body, url, type = '') => {
+      const finish = (status, body, url, headers = '') => {
         if (version !== this.#version) return;
-        this.#type = type;
+        this.#received = new Headers(received(headers));
         this.status = status;
         if (status) {
           this.responseURL = url;
@@ -348,9 +384,11 @@
         this.#fire(status ? 'load' : 'error');
         this.#fire('loadend');
       };
-      if (!supported) return void queueMicrotask(() => finish(0));
-      try { submit(this.#url, true, finish, sent(this.#headers)); }
-      catch { queueMicrotask(() => finish(0)); }
+      try { submit(this.#url, true, finish, sent(this.#headers), this.#method, data, this.withCredentials ? 'include' : 'same-origin', 'cors'); }
+      catch (error) {
+        console.error(error.message);
+        queueMicrotask(() => finish(0));
+      }
     }
   }
   for (const [i, key] of ['UNSENT','OPENED','HEADERS_RECEIVED','LOADING','DONE'].entries()) {

@@ -26,6 +26,7 @@
 //! ```
 
 pub mod budget;
+mod cors;
 pub mod loader;
 pub mod options;
 pub mod outcome;

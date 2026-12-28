@@ -78,12 +78,19 @@ pub fn get_default_view<'s>(cx: &mut Cx<'_, 's, '_>, _this: NodeKey) -> Result<J
     Ok(Js(crate::interop::window(cx.scope_mut()).cast()))
 }
 
-pub fn get_cookie(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<String, Thrown> {
-    // Cookies arrive with the storage work.
-    Ok(String::new())
+pub fn get_cookie(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<String, Thrown> {
+    let world = cx.world();
+    Ok(world
+        .cookies
+        .as_ref()
+        .map_or_else(String::new, |cookies| cookies.read(&world.url)))
 }
 
-pub fn set_cookie(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey, _value: String) -> Result<(), Thrown> {
+pub fn set_cookie(cx: &mut Cx<'_, '_, '_>, _this: NodeKey, value: String) -> Result<(), Thrown> {
+    let world = cx.world();
+    if let Some(cookies) = &world.cookies {
+        cookies.write(&world.url, &value);
+    }
     Ok(())
 }
 

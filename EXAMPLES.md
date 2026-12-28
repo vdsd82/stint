@@ -460,8 +460,8 @@ The page made no request that Stint can see. The usual reasons are:
 - the data was already in the HTML, so `stint query` can read it;
 - the request comes later: try `--settle 5000`;
 - a script stopped with an error: `stint fetch --console URL` shows it;
-- the page uses `POST`, another domain or a WebSocket, which Stint does not
-  support;
+- the page uses `POST` or another domain, which the report leaves out, or a
+  WebSocket, which Stint does not support;
 - the site wants a login or answered with a check for robots.
 
 ### Write a client
@@ -967,14 +967,9 @@ It prints `Account` and `Sign in`.
 
 ### What does not work yet
 
-- Login pages that send the password with `fetch` or `XMLHttpRequest`
-  instead of a form. Pages' own requests can only be `GET`. Sign in with
-  your browser and pass the cookie on, as above.
 - Logins that go on by clicking a link or by a script changing `location`.
   Navigate to the address yourself.
 - Uploading files in a form.
-- `document.cookie` is always empty to scripts, though cookies are kept
-  and sent.
 - Playwright's `addCookies`, `cookies`, `storageState` and
   `setExtraHTTPHeaders`.
 - One-time codes, passkeys and robot checks. Do those in your browser.
@@ -983,7 +978,8 @@ It prints `Account` and `Sign in`.
 
 - A cookie or token is as good as your password. Do not put it in a
   script you share, and end the login on the site when you are done.
-- `--header` goes with every request a page causes, to other domains too.
+- `--header` goes with the page and the classic scripts it loads, from other
+  domains too, though not with its `fetch` and XHR calls to them.
   Use it only on pages whose resources you trust.
 - Log in only to accounts that are yours or that you may automate.
 
@@ -1023,10 +1019,11 @@ cargo run --release -p stint-core --example read
 
 ## What to expect
 
-- Pages can make same-origin `GET` requests, with headers of their own.
-  Sites that load data with `POST` or from another domain will look
-  incomplete. Check with `--console`. Forms are the exception: a live
-  session can [send them](#with-the-login-form).
+- Pages can send requests of any method with `fetch` and
+  `XMLHttpRequest`, to other domains too where those allow it. So `fetch`,
+  `query` and `eval` run a page that sends a `POST` as it loads, as a
+  browser would. Check with `--console` when a site looks incomplete.
+  Forms are sent only by [live sessions](#with-the-login-form).
 - Some sites, search engines among them, answer an unknown browser with a
   check page that has no text. Stint does not try to get past those.
 - A WebSocket a page opens never connects, so prices or messages that

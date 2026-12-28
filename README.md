@@ -151,14 +151,30 @@ is incompatible. Page code and responses are never baked into the binary.
 
 ### Loading dynamic pages
 
-Pages may request same-origin text or JSON. Stint schedules up to six
+Pages may request text or JSON with `fetch` and `XMLHttpRequest`, using any
+method and text, form or binary bodies. Stint schedules up to six
 downloads concurrently after load, using the page client, timeout and
 per-resource byte limit. The loader drains responses even with
-`--no-timers`. Use `--settle` for delayed timers. Cross-origin requests,
-redirects, uploads and synchronous XHR are unsupported. A page's own request
+`--no-timers`. Use `--settle` for delayed timers. Redirects of these
+requests, streamed bodies and synchronous XHR are unsupported, and answers
+are read as text. A page's own request
 headers are sent, except those a browser keeps for itself, like `Cookie`. HTTP errors resolve with their status, while transport
 errors reject fetch or fire XHR error events. Check the console for script
 errors even when the process exits successfully.
+
+Requests to another origin follow CORS: unusual ones ask with a preflight
+first, a page reads only what the server allows it to, and the console says
+why something was blocked. They never carry headers given with `--header`.
+Cookies go along only with `credentials: 'include'` or `withCredentials`,
+and only those `SameSite` lets through. Without a public suffix list, Stint
+counts `www.shop.com` and `api.shop.com` as two sites, so between them it
+sends only `SameSite=None; Secure` cookies and those with
+`Domain=shop.com`. A page on the internet cannot reach private addresses or
+this machine, and an `https` page cannot call an `http` address. Addresses
+are judged as written, not by what a name resolves to.
+
+`document.cookie` reads and writes the session's cookies, except those
+marked `HttpOnly`.
 
 Within one fetch command, URLs share the HTTP connection pool and cookie
 jar. Same-origin navigations also share in-memory local and
@@ -182,7 +198,8 @@ a single Access-Control-Allow-Origin matching that origin or a wildcard.
 Cookies and custom headers are omitted on these requests. This applies to
 static and dynamic dependencies. Redirects, credentialed cross-origin
 modules, HTTPS downgrades, import attributes, scoped maps and
-non-JavaScript modules are unsupported. Fetch and XHR remain same-origin.
+non-JavaScript modules are unsupported. These limits are for
+modules, not for `fetch` and XHR.
 Downloads are serial. Dynamic imports and timer-dependent continuations
 run through the page task loop, so event timing can differ from Chrome.
 
@@ -240,7 +257,7 @@ source. Nothing is recorded unless one of these is used.
 
 Reports and clients leave out origins, parameter values, headers and
 bodies. Identifiers are recognised by a guess, so review both before
-sharing them. Only what Stint's pages can request is seen: same-origin GET.
+sharing them. Only same-origin GET requests are listed.
 Headers a page needs for its requests are not part of the report. Use it on
 apps you are allowed to automate.
 
@@ -513,7 +530,7 @@ prototype is `DOMException.prototype`. That one interface is bound by
 hand, since a thrown value has to be an error as V8 sees one.
 
 The realm also has a standalone `URLSearchParams`, basic web storage,
-same-origin GET requests through `fetch` and `XMLHttpRequest`, mutation
+`document.cookie`, requests through `fetch` and `XMLHttpRequest`, mutation
 notifications for common DOM methods, initial intersection observations,
 and forward tree walking. `HTML*Element` classes, `Blob`, `FormData`,
 `AbortController`, streams, `MessageChannel` and similar platform classes

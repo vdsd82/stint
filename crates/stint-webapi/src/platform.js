@@ -534,8 +534,10 @@
     setTimeout(() => dispatchEvent(new eventClasses.MessageEvent('message', {data: copy, origin, source: globalThis})), 0);
   }
 
+  let blobBytes;
   class Blob {
     #bytes;
+    static { blobBytes = blob => blob.#bytes; }
     constructor(parts = [], {type = ''} = {}) {
       const all = Array.from(parts, part => part instanceof Blob ? part.#bytes
         : part instanceof ArrayBuffer || ArrayBuffer.isView(part) ? bytesOf(part) : new TextEncoder().encode(part));
@@ -603,6 +605,25 @@
     [Symbol.iterator]() { return this.entries(); }
   }
 
+  // What a request sends for a body object, and its type.
+  function bodyOf(body) {
+    if (body instanceof Blob) return [blobBytes(body), body.type];
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [bytesOf(body).slice(), ''];
+    if (body instanceof ReadableStream) throw new TypeError('Streams cannot be sent');
+    if (!(body instanceof FormData)) return [String(body), 'text/plain;charset=UTF-8'];
+    const line = '----StintForm' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const quoted = name => name.replace(/\r\n?|\n/g, '%0D%0A').replace(/"/g, '%22');
+    const parts = [];
+    for (const [name, value] of body) {
+      const head = `--${line}\r\nContent-Disposition: form-data; name="${quoted(name)}"`;
+      if (value instanceof Blob)
+        parts.push(`${head}; filename="${quoted(value.name ?? 'blob')}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`, value, '\r\n');
+      else parts.push(`${head}\r\n\r\n${value.replace(/\r\n?|\n/g, '\r\n')}\r\n`);
+    }
+    parts.push(`--${line}--\r\n`);
+    return [blobBytes(new Blob(parts)), 'multipart/form-data; boundary=' + line];
+  }
+
   // Reports each target once, with the size the layout has then.
   class ResizeObserver {
     #targets = new Set();
@@ -648,7 +669,7 @@
   Option.prototype = HTMLOptionElement.prototype;
 
   return {
-    eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
+    bodyOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
     AbortController, AbortSignal, MessageChannel, MessagePort, postMessage, structuredClone, reportError,
     Blob, File, FileReader, FormData, ResizeObserver, WebSocket, Image, Option, ...eventClasses,
   };

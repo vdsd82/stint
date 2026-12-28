@@ -115,7 +115,7 @@ fn load_inner(
             Ok(page) => page,
             Err(e) => return LoadOutcome::failed(url, e.to_string()),
         };
-        configure(&mut page, options);
+        configure(&mut page, options, &client);
         page.world(|w| w.feed(b"<html><head></head><body></body></html>"));
         return LivePage {
             page,
@@ -223,7 +223,7 @@ fn load_inner(
         Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()),
     };
     page.preload = preload;
-    configure(&mut page, options);
+    configure(&mut page, options, &client);
     if response.status() >= 400 {
         let status = response.status();
         page.log(
@@ -273,8 +273,24 @@ fn load_inner(
     loading.finish(controller)
 }
 
-fn configure(page: &mut Page, options: &Options) {
+/// A client's jar, as `document.cookie` uses it.
+struct ScriptCookies(stint_net::Jar);
+
+impl stint_webapi::cookies::Cookies for ScriptCookies {
+    fn read(&self, url: &str) -> String {
+        self.0.visible(url)
+    }
+    fn write(&self, url: &str, cookie: &str) {
+        self.0.set_from_script(url, cookie);
+    }
+}
+
+fn configure(page: &mut Page, options: &Options, client: &Client) {
     page.start_watchdog();
+    if let Some(jar) = client.cookies() {
+        let cookies = std::sync::Arc::new(ScriptCookies(jar.clone()));
+        page.world(|w| w.cookies = Some(cookies));
+    }
     if let Some(storage) = &options.storage {
         page.world(|w| w.storage = storage.clone());
     }
@@ -735,8 +751,14 @@ impl LivePage<'_> {
                 self.stopped = Some(Stop::Limit);
                 break;
             }
-            if let Some((request, reply)) = downloads.poll() {
+            if let Some((request, mut reply)) = downloads.poll() {
+                if let Some(error) = reply.error.take() {
+                    self.page.log(Level::Error, error);
+                }
+                // The report is of one origin's GET endpoints.
                 if self.options.trace_api
+                    && request.call.method == "GET"
+                    && !request.call.cross_origin
                     && self.outcome.api_calls.len() < crate::resources::MAX_CALLS
                 {
                     let origin = self.page.world(|w| w.origin());

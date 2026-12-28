@@ -38,6 +38,10 @@ pub enum Route {
     /// Answer with the request: its method and path, its headers sorted, an
     /// empty line, and its body.
     EchoRequest,
+    /// [`Route::EchoRequest`], with these response headers.
+    EchoWith {
+        headers: Vec<(&'static str, String)>,
+    },
     /// Wait, then answer 200 with an empty body.
     Delay { milliseconds: u64 },
     /// The file at the request's path under `root`, typed by its
@@ -274,7 +278,7 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                     .await
                     .is_ok()
             }
-            Route::EchoRequest => {
+            Route::EchoRequest | Route::EchoWith { .. } => {
                 let mut lines: Vec<_> = request
                     .headers
                     .iter()
@@ -288,10 +292,16 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                     lines.join("\n"),
                     String::from_utf8_lossy(&request.body)
                 );
-                let headers = [(
+                let mut headers = vec![(
                     "content-type".to_owned(),
                     "text/plain; charset=utf-8".to_owned(),
                 )];
+                if let Route::EchoWith { headers: more } = route {
+                    headers.extend(
+                        more.iter()
+                            .map(|(name, value)| ((*name).to_owned(), value.clone())),
+                    );
+                }
                 write(&mut stream, 200, &headers, body.as_bytes(), false)
                     .await
                     .is_ok()

@@ -25,6 +25,8 @@ selectors = "0.44.0"
 cssparser = "0.38.0"
 precomputed-hash = "0.1.1"
 bytes = "1"
+# The version wreq parses cookies with.
+cookie = "0.18"
 # No `hickory-dns`: hickory-proto builds once_cell without std and with its
 # critical-section fallback, which leaves `__critical_section_1_0_*` undefined
 # in every binary that links it.
