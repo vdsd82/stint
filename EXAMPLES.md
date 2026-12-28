@@ -9,6 +9,7 @@ Every command, with an example you can copy and what it prints. Start with
 | Get links, tables, Markdown or matching elements | [`stint query`](#3-extract-data-stint-query) |
 | Run JavaScript in a page | [`stint eval`, `stint run`](#4-run-javascript-stint-eval-and-stint-run) |
 | Turn a page's requests into an API client | [`stint api`](#5-write-an-api-client-stint-api) |
+| Export OpenAPI or test local responses | [`stint contract`](#review-a-saved-contract-offline) |
 | Save an image or a PDF | [`stint screenshot`, `stint pdf`](#6-save-images-and-pdfs) |
 | Read HTML I already saved | [`stint extract`](#7-read-saved-html-stint-extract) |
 | Give an AI agent a browser | [`stint mcp`](#8-connect-an-ai-agent-stint-mcp) |
@@ -453,6 +454,50 @@ stint api http://127.0.0.1:3000/ > api.json
 jq -r '.endpoints[] | "\(.calls)  \(.path)"' api.json
 ```
 
+### Review a saved contract offline
+
+Use the tea shop's `api.json` from above. These commands only read files.
+Redirect each output to a new file you want to keep.
+
+```sh
+stint contract openapi api.json --title "Tea shop" --api-version 1.0.0 > openapi.json
+stint contract docs api.json > reference.md
+stint contract fixtures api.json > cases.json
+stint contract test api.json cases.json --require-all
+printf '%s\n' '{"id":2,"name":"Sencha","price":5}' > tea.json
+stint contract verify api.json '/api/teas/{tea_id}' tea.json
+```
+
+The OpenAPI 3.1 document keeps path parameters, observed status codes and
+the inferred JSON response shape. Query fields stay optional.
+`x-stint-always-sent` describes what the sample contained. Stint merges
+successful response shapes for a route, so review the schemas if different
+status codes have different bodies. Error responses get descriptions only.
+Review literal paths and field names before sharing a report.
+
+`fixtures` writes an array of synthetic `{"path": "...", "response": ...}`
+cases. Replace or extend them with sanitized examples from your own tests.
+Generated examples exercise the inferred schema alone. The suite checks
+each case, reports failures by index and field path, and lists untested
+paths with known schemas. `--require-all` fails on missing coverage.
+Additional fields are allowed. The checker supports Stint's own schema
+subset, including nested arrays, dictionaries, optional and nullable fields.
+
+Compare reports from two versions using the same local scenarios.
+
+```sh
+stint contract diff api.json next.json
+stint contract diff api.json next.json --fail-on-any
+```
+
+The JSON result splits potential breaks from other changes. Missing paths,
+removed parameters, lost successful statuses, changed media types, fields
+becoming optional and broader response types merit review. A change in
+sample coverage can also cause a warning. Call counts are ignored.
+Exit status 0 means the check passed, 1 means a comparison or fixture
+failed, and 2 means unusable input. Treat an empty report as insufficient
+evidence when setting up a baseline.
+
 ### When `endpoints` is empty
 
 The page made no request that Stint can see. The usual reasons are:
@@ -586,6 +631,8 @@ for assam, and write a Python client for the API it uses."
 | `navigate` | `url` | Opens a page in the session's tab |
 | `fetch` | `url`, `format`, `selector` | Opens a page and extracts from it |
 | `read` | `format`, `selector` | Extracts from the open page |
+| `snapshot` | `selector`, `interactive`, `limit`, `diff` | Returns a compact outline or changed controls |
+| `wait_for` | `selector`, `text`, `absent`, `timeout` | Waits for a DOM condition |
 | `click` | `selector` | Clicks the first match. If that sends a form, opens the page it leads to |
 | `fill` | `selector`, `value` | Sets a field |
 | `evaluate` | `script` | Runs JavaScript and returns its result |
@@ -594,6 +641,46 @@ for assam, and write a Python client for the API it uses."
 
 `format` takes the same values as `stint query`. For `api`, `language` is
 `javascript`, `typescript` or `python`.
+
+### Read less on each turn
+
+```sh
+stint query http://127.0.0.1:3000/ --format snapshot
+stint query http://127.0.0.1:3000/ --format snapshot --selector body
+```
+
+The result includes up to 100 semantic nodes in document order, plus
+`truncated`. With this format, a selector scopes the snapshot to the first
+matching element. A typical entry is
+`{"selector":"#go","role":"button","name":"Search"}`.
+
+In an MCP session, open the demo shop, then call these tools in order.
+
+| Tool | Arguments |
+|---|---|
+| `snapshot` | `{"interactive":true,"limit":40}` |
+| `fill` | `{"selector":"#search","value":"Assam"}` |
+| `click` | `{"selector":"#go"}` |
+| `wait_for` | `{"selector":"#late","text":"Fresh stock","timeout":1500}` |
+| `snapshot` | `{"interactive":true,"limit":40,"diff":true}` |
+
+The demo changes its title and a paragraph, so the controls can be unchanged.
+Use `read` for prose. The dedicated `snapshot` tool keeps one baseline per tab.
+A successful diff advances it. It returns added and changed nodes and removed
+selectors. A full navigation clears it. Keep the same scope, interactive
+flag and limit (1–500). Truncated snapshots cannot be compared. Narrow the
+scope or increase the limit and take a fresh snapshot first.
+
+Selectors identify positions when a unique simple ID is unavailable. Check
+the current page again after a reorder. This DOM outline uses implicit roles,
+ARIA labels, label elements and some control states. It skips hidden attributes
+and common inline hiding styles, but does not compute all CSS or a complete
+accessibility tree. It omits form values. Text, labels and IDs are still
+untrusted page content and may contain private information.
+
+`wait_for` checks DOM presence, optionally with a case-sensitive text
+substring. Use `absent:true` without text to wait for removal. The polling
+budget defaults to 3000 ms and accepts 0–30000 ms. A zero budget checks once.
 
 ### Try it without a client
 

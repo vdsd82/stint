@@ -145,3 +145,121 @@ fn mcp_records_only_when_asked_and_includes_clicks() {
     assert!(text(4).contains("/api/search"));
     assert!(text(5).contains("getSearch("));
 }
+
+#[test]
+fn offline_contracts_use_the_real_report_format() {
+    let (_runtime, server) = app();
+    let dir = std::env::temp_dir().join(format!("stint-contract-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let before = dir.join("before.json");
+    let after = dir.join("after.json");
+    let sample = dir.join("sample.json");
+    let file = before.to_str().unwrap();
+    let captured = stint(&["api", "--settle", "0", &server.url("/")]);
+    assert!(captured.status.success());
+    std::fs::write(&before, &captured.stdout).unwrap();
+    let spec = stint(&["contract", "openapi", file]);
+    assert!(spec.status.success(), "{spec:?}");
+    let doc: Value = serde_json::from_slice(&spec.stdout).unwrap();
+    let get = &doc["paths"]["/api/users/{user_id}"]["get"];
+    assert_eq!(get["parameters"][0]["required"], true);
+    assert_eq!(
+        get["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["name"]["type"],
+        json!(["string", "null"])
+    );
+    assert!(
+        doc["paths"]["/missing"]["get"]["responses"]["404"]
+            .get("content")
+            .is_none()
+    );
+    assert_eq!(
+        doc["paths"]["/api/users"]["get"]["parameters"][0]["required"],
+        false
+    );
+    let docs = stint(&["contract", "docs", file]);
+    assert!(
+        String::from_utf8(docs.stdout)
+            .unwrap()
+            .contains("`name` (optional)")
+    );
+    let check = || {
+        stint(&[
+            "contract",
+            "verify",
+            file,
+            "/api/users",
+            sample.to_str().unwrap(),
+        ])
+    };
+    std::fs::write(&sample, r#"[{"id":4}]"#).unwrap();
+    assert!(check().status.success());
+    std::fs::write(&sample, r#"[{"id":"private"},{}]"#).unwrap();
+    let bad = check();
+    assert_eq!(bad.status.code(), Some(1));
+    let errors = String::from_utf8(bad.stdout).unwrap();
+    assert!(
+        errors.contains("$[0].id") && errors.contains("$[1].id") && !errors.contains("private")
+    );
+    let fixtures = stint(&["contract", "fixtures", file]);
+    assert!(fixtures.status.success());
+    let mut suite: Vec<Value> = serde_json::from_slice(&fixtures.stdout).unwrap();
+    assert_eq!(suite.len(), 2);
+    let run_suite = || {
+        stint(&[
+            "contract",
+            "test",
+            file,
+            sample.to_str().unwrap(),
+            "--require-all",
+        ])
+    };
+    std::fs::write(&sample, fixtures.stdout).unwrap();
+    assert!(run_suite().status.success());
+    suite.pop();
+    std::fs::write(&sample, serde_json::to_vec(&suite).unwrap()).unwrap();
+    assert_eq!(run_suite().status.code(), Some(1));
+    assert!(
+        stint(&["contract", "test", file, sample.to_str().unwrap()])
+            .status
+            .success()
+    );
+    suite[0]["response"] = json!(false);
+    std::fs::write(&sample, serde_json::to_vec(&suite).unwrap()).unwrap();
+    assert_eq!(
+        stint(&["contract", "test", file, sample.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+    let mut report: Value = serde_json::from_slice(&captured.stdout).unwrap();
+    let diff = || stint(&["contract", "diff", file, after.to_str().unwrap()]);
+    report["endpoints"][0]["response"]["items"]["properties"]["extra"] = json!({"type":"number"});
+    std::fs::write(&after, report.to_string()).unwrap();
+    assert!(diff().status.success());
+    assert_eq!(
+        stint(&[
+            "contract",
+            "diff",
+            file,
+            after.to_str().unwrap(),
+            "--fail-on-any"
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    report["endpoints"][0]["response"]["items"]["properties"]["id"] =
+        json!({"type":["integer","null"]});
+    std::fs::write(&after, report.to_string()).unwrap();
+    let result = diff();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("/api/users[].id")
+    );
+    report["endpoints"][0]["response"] = json!({"$ref":"unsupported"});
+    std::fs::write(&after, report.to_string()).unwrap();
+    assert_eq!(diff().status.code(), Some(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}

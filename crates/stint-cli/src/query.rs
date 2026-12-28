@@ -16,6 +16,9 @@ pub fn evaluate(tab: &Tab, script: String) -> Result<Value, String> {
 }
 
 pub fn read(tab: &Tab, format: &str, selector: Option<&str>) -> Result<String, String> {
+    if format == "snapshot" {
+        return crate::snapshot::read(tab, selector, false, 100).map(|v| v.to_string());
+    }
     if selector.is_none() {
         match format {
             "text" => return tab.run(|p| p.text()),

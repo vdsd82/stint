@@ -73,6 +73,7 @@ pub struct Tab {
     pub size: (u32, u32),
     /// Whether the next loads record the requests their pages make.
     pub trace: bool,
+    pub snapshot: Option<crate::snapshot::Snapshot>,
     /// How long the next loads keep running their pages' timers.
     pub settle: Duration,
 }
@@ -139,6 +140,7 @@ impl Tab {
             scripts: Default::default(),
             size: (1280, 720),
             trace: false,
+            snapshot: None,
             settle: Duration::ZERO,
         }
     }
@@ -193,6 +195,7 @@ impl Tab {
         })
     }
     pub fn open(&mut self, request: Request) -> Result<(), String> {
+        self.snapshot = None;
         self.url.clear();
         self.status = 0;
         let (tx, rx) = mpsc::channel();

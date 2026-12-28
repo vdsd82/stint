@@ -9,6 +9,7 @@ mod api;
 mod bidi;
 mod cdp;
 mod client;
+mod contract;
 mod fetch;
 mod http;
 mod mcp;
@@ -16,6 +17,7 @@ mod paint;
 mod query;
 mod render;
 mod sdk;
+mod snapshot;
 mod tab;
 mod webdriver;
 
@@ -48,6 +50,9 @@ enum Command {
     Fetch(fetch::Fetch),
     /// Describe the GET endpoints pages used, and write a typed client.
     Api(api::Api),
+    /// Document and test saved API reports offline.
+    #[command(subcommand)]
+    Contract(contract::Command),
     /// Read saved HTML from stdin and print text. No scripts or network.
     Extract,
     /// Save the first screen of a static DOM snapshot with the native renderer.
@@ -77,7 +82,7 @@ enum Command {
     /// Extract structured data or Markdown from the rendered document.
     Query {
         url: String,
-        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","markdown","tables"])]
+        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","markdown","tables","snapshot"])]
         format: String,
         #[arg(long)]
         selector: Option<String>,
@@ -126,6 +131,7 @@ fn main() -> ExitCode {
         }
         Command::Fetch(args) => fetch::run(&args),
         Command::Api(args) => api::run(&args),
+        Command::Contract(args) => contract::run(args),
         Command::Screenshot {
             url,
             output,
