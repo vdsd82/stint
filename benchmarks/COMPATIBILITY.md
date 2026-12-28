@@ -139,9 +139,7 @@ pre-alpha and list compatibility and audit limitations.
 
 ## Request inspection
 
-[Reverse API Engineer](https://github.com/kalil0321/reverse-api-engineer)
-describes an agent workflow that records requests, writes clients and
-checks their behavior. Stint implements a smaller, opt-in workflow for
+Stint has a small, opt-in request inspection workflow for
 apps you control. It lists same-origin page GETs and emits a JavaScript
 module. It does not capture interactive browser sessions, infer credentials,
 automatically replay requests or generate multi-language clients.
