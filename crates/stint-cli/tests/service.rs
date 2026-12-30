@@ -465,6 +465,58 @@ fn pictures_come_raw_and_of_supplied_html_and_of_whole_pages() {
 }
 
 #[test]
+fn a_page_that_scrolls_in_a_panel_is_pictured_whole() {
+    let server = Server::start(None);
+    let rows = "<p style='height:100px;margin:0'>row</p>".repeat(12);
+    let picture = |kind: &str, ask: Value| {
+        let accept = match kind {
+            "pdf" => "Accept: application/pdf\r\n",
+            _ => "Accept: image/png\r\n",
+        };
+        let answer = server.ask("POST", &format!("/v1/{kind}"), accept, &ask.to_string());
+        assert_eq!(answer.status, 200);
+        answer.body
+    };
+    let height = |png: &[u8]| u32::from_be_bytes(png[20..24].try_into().unwrap());
+    // How high the first page of a PDF is, of those that say it in plain text.
+    let paper = |pdf: &[u8]| {
+        let text = String::from_utf8_lossy(pdf);
+        let sides = text.split("/MediaBox").nth(1).unwrap();
+        let sides = sides.split(['[', ']']).nth(1).unwrap();
+        let high = sides.split_whitespace().nth(3).unwrap();
+        high.parse::<f64>().unwrap()
+    };
+    let shut = "html,body{height:100%;margin:0;overflow:hidden}";
+    for (style, open) in [
+        ("#a{height:100vh;overflow-y:auto}", "<div id=a>"),
+        ("#a{position:absolute;inset:0;overflow:auto}", "<div id=a>"),
+        ("body{overflow:auto!important}", "<div>"),
+        (
+            "#b{display:flex;flex-direction:column;height:100vh}#a{flex:1;min-height:0;overflow:auto}",
+            "<div id=b><header>top</header><div id=a>",
+        ),
+        (
+            "#c{display:flex;height:100vh}#b{flex:1;display:flex;flex-direction:column}#a{flex:1;min-height:0;overflow-y:auto}",
+            "<div id=c><nav>menu</nav><div id=b><header>top</header><div id=a>",
+        ),
+    ] {
+        let html = format!("<!doctype html><style>{shut}{style}</style>{open}{rows}");
+        let ask = |full: bool| json!({"html":html,"viewport":[300,200],"fullPage":full});
+        assert_eq!(height(&picture("screenshot", ask(false))), 200, "{style}");
+        let tall = height(&picture("screenshot", ask(true)));
+        assert!((1200..1400).contains(&tall), "{style}: {tall}");
+        let tall = paper(&picture("pdf", json!({"html":html,"viewport":[300,200]})));
+        assert!((900.0..1400.0).contains(&tall), "{style}: {tall}");
+    }
+    // A box that scrolls on a page is not the page.
+    let html = format!(
+        "<!doctype html><body style='margin:0'><div style='height:60px;overflow:auto'>{rows}</div>"
+    );
+    let ask = json!({"html":html,"viewport":[300,200],"fullPage":true});
+    assert_eq!(height(&picture("screenshot", ask)), 200);
+}
+
+#[test]
 fn a_server_answers_who_it_is_meant_for() {
     let mut server = Server::start(Some("s3cret"));
     let described = server.get("openapi.json");
