@@ -352,6 +352,39 @@ worker.onmessage = event => {
 }
 
 #[test]
+fn a_page_and_its_worker_may_talk_back_and_forth() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/echo.js",
+            Route::script("onmessage = event => postMessage(event.data + 1);"),
+        ),
+        (
+            "/page",
+            Route::html(&page(
+                "new Worker('/echo.js')",
+                "worker.onmessage = event => {
+  if (event.data < 50) worker.postMessage(event.data);
+  else say('reached ' + event.data);
+};
+// Long after the worker has gone quiet.
+setTimeout(() => worker.postMessage(0), 100);",
+            )),
+        ),
+    ]);
+    let started = Instant::now();
+    let outcome = pages.load(&server.url("/page"), 400);
+    assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
+    // Once the last answer is in, nothing is left to wait for.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(out(&outcome), "reached 50");
+}
+
+#[test]
 fn a_runaway_worker_is_stopped_by_its_budget() {
     let pages = Pages::new();
     let server = pages.server(vec![
