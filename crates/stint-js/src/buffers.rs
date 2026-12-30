@@ -8,7 +8,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-/// The most bytes the buffers of one engine take together.
+/// The most bytes the buffers of one engine take together, unless it is told
+/// otherwise.
 const MOST: usize = 1 << 30;
 
 /// V8 may put any typed array in a buffer.
@@ -22,20 +23,34 @@ const REFUSED: u8 = 1;
 const LAST_TRY: u8 = 2;
 
 /// The buffers of one engine.
-#[derive(Default)]
 pub(crate) struct Buffers {
+    /// The most bytes they may take.
+    most: usize,
     /// The bytes in use.
     used: AtomicUsize,
     state: AtomicU8,
 }
 
 impl Buffers {
+    pub(crate) fn new(most: Option<usize>) -> Self {
+        Self {
+            most: most.unwrap_or(MOST),
+            used: AtomicUsize::new(0),
+            state: AtomicU8::new(IDLE),
+        }
+    }
+
+    /// The bytes in use.
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
     /// Set `len` bytes aside. Whether there was room for them.
     fn take(&self, len: usize) -> bool {
         let taken = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(len).filter(|used| *used <= MOST)
+                used.checked_add(len).filter(|used| *used <= self.most)
             })
             .is_ok();
         let refused = !taken && self.state.load(Ordering::Relaxed) != LAST_TRY;

@@ -158,8 +158,9 @@ pub enum Collection {
     /// The `a` and `area` elements in the document with an `href`.
     Links,
     /// The nodes there were when a script asked: what `querySelectorAll`
-    /// answers, which does not change after.
-    Fixed(Vec<NodeKey>),
+    /// answers, which does not change after. Shared, as each read of the list
+    /// takes hold of it.
+    Fixed(std::rc::Rc<[NodeKey]>),
 }
 
 impl Collection {
@@ -223,7 +224,7 @@ impl Collection {
                         && document.has_attribute(*node, "href")
                 })
                 .collect(),
-            Self::Fixed(nodes) => nodes.clone(),
+            Self::Fixed(nodes) => nodes.to_vec(),
         }
     }
 }
@@ -1142,6 +1143,18 @@ impl World {
         Some(script)
     }
 
+    /// Where the external scripts among those queued are, each with whether
+    /// it is a module.
+    pub fn queued_addresses(&self) -> Vec<(String, bool)> {
+        let scripts = self.queued.iter().filter_map(|key| self.script(*key));
+        scripts
+            .filter_map(|script| match script.source {
+                Source::External(url) => Some((url, script.kind == ScriptKind::Module)),
+                Source::Inline(_) => None,
+            })
+            .collect()
+    }
+
     /// Whether anything is queued to run.
     pub fn has_queued_scripts(&self) -> bool {
         !self.queued.is_empty()
@@ -1700,6 +1713,11 @@ impl World {
     /// Read a collection's items as they are now. They are listed again
     /// when the document changed since they were last read.
     fn with_collection<R>(&self, what: &Collection, read: impl FnOnce(&[NodeKey]) -> R) -> R {
+        // One that does not change is its own answer. To look it up would
+        // take reading all of it, for each item a script asks for.
+        if let Collection::Fixed(nodes) = what {
+            return read(nodes);
+        }
         let mut collections = self.collections.borrow_mut();
         let live = collections.entry(what.clone()).or_insert_with(|| Live {
             version: std::cell::Cell::new(u64::MAX),

@@ -466,7 +466,7 @@ fn load_one(
     // Skip isolate and binding setup only for complete, script-free documents.
     // Carry the first chunk forward unchanged on a miss, keeping parser order.
     let mut prefetched = None;
-    let mut preload = None;
+    let mut ahead = crate::ahead::Ahead::default();
     if !live
         && !asked
         && options.init_scripts.is_empty()
@@ -533,9 +533,12 @@ fn load_one(
                     && options.budget.max_scripts > 0
                     && bytes.len() as u64 == len
                     && started.elapsed() < options.budget.timeout
-                    && bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"module"))
                 {
-                    preload = crate::scripts::Preload::start(&bytes, &outcome.url, client, io);
+                    // These may come while the isolate is made.
+                    let page = &outcome.url;
+                    for (url, module) in crate::ahead::Scan::new(page).read(&bytes) {
+                        ahead.ask(client, io, options.budget, page, &url, module);
+                    }
                 }
                 prefetched = Some(Read::Data(bytes));
             }
@@ -552,7 +555,7 @@ fn load_one(
         Ok(page) => page,
         Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()).into(),
     };
-    page.preload = preload;
+    page.ahead = ahead;
     if let Some(referer) = request.referer() {
         page.world(|world| world.referrer = referer);
     }
@@ -1446,6 +1449,7 @@ impl LivePage<'_> {
     ) {
         let max_bytes = self.options.budget.max_bytes;
         let mut pending = Vec::new();
+        let mut scan = crate::ahead::Scan::new(&self.page.url_in(frame));
         let mut first = first;
         let mut eof = false;
         loop {
@@ -1480,6 +1484,10 @@ impl LivePage<'_> {
                             body.extend_from_slice(&bytes[..fits]);
                         }
                         pending.extend_from_slice(&bytes[..fits]);
+                        if matches!(way, Way::Parse) && self.options.scripts {
+                            let named = scan.read(&bytes[..fits]);
+                            self.scripts(frame).ask(named);
+                        }
                         self.outcome.bytes += fits;
                         if fits < bytes.len() {
                             self.cut_short_in(
@@ -2301,7 +2309,11 @@ impl LivePage<'_> {
     /// held up by it; only what the page holds, under a blob URL, is read
     /// here, where the store is.
     fn start_workers(&mut self) {
-        let (starts, posted, ended) = self.page.take_workers();
+        let (mut starts, posted, ended) = self.page.take_workers();
+        // A page that was stopped starts nothing more.
+        if self.stopped.is_some() || self.page.out_of_memory() {
+            starts.clear();
+        }
         for Asked { id, frame, start } in starts {
             let origin = self.page.world_in(frame, |world| world.origin());
             let address = url::Url::parse(&start.url).ok();
@@ -2356,8 +2368,10 @@ impl LivePage<'_> {
 
     /// What the workers have said since they were last asked: their
     /// console, what they posted, and the errors nothing caught.
-    fn hear_workers(&mut self) -> Result<(), Stop> {
-        for (id, said) in self.workers.heard() {
+    fn hear_workers(&mut self) -> Result<bool, Stop> {
+        let heard = self.workers.heard();
+        let any = !heard.is_empty();
+        for (id, said) in heard {
             match said {
                 Said::Console(entry) => self.page.world(|world| world.log(entry.level, entry.text)),
                 Said::Message(sent) => {
@@ -2390,7 +2404,7 @@ impl LivePage<'_> {
         if self.page.terminating() {
             return Err(Stop::Terminated);
         }
-        Ok(())
+        Ok(any)
     }
 
     /// What became of the service workers since this was last asked, for
@@ -2460,10 +2474,18 @@ impl LivePage<'_> {
                 asked = Instant::now();
             }
             self.start_workers();
-            if let Err(stop) = self.hear_workers() {
-                self.stopped = Some(stop);
-                break;
-            }
+            // Asked before they are heard: what a worker says before it goes
+            // quiet has then been said in time.
+            let working = self.workers.active();
+            // What the page made of it, such as ending a worker, is seen to
+            // in the next round.
+            let answered = match self.hear_workers() {
+                Ok(any) => any,
+                Err(stop) => {
+                    self.stopped = Some(stop);
+                    break;
+                }
+            };
             if let Err(stop) = self.hear_services() {
                 self.stopped = Some(stop);
                 break;
@@ -2499,6 +2521,8 @@ impl LivePage<'_> {
                     break;
                 }
                 let source = stint_webapi::Source::External(request.url.clone());
+                let others = self.page.world_in(frame, |world| world.modules.wanted());
+                self.scripts(frame).ask(others);
                 self.run(frame, |scripts| {
                     scripts.module(source, Some(request)).map(|_| ())
                 });
@@ -2557,10 +2581,11 @@ impl LivePage<'_> {
             // page's own timers do.
             let time_up = Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r));
             let (asked, serving) = self.services.at_work();
-            if !downloads.active()
+            if !answered
+                && !downloads.active()
                 && !self.workers.waiting()
                 && !asked
-                && !((self.workers.active() || serving) && !time_up)
+                && !((working || serving) && !time_up)
                 && (!self.options.timers
                     || ran >= budget.max_timers
                     || time_up

@@ -449,7 +449,7 @@ fn dumps_markdown_and_data() {
         "/",
         Route::html(
             "<title>T</title><meta name=description content=D><h1>Head</h1>\
-             <p>one <b>two</b> <a href=/x>x</a></p><ul><li>a<ul><li>b</ul></ul>\
+             <p>one <b>two</b> <a href=/x>x</a></p><ul><li aria-hidden=true></li><li>a<ul><li>b</ul></ul>\
              <table><tr><th>c<th>d<tr><td>1<td>2</table>",
         ),
     )]);

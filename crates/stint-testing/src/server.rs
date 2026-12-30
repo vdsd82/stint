@@ -405,8 +405,14 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                 handler: Handler(answer),
             } => {
                 let line = format!("{} {}", request.method, request.path);
-                let body = String::from_utf8_lossy(&request.body);
-                let (status, body) = answer(&line, &request.headers, &body);
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let (answer, headers) = (Arc::clone(answer), request.headers.clone());
+                // One that waits is not to hold up the requests of others.
+                let answered =
+                    tokio::task::spawn_blocking(move || answer(&line, &headers, &body)).await;
+                let Ok((status, body)) = answered else {
+                    return;
+                };
                 let headers = [("content-type".to_owned(), (*content_type).to_owned())];
                 write(&mut stream, status, &headers, body.as_bytes(), false)
                     .await

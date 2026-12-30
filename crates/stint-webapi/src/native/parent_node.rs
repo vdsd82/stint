@@ -89,7 +89,7 @@ pub fn query_selector_all(
     let list = selectors_of(cx, &selectors)?;
     let mut found = cx.read(|_, document| list.select_all(document, this));
     found.retain(|node| *node != this);
-    fresh(cx, Interface::NodeList, Collection::Fixed(found))
+    fresh(cx, Interface::NodeList, Collection::Fixed(found.into()))
 }
 
 /// A selector list, or the `SyntaxError` a browser throws.

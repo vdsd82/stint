@@ -19,13 +19,21 @@ pub struct Engine {
     isolate: v8::OwnedIsolate,
     handle: v8::IsolateHandle,
     /// After the isolate, which points to it: fields are dropped in order.
-    memory: Box<MemoryGuard>,
+    memory: Arc<MemoryGuard>,
 }
 
-/// What V8 is given to call when a script has filled the heap.
+/// What V8 is given to call when a script has filled the heap, or when it is
+/// time to look at what else the script holds.
 struct MemoryGuard {
     handle: v8::IsolateHandle,
     full: AtomicBool,
+    /// Whether V8 was asked to look, and has not yet.
+    asked: AtomicBool,
+    /// The most bytes in the heap and outside it together, array buffers
+    /// apart: those have a limit of their own.
+    most: Option<usize>,
+    /// What the thread held before there was an engine.
+    before: isize,
     buffers: Arc<Buffers>,
 }
 
@@ -33,33 +41,47 @@ struct MemoryGuard {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineOptions {
     pub platform: PlatformOptions,
-    /// V8 heap limits in bytes, as `(initial, maximum)`. V8's defaults when
-    /// `None`.
-    pub heap_limits: Option<(usize, usize)>,
+    /// The most bytes a page may hold: in V8's heap and outside it, and as
+    /// much again in array buffers. V8's own limit, for its heap alone, when
+    /// `None`. What Stint holds for the page counts if the program uses
+    /// [`crate::Counting`].
+    pub memory: Option<usize>,
 }
 
 /// A way to stop the engine from another thread: what a watchdog and an
 /// owner keep, since neither can borrow the engine itself.
 #[derive(Clone)]
-pub struct Stopper(v8::IsolateHandle);
+pub struct Stopper(Arc<MemoryGuard>);
 
 impl Stopper {
     /// Stop whatever JavaScript is running, as soon as V8 next checks. Safe
     /// to call from any thread.
     pub fn stop(&self) {
-        self.0.terminate_execution();
+        self.0.handle.terminate_execution();
+    }
+
+    /// Have the script that is running stopped if it holds more memory than
+    /// it may. Safe to call from any thread.
+    #[allow(unsafe_code)]
+    pub(crate) fn check_memory(&self) {
+        if self.0.most.is_none() || self.0.asked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let data = Arc::as_ptr(&self.0).cast_mut().cast();
+        self.0.handle.request_interrupt(look_at_memory, data);
     }
 }
 
 impl Engine {
     pub fn new(options: &EngineOptions) -> Self {
         platform::init(&options.platform);
-        let buffers = Arc::new(Buffers::default());
+        let buffers = Arc::new(Buffers::new(options.memory));
         let mut params =
             v8::Isolate::create_params().array_buffer_allocator(allocator(Arc::clone(&buffers)));
-        if let Some((initial, maximum)) = options.heap_limits {
-            params = params.heap_limits(initial, maximum);
+        if let Some(most) = options.memory {
+            params = params.heap_limits(0, most);
         }
+        let before = crate::memory::held();
         let mut isolate = v8::Isolate::new(params);
         // Microtasks run when the scheduler says so, not when V8 feels like
         // it, so a script's promises resolve in step with the event loop.
@@ -71,12 +93,15 @@ impl Engine {
         // is where the caller's own output goes.
         isolate.add_message_listener(uncaught);
         isolate.set_slot(Uncaught::default());
-        let memory = Box::new(MemoryGuard {
+        let memory = Arc::new(MemoryGuard {
             handle: handle.clone(),
             full: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            most: options.memory,
+            before,
             buffers,
         });
-        let data = std::ptr::from_ref::<MemoryGuard>(&memory).cast_mut().cast();
+        let data = Arc::as_ptr(&memory).cast_mut().cast();
         isolate.add_near_heap_limit_callback(heap_is_full, data);
         Self {
             isolate,
@@ -165,7 +190,7 @@ impl Engine {
         self.isolate.perform_microtask_checkpoint();
     }
 
-    /// Whether a script was stopped for filling the heap. The engine should
+    /// Whether a script was stopped for holding too much memory. The engine should
     /// run no more of the page then.
     pub fn out_of_memory(&self) -> bool {
         self.memory.full.load(Ordering::Acquire)
@@ -185,7 +210,7 @@ impl Engine {
     /// A way for another thread to stop the engine: what a watchdog
     /// keeps, and the owner of a worker.
     pub fn stopper(&self) -> Stopper {
-        Stopper(self.handle.clone())
+        Stopper(Arc::clone(&self.memory))
     }
 
     /// Let JavaScript run again after [`Engine::terminate`].
@@ -249,20 +274,67 @@ struct Rejections {
     pending: Vec<Rejection>,
 }
 
+/// The room a script gets to come to the point where it is stopped. No single
+/// allocation in V8's heap is larger than half of this, and there may be one
+/// under way.
+const ROOM: usize = 2 << 30;
+
 /// V8's notice that the heap is nearly full. Unless it gets more room, V8
-/// ends the whole process. So it does, enough for the running script to come
-/// to the point where it is stopped.
+/// ends the whole process. So it does.
 #[allow(unsafe_code)]
 unsafe extern "C" fn heap_is_full(data: *mut c_void, limit: usize, _initial: usize) -> usize {
-    // SAFETY: `data` is the engine's `MemoryGuard`, which is boxed, only
-    // ever shared, and outlives the isolate that calls this.
+    // SAFETY: `data` is the engine's `MemoryGuard`, which is only ever
+    // shared, and outlives the isolate that calls this.
     let memory = unsafe { &*data.cast::<MemoryGuard>() };
     if memory.buffers.explain_full_memory() {
         return limit;
     }
     memory.full.store(true, Ordering::Release);
     memory.handle.terminate_execution();
-    limit + (256 << 20)
+    limit.saturating_add(ROOM)
+}
+
+/// Called by V8 between two steps of a script, after
+/// [`Stopper::check_memory`].
+#[allow(unsafe_code)]
+unsafe extern "C" fn look_at_memory(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: `data` is the engine's `MemoryGuard`, which is only ever
+    // shared, and outlives the isolate that calls this.
+    let memory = unsafe { &*data.cast::<MemoryGuard>() };
+    memory.asked.store(false, Ordering::Release);
+    // SAFETY: V8 passes the isolate that is running, on its own thread, and
+    // the reference is gone when this returns.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    let Some(most) = memory.most else {
+        return;
+    };
+    if memory.used(isolate) <= most {
+        return;
+    }
+    // Much of that may be let go of already. A page left with little room
+    // would have its garbage collected over and over, and is stopped too.
+    isolate.low_memory_notification();
+    if memory.used(isolate) > most - most / 8 {
+        memory.full.store(true, Ordering::Release);
+        memory.handle.terminate_execution();
+    }
+}
+
+impl MemoryGuard {
+    /// The bytes the page holds, array buffers apart.
+    fn used(&self, isolate: &mut v8::Isolate) -> usize {
+        let heap = isolate.get_heap_statistics().used_heap_size();
+        let buffers = self.buffers.used();
+        // V8 counts the memory of WebAssembly with that of buffers, and
+        // tells the sum to whoever changes it, by nothing here.
+        let outside = isolate.adjust_amount_of_external_allocated_memory(0);
+        let wasm = usize::try_from(outside)
+            .unwrap_or(0)
+            .saturating_sub(buffers);
+        let held = crate::memory::held().wrapping_sub(self.before);
+        let held = usize::try_from(held).unwrap_or(0).saturating_sub(buffers);
+        heap + wasm + held
+    }
 }
 
 /// V8's notice that a promise was rejected, or caught up with.
@@ -318,7 +390,7 @@ mod tests {
     #[test]
     fn a_script_that_fills_the_heap_is_stopped() {
         let mut engine = Engine::new(&EngineOptions {
-            heap_limits: Some((0, 64 << 20)),
+            memory: Some(64 << 20),
             ..EngineOptions::default()
         });
         let context = engine.create_context(None);

@@ -537,6 +537,9 @@ fn a_server_answers_who_it_is_meant_for() {
         let answer = server.get("health");
         assert_eq!(answer.status, 401);
         assert_eq!(answer.json()["code"], "unauthorized");
+        // Whether its body was read or not, whoever asks hears why.
+        let long = "x".repeat(1 << 20);
+        assert_eq!(server.ask("POST", "/mcp", "", &long).status, 401);
         assert_eq!(server.ask("POST", "/mcp", "", "{}").status, 401);
     }
 }

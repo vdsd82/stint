@@ -380,8 +380,15 @@ fn a_runaway_worker_is_stopped_by_its_budget() {
         started.elapsed()
     );
     assert_eq!(out(&outcome), "made");
-    // A stopped script is not an error the page hears.
-    assert!(said(&outcome).is_empty(), "{:?}", said(&outcome));
+    // A stopped script is not an error the page hears, but it is on the
+    // console.
+    let worker = server.url("/forever.js");
+    assert_eq!(
+        said(&outcome),
+        [format!(
+            "Stopped a worker: it ran a script past the 200 ms one may take ({worker})"
+        )]
+    );
 }
 
 #[test]
@@ -559,6 +566,24 @@ fn a_workers_own_timers_wait_only_as_long_as_the_load_settles() {
     // It is over once the worker is quiet, not when the time is.
     let long = pages.load(&url, 10_000);
     assert_eq!(lines(out(&long)), [r#"heard "quick""#, r#"heard "late""#]);
+}
+
+#[test]
+fn the_last_a_worker_says_is_heard() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/worker.js",
+            Route::script("setTimeout(() => postMessage('last'), 2)"),
+        ),
+        ("/page", Route::html(&page("new Worker('/worker.js')", ""))),
+    ]);
+    // It goes quiet right after, at any point of what the page is at.
+    for _ in 0..150 {
+        let outcome = pages.load(&server.url("/page"), 10_000);
+        assert_eq!(outcome.error, None);
+        assert_eq!(lines(out(&outcome)), [r#"heard "last""#]);
+    }
 }
 
 #[test]

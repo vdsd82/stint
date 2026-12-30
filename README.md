@@ -234,7 +234,7 @@ and `--dump none` ask for no stylesheets. See
 
 `stint fetch --help` lists the rest: `--user-agent`, `--language`,
 `--header`, `--proxy`, `--timeout`, `--script-timeout`, `--max-bytes`,
-`--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
+`--max-memory`, `--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
 `--frames`, `--no-cache`, `--obey-robots`, `--rate-limit`, `--wait-script`,
 `--inject-script`, `--inject-script-file` and `--fail-on-http-error`.
 
@@ -815,6 +815,11 @@ loads remote resources or executes scripts. Keep private page data local.
   `truncated`, with the reason in `error`.
 - No script runs longer than `--script-timeout`; a script's timers and
   event handlers count as scripts.
+- No page holds more than `--max-memory`, 1024 MB unless told otherwise, in
+  its JavaScript heap, document, console and WebAssembly together while a
+  script runs. Array buffers may take as much again, and a script that asks
+  for more gets a `RangeError`. A page that needs more memory has its scripts
+  stopped, and what it shows by then is what you get.
 - The rest of the page is parsed even after a script is cut off.
 
 The engine says on the console what it stopped and why, reports uncaught
@@ -837,7 +842,8 @@ a script served as something other than JavaScript.
   script, or a module graph, is fetched on that thread; the code under a
   `blob:` URL is read from what the page holds. The worker has the
   `postMessage`, timers, `fetch`, `importScripts` and imports a browser's
-  has, under the same `--timeout` and `--script-timeout`.
+  has, under the same `--timeout` and `--script-timeout`, and a quarter of
+  `--max-memory`. Sixteen run at once; any more wait for one to end.
 - A load always waits for a worker to handle what the page posted to it.
   Timers and fetches the worker then schedules for itself run for
   `--settle`, as the page's own do. `terminate()` ends a worker at once,

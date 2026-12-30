@@ -62,6 +62,13 @@ impl Graph {
         resolve_url(document, base, spec)
     }
 
+    /// The modules `import()` asked for that are not here, each a module.
+    pub fn wanted(&self) -> Vec<(String, bool)> {
+        let pending = self.pending.iter().map(|import| &import.url);
+        let missing = pending.filter(|url| !self.entries.contains_key(*url));
+        missing.map(|url| (url.clone(), true)).collect()
+    }
+
     pub fn dependencies(&self, key: &str) -> Option<Vec<String>> {
         self.entries.get(key).map(|e| e.imports.clone())
     }
