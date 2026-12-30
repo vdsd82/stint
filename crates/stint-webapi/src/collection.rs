@@ -86,6 +86,17 @@ pub fn node_list<'s>(
     interop::wrap_platform(scope, key, interface)
 }
 
+/// An `HTMLCollection` of the elements there are now.
+pub fn elements<'s>(
+    scope: &mut PinScope<'s, '_>,
+    nodes: Vec<NodeKey>,
+) -> Option<Local<'s, Object>> {
+    let object = Platform::HtmlCollection(Collection::Fixed(nodes));
+    let interface = object.interface();
+    let key = interop::world_mut(scope).platform_objects.insert(object);
+    interop::wrap_platform(scope, key, interface)
+}
+
 /// What the object a property was asked of holds.
 fn listing(scope: &PinScope<'_, '_>, args: &v8::PropertyCallbackArguments<'_>) -> Option<Listing> {
     let (_, key) = interop::tagged_of(scope, args.holder())?;
@@ -105,8 +116,9 @@ fn length<'s, 'i, 'a, 'r>(
     args: v8::PropertyCallbackArguments<'a>,
     mut rv: ReturnValue<'r, Value>,
 ) -> Intercepted {
-    if name.to_rust_string_lossy(scope) != "length" {
-        return Intercepted::kNo;
+    let asked = name.to_rust_string_lossy(scope);
+    if asked != "length" {
+        return by_name(scope, &asked, name, &args, rv);
     }
     let Some(what) = listing(scope, &args) else {
         return Intercepted::kNo;
@@ -114,6 +126,92 @@ fn length<'s, 'i, 'a, 'r>(
     let count = what.count(scope);
     rv.set(interop::number(scope, count as f64));
     Intercepted::kYes
+}
+
+/// `document.forms.login`: the element of an `HTMLCollection` with that
+/// `id` or `name`, unless the collection has a member called so.
+fn by_name<'s>(
+    scope: &mut PinScope<'s, '_>,
+    asked: &str,
+    name: Local<'_, v8::Name>,
+    args: &v8::PropertyCallbackArguments<'_>,
+    mut rv: ReturnValue<'_, Value>,
+) -> Intercepted {
+    let elements = {
+        let world = interop::world(scope);
+        let Some((_, key)) = interop::tagged_of(scope, args.holder()) else {
+            return Intercepted::kNo;
+        };
+        match world.platform_objects.get(key) {
+            Some(Platform::HtmlCollection(what)) => Some(what.clone()),
+            Some(Platform::Attributes(_)) => None,
+            _ => return Intercepted::kNo,
+        }
+    };
+    let Some(elements) = elements else {
+        return attribute(scope, name, args, rv);
+    };
+    if asked.is_empty() || is_member(scope, name, args) {
+        return Intercepted::kNo;
+    }
+    let found = {
+        let world = interop::world(scope);
+        (0..world.collection_len(&elements))
+            .filter_map(|index| world.collection_at(&elements, index))
+            .find(|key| {
+                world.with_document(|document| {
+                    ["id", "name"]
+                        .iter()
+                        .any(|attribute| document.attribute(*key, attribute) == Some(asked))
+                })
+            })
+    };
+    match found.and_then(|key| interop::wrap_node(scope, key)) {
+        Some(element) => {
+            rv.set(element.cast());
+            Intercepted::kYes
+        }
+        None => Intercepted::kNo,
+    }
+}
+
+/// Whether the object has a member called so, which comes first.
+fn is_member(
+    scope: &PinScope<'_, '_>,
+    name: Local<'_, v8::Name>,
+    args: &v8::PropertyCallbackArguments<'_>,
+) -> bool {
+    args.holder()
+        .get_prototype(scope)
+        .and_then(|prototype| prototype.to_object(scope))
+        .is_some_and(|prototype| prototype.has(scope, name.cast()).unwrap_or(false))
+}
+
+/// `element.attributes.href`: what `getNamedItem` finds.
+fn attribute<'s>(
+    scope: &mut PinScope<'s, '_>,
+    name: Local<'_, v8::Name>,
+    args: &v8::PropertyCallbackArguments<'_>,
+    mut rv: ReturnValue<'_, Value>,
+) -> Intercepted {
+    if is_member(scope, name, args) {
+        return Intercepted::kNo;
+    }
+    let map = args.holder();
+    let find = map
+        .get(scope, interop::name(scope, "getNamedItem").cast())
+        .filter(|find| find.is_function());
+    let found = find.and_then(|find| {
+        find.cast::<v8::Function>()
+            .call(scope, map.cast(), &[name.cast()])
+    });
+    match found {
+        Some(found) if found.is_object() => {
+            rv.set(found);
+            Intercepted::kYes
+        }
+        _ => Intercepted::kNo,
+    }
 }
 
 fn at<'s, 'i, 'a, 'r>(

@@ -581,6 +581,14 @@ impl Page {
     /// Whether V8 is refusing to run JavaScript right now. A stop is
     /// reported by the call it stopped, and V8 forgets it as soon as the
     /// exception is delivered, so this is only ever a safety net.
+    /// Report an error a script of `frame` did not catch, to the page and
+    /// then to its console.
+    pub fn report_in(&mut self, frame: usize, error: &JsError) {
+        self.enter_script();
+        self.frames[frame].realm.report(&mut self.engine, error);
+        let _ = self.finish_task(frame, Ok(()));
+    }
+
     pub fn terminating(&self) -> bool {
         self.engine.is_terminating()
     }

@@ -218,7 +218,7 @@ impl<'a> Scripts<'a> {
                     Ok(deps) => deps,
                     Err(e) if e.terminated => return Err(Stop::Terminated),
                     Err(e) => {
-                        self.report(e.describe());
+                        self.page.report_in(self.frame, &e);
                         failed = true;
                         break;
                     }
@@ -230,7 +230,7 @@ impl<'a> Scripts<'a> {
             if e.terminated {
                 return Err(Stop::Terminated);
             }
-            self.report(e.describe());
+            self.page.report_in(self.frame, &e);
             return Ok(false);
         }
         Ok(!failed)
@@ -272,8 +272,7 @@ impl<'a> Scripts<'a> {
             Ok(_) => Ok(()),
             Err(error) if error.terminated => Err(Stop::Terminated),
             Err(error) => {
-                let text = format!("Uncaught {}", error.describe());
-                self.page.log_in(self.frame, Level::Uncaught, text);
+                self.page.report_in(self.frame, &error);
                 Ok(())
             }
         }

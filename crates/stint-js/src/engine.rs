@@ -100,7 +100,7 @@ impl Engine {
 
     /// The errors V8 reported since the last call, thrown where nothing of
     /// ours could catch them, such as in a microtask.
-    pub fn uncaught_errors(&mut self) -> Vec<String> {
+    pub fn uncaught_errors(&mut self) -> Vec<(String, Global<v8::Value>)> {
         self.isolate
             .get_slot_mut::<Uncaught>()
             .map_or_else(Vec::new, |uncaught| std::mem::take(&mut uncaught.0))
@@ -186,20 +186,21 @@ impl Engine {
 
 /// What V8 said about errors nobody caught.
 #[derive(Default)]
-struct Uncaught(Vec<String>);
+struct Uncaught(Vec<(String, Global<v8::Value>)>);
 
 /// V8's notice of an uncaught error.
 #[allow(unsafe_code)]
-unsafe extern "C" fn uncaught(message: Local<'_, v8::Message>, _value: Local<'_, v8::Value>) {
+unsafe extern "C" fn uncaught(message: Local<'_, v8::Message>, value: Local<'_, v8::Value>) {
     // SAFETY: the scope borrows `message`, which is alive for this whole
     // function, and nothing that points into it leaves.
     let scope = std::pin::pin!(unsafe { v8::CallbackScope::new(message) });
     let scope: &mut PinScope<'_, '_> = &mut scope.init();
     let text = message.get(scope).to_rust_string_lossy(scope);
+    let value = Global::new(scope, value);
     if let Some(uncaught) = scope.get_slot_mut::<Uncaught>()
         && uncaught.0.len() < 1000
     {
-        uncaught.0.push(text);
+        uncaught.0.push((text, value));
     }
 }
 
@@ -213,6 +214,11 @@ impl Rejection {
     /// Why it was rejected, as a JavaScript value.
     pub fn reason<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Option<Local<'s, v8::Value>> {
         self.reason.as_ref().map(|reason| Local::new(scope, reason))
+    }
+
+    /// The promise that was rejected.
+    pub fn promise<'s>(&self, scope: &PinScope<'s, '_, ()>) -> Local<'s, v8::Promise> {
+        Local::new(scope, &self.promise)
     }
 }
 

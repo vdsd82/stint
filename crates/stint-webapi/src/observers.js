@@ -161,6 +161,12 @@
   const removed = node => { for (const element of tree(node)) if (upgraded.has(element)) connect(element); };
   // Some of these methods are built on others; only the outermost reports.
   let changing = false;
+  // An inline script runs inside the call that inserts it. What it changes
+  // is reported as it goes, and not again when that call is done.
+  const told = new Set();
+  let within = 0;
+  const pause = () => { const was = changing; changing = false; within++; return was; };
+  const resume = was => { changing = was; within--; };
   function hook() {
     // `where` names the node whose children the call changes.
     function wrap(proto, name, where, setter = false) {
@@ -179,8 +185,12 @@
         parents.forEach((parent, i) => {
           const after = new Set(parent.childNodes);
           for (const node of before[i]) if (!after.has(node)) removed(node);
-          for (const node of after) if (!before[i].has(node)) added(node);
+          for (const node of after) if (!before[i].has(node)) {
+            if (within) told.add(node);
+            if (within || !told.has(node)) added(node);
+          }
         });
+        if (!within) told.clear();
         // A child moved to another place among the same children.
         if (/^(appendChild|insertBefore|append|prepend)$/.test(name))
           for (const node of args) if (node?.nodeType === 1 && before.some(set => set.has(node))) added(node);
@@ -250,15 +260,17 @@
   });
 
   // Install mutation instrumentation only in documents using observers.
-  const registrations = new Map();
+  const registrations = new Map(), looking = new Set();
+  let noted = 0;
   let installed = false;
   function notify(target, type, detail) {
+    noted++;
     for (const [observer, {targets, enqueue}] of registrations) {
       for (const [root, opts] of targets) {
         if (!opts[type] || (target !== root && !(opts.subtree && root.contains(target)))) continue;
         if (type === 'attributes' && opts.attributeFilter && !opts.attributeFilter.includes(detail.attributeName)) continue;
-        const record = {target,type,addedNodes:[],removedNodes:[],previousSibling:null,nextSibling:null,
-          attributeName:null,attributeNamespace:null,...detail,oldValue:opts[type === 'attributes' ? 'attributeOldValue' : 'characterDataOldValue'] ? detail.oldValue ?? null : null};
+        const record = Object.assign(new MutationRecord(), {target,type,addedNodes:[],removedNodes:[],previousSibling:null,nextSibling:null,
+          attributeName:null,attributeNamespace:null,...detail,oldValue:opts[type === 'attributes' ? 'attributeOldValue' : 'characterDataOldValue'] ? detail.oldValue ?? null : null});
         enqueue(record);
         break;
       }
@@ -286,12 +298,47 @@
           notify(el,'attributes',{attributeName,oldValue});
       };
     };
+    const spaced = (el, [,name]) => attr(el, [String(name).split(':').pop()]);
     for (const key of ['setAttribute','removeAttribute','toggleAttribute']) wrap(Element.prototype,key,attr);
-    // Reflected native setters bypass the JS setAttribute method.
-    for (const [key, name] of [['id','id'],['className','class'],['slot','slot']])
-      wrap(Element.prototype, key, el => attr(el, [name]), true);
-    for (const key of ['title','lang','dir','hidden','href','src','name'])
-      wrap(HTMLElement.prototype, key, el => attr(el, [key]), true);
+    for (const key of ['setAttributeNS','removeAttributeNS']) wrap(Element.prototype,key,spaced);
+    // Reflected setters, native and not, change an attribute of their own.
+    // Which one is seen by what is different once they are done.
+    const held = el => new Map(el.getAttributeNames().map(name => [name,el.getAttribute(name)]));
+    const differ = (el, before) => {
+      const now = held(el);
+      for (const name of new Set([...before.keys(),...now.keys()]))
+        if (before.get(name) !== now.get(name)) notify(el,'attributes',{attributeName:name,oldValue:before.get(name) ?? null});
+    };
+    const reflect = el => {
+      const before = held(el), was = noted;
+      return () => { if (noted === was) differ(el,before); };
+    };
+    const state = /^(on.*|innerHTML|outerHTML|innerText|outerText|textContent|value|checked|selected|selectedIndex|scroll.*|selection.*|files|indeterminate|currentTime|volume|playbackRate|src)$/;
+    for (const proto of [Element.prototype,HTMLElement.prototype])
+      for (const [key,desc] of Object.entries(Object.getOwnPropertyDescriptors(proto)))
+        if (desc.set && !state.test(key)) wrap(proto,key,reflect,true);
+    wrap(HTMLElement.prototype,'src',el => attr(el,['src']),true);
+    // `style`, `dataset` and `classList` are written to after they are read:
+    // look again at the end of the task's turn.
+    for (const [proto,key] of [[Element.prototype,'classList'],[HTMLElement.prototype,'style'],[HTMLElement.prototype,'dataset']]) {
+      const desc = Object.getOwnPropertyDescriptor(proto,key);
+      if (!desc?.get) continue;
+      const name = key === 'classList' ? 'class' : key;
+      Object.defineProperty(proto,key,{...desc,get() {
+        if (registrations.size && !looking.has(this)) {
+          const before = held(this);
+          looking.add(this);
+          queueMicrotask(() => {
+            looking.delete(this);
+            const now = held(this);
+            for (const other of new Set([...before.keys(),...now.keys()]))
+              if ((name === 'dataset' ? other.startsWith('data-') : other === name) && before.get(other) !== now.get(other))
+                notify(this,'attributes',{attributeName:other,oldValue:before.get(other) ?? null});
+          });
+        }
+        return desc.get.call(this);
+      }});
+    }
     const children = node => {
       if (node.nodeType === 3 || node.nodeType === 8) {
         const oldValue = node.data;
@@ -302,16 +349,43 @@
         const after = Array.from(node.childNodes);
         const old = new Set(before), current = new Set(after);
         const addedNodes = after.filter(n=>!old.has(n)), removedNodes = before.filter(n=>!current.has(n));
-        if (addedNodes.length || removedNodes.length) notify(node,'childList',{addedNodes,removedNodes});
+        if (addedNodes.length || removedNodes.length) {
+          const gone = before.indexOf(removedNodes[0]);
+          notify(node,'childList',{addedNodes,removedNodes,
+            previousSibling:addedNodes.length ? addedNodes[0].previousSibling : before[gone-1] ?? null,
+            nextSibling:addedNodes.length ? addedNodes.at(-1).nextSibling : before[gone+removedNodes.length] ?? null});
+        }
       };
     };
-    for (const key of ['appendChild','insertBefore','removeChild','replaceChild']) wrap(Node.prototype,key,children);
-    for (const key of ['append','prepend','replaceChildren']) wrap(Element.prototype,key,children);
+    // A node that moves leaves one parent as it joins another.
+    const all = nodes => {
+      const done = [...new Set(nodes)].filter(Boolean).map(children);
+      return () => { for (const fn of done) fn(); };
+    };
+    const from = args => args.map(node => node instanceof Node ? node.parentNode : null);
+    const into = (target, args) => all([...from(args), target]);
+    const beside = (target, args) => all([...from(args), target.parentNode]);
+    const around = target => all([target, target.parentNode]);
+    wrap(Node.prototype,'removeChild',children);
+    for (const key of ['appendChild','insertBefore','replaceChild']) wrap(Node.prototype,key,into);
+    for (const proto of [Element.prototype,Document.prototype,DocumentFragment.prototype])
+      for (const key of ['append','prepend','replaceChildren']) wrap(proto,key,into);
+    for (const proto of [Element.prototype,CharacterData.prototype])
+      for (const key of ['before','after','replaceWith','remove']) wrap(proto,key,beside);
+    for (const key of ['insertAdjacentHTML','insertAdjacentElement','insertAdjacentText']) wrap(Element.prototype,key,around);
+    wrap(Element.prototype,'outerHTML',around,true);
     wrap(Node.prototype,'textContent',children,true);
     wrap(CharacterData.prototype,'data',children,true);
+    wrap(Node.prototype,'nodeValue',node => node.nodeType === 3 || node.nodeType === 8 ? children(node) : () => {},true);
+    for (const key of ['appendData','insertData','deleteData','replaceData']) wrap(CharacterData.prototype,key,children);
+    wrap(Text.prototype,'splitText',text => all([text,text.parentNode]));
+    wrap(HTMLElement.prototype,'innerText',children,true);
+    wrap(Node.prototype,'normalize',node => all([node,...node.querySelectorAll?.('*') ?? []]));
     wrap(Element.prototype,'innerHTML',children,true);
     installed = true;
   }
+  class MutationRecord {}
+  expose('MutationRecord',MutationRecord);
   class MutationObserver {
     #records = [];
     #scheduled = false;
@@ -348,7 +422,68 @@
   Object.defineProperty(document,'createTreeWalker',{configurable:true,writable:true,value:
     function createTreeWalker(root, whatToShow=0xffffffff, filter=null) {
       if (!(root instanceof Node)) throw new TypeError('Expected Node');
-      return {root,whatToShow,filter,currentNode:root,nextNode() {
+      // 1 takes a node, 2 leaves it with all below it, 3 leaves only it.
+      const ask = node => !(whatToShow & (1 << (node.nodeType-1))) ? 3 : !filter ? 1 :
+        typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+      const child = (walker, first, next) => {
+        let node = walker.currentNode[first];
+        while (node) {
+          const answer = ask(node);
+          if (answer === 1) return walker.currentNode = node;
+          if (answer === 3 && node[first]) { node = node[first]; continue; }
+          while (!node[next]) {
+            node = node.parentNode;
+            if (!node || node === root || node === walker.currentNode) return null;
+          }
+          node = node[next];
+        }
+        return null;
+      };
+      const sibling = (walker, first, next) => {
+        let node = walker.currentNode;
+        while (node && node !== root) {
+          let other = node[next];
+          while (other) {
+            node = other;
+            const answer = ask(node);
+            if (answer === 1) return walker.currentNode = node;
+            other = answer === 3 && node[first] || node[next];
+          }
+          node = node.parentNode;
+          if (!node || node === root || ask(node) === 1) return null;
+        }
+        return null;
+      };
+      return {root,whatToShow,filter,currentNode:root,
+        firstChild() { return child(this,'firstChild','nextSibling'); },
+        lastChild() { return child(this,'lastChild','previousSibling'); },
+        nextSibling() { return sibling(this,'firstChild','nextSibling'); },
+        previousSibling() { return sibling(this,'lastChild','previousSibling'); },
+        parentNode() {
+          let node = this.currentNode;
+          while (node && node !== root) {
+            node = node.parentNode;
+            if (node && ask(node) === 1) return this.currentNode = node;
+          }
+          return null;
+        },
+        previousNode() {
+          let node = this.currentNode;
+          while (node && node !== root) {
+            let other = node.previousSibling;
+            while (other) {
+              node = other;
+              let answer = ask(node);
+              while (answer !== 2 && node.lastChild) { node = node.lastChild; answer = ask(node); }
+              if (answer === 1) return this.currentNode = node;
+              other = node.previousSibling;
+            }
+            node = node.parentNode;
+            if (node && ask(node) === 1) return this.currentNode = node;
+          }
+          return null;
+        },
+        nextNode() {
         let node=this.currentNode, descend=true;
         while (node) {
           if (descend && node.firstChild) node=node.firstChild;
@@ -357,12 +492,12 @@
             if (!node || node===root) return null;
             node=node.nextSibling;
           }
-          const decision = !(whatToShow & (1 << (node.nodeType-1))) ? 3 : !filter ? 1 :
-            typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+          const decision = ask(node);
           if (decision===1) return this.currentNode=node;
           descend=decision!==2;
         }
         return null;
       }};
     }});
+  return {pause, resume};
 })

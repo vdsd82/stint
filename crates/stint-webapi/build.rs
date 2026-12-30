@@ -17,6 +17,8 @@ fn cache_scripts() {
         "platform.js",
         "document.js",
         "capabilities.js",
+        "controls.js",
+        "markup.js",
         "database.js",
         "canvas.js",
         "webgl.js",

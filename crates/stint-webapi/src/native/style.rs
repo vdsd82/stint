@@ -112,6 +112,10 @@ pub(crate) fn css_name(property: &str) -> String {
     if property.contains('-') {
         return property_name(property);
     }
+    // `float` was a reserved word, so scripts have another name for it.
+    if property == "cssFloat" {
+        return "float".to_owned();
+    }
     // Only `ms` is a prefix browsers write in lower case.
     if let Some(rest) = property.strip_prefix("ms")
         && rest.starts_with(char::is_uppercase)

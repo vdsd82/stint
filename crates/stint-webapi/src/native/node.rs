@@ -337,10 +337,10 @@ fn may_adopt(
 }
 
 /// Put `child` under `parent`, before `before`, as the DOM would: a
-/// document fragment lends its children, and a script element that lands
-/// in the document is queued to run.
+/// document fragment lends its children, and the scripts that land in the
+/// document run: an inline one at once, any other when its code is there.
 pub(crate) fn insert(
-    scope: &PinScope<'_, '_>,
+    scope: &mut PinScope<'_, '_>,
     parent: NodeKey,
     child: NodeKey,
     before: Option<NodeKey>,
@@ -355,23 +355,39 @@ pub(crate) fn insert(
         ));
     }
     let mut world = interop::world_mut(scope);
-    let mut to_queue = None;
+    let (mut landed, mut scripts, mut links) = (Vec::new(), Vec::new(), Vec::new());
     world.with_document_mut(|document| {
         if document.kind(child) == Some(NodeKind::Fragment) {
-            let children: Vec<NodeKey> = document.children(child).collect();
-            for grandchild in children {
+            for grandchild in document.children(child).collect::<Vec<_>>() {
                 document.insert_before(parent, grandchild, before);
+                landed.push(grandchild);
             }
-            return Ok(());
+        } else {
+            document.insert_before(parent, child, before);
+            landed.push(child);
         }
-        document.insert_before(parent, child, before);
-        if document.is_html_element(child, "script") && document.is_connected(parent) {
-            to_queue = Some(child);
+        if document.is_connected(parent) {
+            for key in landed
+                .iter()
+                .flat_map(|root| std::iter::once(*root).chain(document.subtree(*root)))
+            {
+                if document.is_html_element(key, "script") {
+                    scripts.push(key);
+                } else if document.is_html_element(key, "link") {
+                    links.push(key);
+                }
+            }
         }
-        Ok(())
-    })?;
-    if let Some(script) = to_queue {
-        world.queue_script(script);
+    });
+    for script in &scripts {
+        world.queue_script(*script);
+    }
+    drop(world);
+    for script in scripts {
+        crate::hooks::run_inserted(scope, script);
+    }
+    for link in links {
+        crate::hooks::linked(scope, link);
     }
     Ok(())
 }

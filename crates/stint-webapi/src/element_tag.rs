@@ -12,7 +12,11 @@ use crate::world::Interface;
 
 /// Put the tag's interface name on every element, as `Symbol.toStringTag`.
 pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
-    let html = templates.instance(scope, Interface::HtmlElement);
+    tag_instance(scope, templates.instance(scope, Interface::HtmlElement));
+}
+
+/// The same, on one instance template.
+pub(crate) fn tag_instance(scope: &PinScope<'_, '_, ()>, html: Local<'_, v8::ObjectTemplate>) {
     let tag = v8::Symbol::get_to_string_tag(scope).cast::<v8::Name>();
     html.set_accessor_with_configuration(
         tag,

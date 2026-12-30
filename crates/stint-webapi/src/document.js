@@ -2,6 +2,8 @@
 // tree. The history bridge checks each write against the actual realm URL.
 ((parseHTML, writeURL) => {
   'use strict';
+  // A page may put its own in place of this.
+  const {URL} = globalThis;
   const define = (object, key, value) => Object.defineProperty(object, key,
     {value, writable:true, configurable:true});
   const parts = ['protocol','host','hostname','port','pathname','search','hash','origin'];
@@ -26,12 +28,14 @@
   }
 
   const entries = [{href:document.URL, state:null}];
-  let position = 0;
+  let position = 0, writing = false;
   function apply(href) {
     const resolved = writeURL(href);
     if (!resolved) throw new DOMException('Invalid history URL', 'SecurityError');
     const url = new URL(resolved);
+    writing = true;
     for (const key of ['href', ...parts]) location[key] = url[key];
+    writing = false;
     return resolved;
   }
   function change(push, state, url) {
@@ -49,12 +53,41 @@
   history.go = delta => {
     const next = position + Math.trunc(Number(delta));
     if (next === position || !entries[next]) return;
+    const oldURL = document.URL;
     apply(entries[next].href);
     position = next;
     const event = new Event('popstate');
     define(event,'state',history.state);
     dispatchEvent(event);
+    if (oldURL!==document.URL && same(oldURL)) dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:document.URL}));
   };
+  // A script that writes a new fragment stays on the page. Both events are
+  // tasks of their own, as a browser makes them.
+  const same = url => url.split('#')[0]===document.URL.split('#')[0];
+  function moveTo(url, push) {
+    const oldURL=document.URL, newURL=URL.parse(url,document.baseURI||oldURL)?.href;
+    if (!newURL || !newURL.includes('#') || !same(newURL)) return false;
+    if (newURL===oldURL) return true;
+    change(push,null,newURL);
+    announce(oldURL,newURL);
+    return true;
+  }
+  const announce = (oldURL,newURL) => setTimeout(()=>{
+    const event=new Event('popstate');
+    define(event,'state',history.state);
+    dispatchEvent(event);
+    dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL}));
+  });
+  for (const key of ['href','hash']) {
+    let value=location[key];
+    Object.defineProperty(location,key,{enumerable:true,configurable:true,get:()=>value,set(to){
+      to=String(to);
+      if (writing) value=to;
+      else if (!moveTo(key==='href' ? to : '#'+to.replace(/^#/,''),true) && key==='href') value=to;
+    }});
+  }
+  location.assign = url => { moveTo(String(url),true); };
+  location.replace = url => { moveTo(String(url),false); };
   history.back = () => history.go(-1);
   history.forward = () => history.go(1);
 
@@ -176,7 +209,92 @@
     createContextualFragment(html){
       const t=document.createElement('template');
       t.innerHTML=html;
+      // Markup's scripts are dead, but not those of a fragment made here.
+      for (const old of t.content.querySelectorAll('script')) {
+        const live=document.createElement('script');
+        for (const {name,value} of old.attributes) live.setAttribute(name,value);
+        live.textContent=old.textContent;
+        old.replaceWith(live);
+      }
       return t.content;
+    }
+    // What of the tree is in the range: whole nodes, and parts of those at
+    // its ends. It is read before anything moves.
+    #plan(node){
+      const from=node===this.#start?this.#from:0;
+      if (character(node)) return {node,from,to:node===this.#end?this.#to:length(node)};
+      const kids=[];
+      Array.from(node.childNodes).forEach((kid,i)=>{
+        if (!(compare(node,i,this.#end,this.#to)<0 && compare(node,i+1,this.#start,this.#from)>0)) return;
+        const whole=compare(node,i,this.#start,this.#from)>=0 && compare(node,i+1,this.#end,this.#to)<=0;
+        kids.push(whole?{node:kid,whole}:this.#plan(kid));
+      });
+      return {node,kids};
+    }
+    #take(copy,move){
+      const made=document.createDocumentFragment();
+      const root=this.commonAncestorContainer;
+      if (this.collapsed || !root) return made;
+      const plan=this.#plan(root);
+      let at=[this.#start,this.#from];
+      if (move && !this.#start.contains(this.#end)) {
+        let n=this.#start;
+        while (!n.parentNode.contains(this.#end)) n=n.parentNode;
+        at=[n.parentNode,index(n)+1];
+      }
+      const part=p=>{
+        if (p.whole) {
+          if (move) p.node.remove();
+          return !copy ? null : move ? p.node : p.node.cloneNode(true);
+        }
+        if (p.kids) {
+          const shell=copy ? p.node.cloneNode(false) : null;
+          for (const kid of p.kids) { const n=part(kid); if (n) shell.appendChild(n); }
+          return shell;
+        }
+        const text=p.node.data;
+        let piece=null;
+        if (copy) { piece=p.node.cloneNode(false); piece.data=text.slice(p.from,p.to); }
+        if (move) p.node.data=text.slice(0,p.from)+text.slice(p.to);
+        return piece;
+      };
+      for (const p of plan.kids ?? [plan]) { const n=part(p); if (n) made.appendChild(n); }
+      if (move) { [this.#start,this.#from]=at; this.collapse(true); }
+      return made;
+    }
+    cloneContents(){return this.#take(true,false)}
+    extractContents(){return this.#take(true,true)}
+    deleteContents(){this.#take(false,true)}
+    insertNode(node){
+      let parent=this.#start, before;
+      const collapsed=this.collapsed;
+      if (character(parent)) { before=parent.splitText(this.#from); parent=before.parentNode; }
+      else before=parent.childNodes[this.#from] ?? null;
+      const last=node.nodeType===11 ? node.lastChild : node;
+      parent.insertBefore(node,before);
+      if (collapsed && last) { this.#end=parent; this.#to=index(last)+1; }
+    }
+    surroundContents(parent){
+      const inside=this.extractContents();
+      parent.replaceChildren();
+      this.insertNode(parent);
+      parent.append(inside);
+      this.selectNode(parent);
+    }
+    comparePoint(n,i){
+      check(n,i);
+      return compare(n,i,this.#start,this.#from)<0 ? -1 : compare(n,i,this.#end,this.#to)>0 ? 1 : 0;
+    }
+    isPointInRange(n,i){return ancestors(n)[0]===ancestors(this.#start)[0] && this.comparePoint(n,i)===0}
+    intersectsNode(n){
+      if (!n.parentNode) return ancestors(this.#start)[0]===n;
+      const i=index(n);
+      return compare(n.parentNode,i,this.#end,this.#to)<0 && compare(n.parentNode,i+1,this.#start,this.#from)>0;
+    }
+    compareBoundaryPoints(how,other){
+      const [mine,theirs]=[[this.#start,this.#from,other.startContainer,other.startOffset],[this.#end,this.#to,other.startContainer,other.startOffset],
+        [this.#end,this.#to,other.endContainer,other.endOffset],[this.#start,this.#from,other.endContainer,other.endOffset]].map(p=>[p.slice(0,2),p.slice(2)])[how];
+      return Math.sign(compare(...mine,...theirs));
     }
     detach(){}
     toString(){

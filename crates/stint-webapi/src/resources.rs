@@ -277,6 +277,17 @@ fn define_element<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'
     });
 }
 
+/// Note the host of a shadow root, for the events that cross it.
+fn attached<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, _rv: Rv<'s>) {
+    let node = |index| {
+        let object = args.get(index).to_object(scope)?;
+        interop::node_of(scope, object)
+    };
+    if let (Some(root), Some(host)) = (node(0), node(1)) {
+        interop::world_mut(scope).add_shadow_root(root, host);
+    }
+}
+
 /// `new Worker(url, {type, name})`: the object is kept for what the
 /// worker's thread will say, and the start is the loader's to make.
 fn start_worker<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
@@ -471,6 +482,7 @@ fn load_extra<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) 
             "media" => script!("media"),
             "animation" => script!("animation"),
             "subtle" => script!("subtle"),
+            "markup" => script!("markup"),
             _ => return Err(interop::illegal(scope)),
         })
     });
@@ -509,6 +521,12 @@ fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             let spec = interop::string_arg(scope, &args, 4)?;
             let out = crate::asymmetric::run(&data, &key, &extra, &spec)
                 .ok_or_else(|| interop::throw(scope, "Key operation failed"))?;
+            return Ok(array(scope, out));
+        }
+        if op == "compress" || op == "decompress" {
+            let format = interop::string_arg(scope, &args, 2)?;
+            let out = crate::compression::run(&data, &format, op == "compress")
+                .ok_or_else(|| interop::throw(scope, "The compressed data was not valid"))?;
             return Ok(array(scope, out));
         }
         if op == "draw" {
@@ -618,9 +636,10 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
         );
         let observers = v8::Local::<v8::Function>::try_from(observers).unwrap();
         let defined = v8::Function::new(scope, define_element).unwrap();
-        observers
+        let hooks = observers
             .call(scope, interop::undefined(scope), &[defined.cast()])
             .expect("install observers");
+        crate::hooks::keep(scope, hooks);
     }
     let factory = bundled(
         scope,
@@ -685,6 +704,23 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
         &[binary.cast(), database.cast(), load.cast()],
     )
     .expect("install capabilities");
+    if !worker {
+        let init = bundled(
+            scope,
+            include_str!("controls.js"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/controls.js.bin")),
+        );
+        let attached = v8::Function::new(scope, attached).unwrap();
+        let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+        let hooks = init
+            .call(
+                scope,
+                interop::undefined(scope),
+                &[load.cast(), attached.cast()],
+            )
+            .expect("install controls");
+        crate::hooks::keep(scope, hooks);
+    }
 }
 
 /// A number that changes whenever the document does.

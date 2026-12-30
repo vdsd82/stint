@@ -33,8 +33,13 @@ pub fn get_namespace_uri(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Optio
     Ok(cx.read(|_, document| document.namespace(this).map(|ns| ns.to_string())))
 }
 
-pub fn get_prefix(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<Option<String>, Thrown> {
-    Ok(None)
+pub fn get_prefix(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Option<String>, Thrown> {
+    Ok(cx.read(|_, document| {
+        document
+            .element(this)
+            .and_then(|element| element.name.prefix.as_ref())
+            .map(|prefix| prefix.to_string())
+    }))
 }
 
 pub fn get_local_name(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
@@ -465,13 +470,13 @@ pub fn closest(
     Ok(cx.read(|_, document| {
         std::iter::once(this)
             .chain(document.ancestors(this))
-            .find(|node| document.is_element(*node) && list.matches_element(document, *node))
+            .find(|node| document.is_element(*node) && list.matches_in(document, *node, this))
     }))
 }
 
 pub fn matches(cx: &mut Cx<'_, '_, '_>, this: NodeKey, selectors: String) -> Result<bool, Thrown> {
     let list = selectors_of(cx, &selectors)?;
-    Ok(cx.read(|_, document| list.matches_element(document, this)))
+    Ok(cx.read(|_, document| list.matches_in(document, this, this)))
 }
 
 // ---- Putting things next to it ----
@@ -489,13 +494,16 @@ pub fn insert_adjacent_html(
     // it.
     let parsed = super::inner_html::fragment(cx, parent, &html);
     let children = super::inner_html::fragment_children(&parsed);
+    let mut copies = Vec::new();
     cx.change(|document| {
         for child in &children {
             if let Some(copy) = import_subtree(document, &parsed, *child) {
                 document.insert_before(parent, copy, before);
+                copies.push(copy);
             }
         }
     });
+    super::inner_html::silence(cx, &copies);
     Ok(None)
 }
 
@@ -563,14 +571,17 @@ pub fn set_outer_html(cx: &mut Cx<'_, '_, '_>, this: NodeKey, html: String) -> R
     };
     let parsed = super::inner_html::fragment(cx, parent, &html);
     let children = super::inner_html::fragment_children(&parsed);
+    let mut copies = Vec::new();
     cx.change(|document| {
         document.remove(this);
         for child in &children {
             if let Some(copy) = import_subtree(document, &parsed, *child) {
                 document.insert_before(parent, copy, before);
+                copies.push(copy);
             }
         }
     });
+    super::inner_html::silence(cx, &copies);
     Ok(())
 }
 

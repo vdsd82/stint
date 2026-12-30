@@ -210,7 +210,13 @@ fn audit() -> String {
                         check(threw === 'TypeError: Illegal invocation', where + ' read on the prototype ' + (threw === '' ? 'did not throw' : 'threw ' + threw));
                     }}
                 }}
+                // What `controls.js` and `document.js` add prints as script: it is no binding of the IDL's.
+                const scripted = own => {{
+                    const {{value, get, set}} = Object.getOwnPropertyDescriptor(proto, own);
+                    return [value, get, set].some(fn => typeof fn === 'function' && !Function.prototype.toString.call(fn).includes('[native code]'));
+                }};
                 for (const own of Object.getOwnPropertyNames(proto)) {{
+                    if (scripted(own)) continue;
                     check(documented.has(own), info.name + '.prototype.' + own + ' is not in the IDL');
                 }}
                 // An iterable interface iterates as an array does.
@@ -445,7 +451,7 @@ fn accessors_are_where_a_browser_has_them() {
                 return JSON.stringify(out);
             })()"#
         ),
-        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
+        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
     );
 }
 
@@ -1487,8 +1493,8 @@ fn a_listener_is_what_the_script_registered() {
             r#"EventListener'.","nothing was thrown: undefined","TypeError: Failed to exe"#,
             r#"cute 'addEventListener' on 'EventTarget': 2 arguments required, but only 1"#,
             r#" present.","TypeError: Failed to execute 'removeEventListener' on 'EventTa"#,
-            r#"rget': parameter 2 is not of type 'EventListener'."],"body-capture el-1 el"#,
-            r#"-capture el-2 el-once body-bubble","body-capture el-1 el-capture el-2",[tr"#,
+            r#"rget': parameter 2 is not of type 'EventListener'."],"body-capture el"#,
+            r#"-capture el-1 el-2 el-once body-bubble","body-capture el-capture el-1 el-2",[tr"#,
             r#"ue,false,false,true],1,0,[true,true],["TypeError: Failed to set the 'oncli"#,
             r#"ck' property on 'HTMLElement': The provided value is not of type 'Function"#,
             r#"'.","function","object","TypeError: Failed to set the 'onload' property on"#,

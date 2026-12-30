@@ -272,11 +272,11 @@ fn an_inline_script_a_script_inserts_runs_at_once() {
     )]);
     let outcome = pages.load(&server.url("/page"), Options::default());
     assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
-    // Once the script that inserted it is done, and before the parser has
+    // Before the call that inserted it returns, and before the parser has
     // moved on: the paragraph after it is not there yet.
     assert_eq!(
         said(&outcome),
-        ["after inserting", "from the inserted script 2"]
+        ["from the inserted script 2", "after inserting"]
     );
 }
 

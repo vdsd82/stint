@@ -32,6 +32,11 @@
     Object.defineProperty(made, Symbol.hasInstance, {
       value: el => el instanceof HTMLElement && matches(el[Symbol.toStringTag]),
     });
+    // Scripts that fill in a field borrow these from its own class.
+    const own = {HTMLInputElement: ['value', 'checked', 'files'], HTMLTextAreaElement: ['value'],
+      HTMLSelectElement: ['value', 'selectedIndex'], HTMLOptionElement: ['selected']}[name];
+    for (const key of own ?? []) Object.defineProperty(made.prototype, key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key));
+    if (name === 'HTMLScriptElement') made.supports = type => /^(classic|module|importmap)$/.test(type);
     return made;
   }
   // Element classes are a window's: a worker has no elements.
@@ -62,7 +67,13 @@
       return made;
     });
     svgClass('SVGElement', () => Element, () => true);
-    svgClass('SVGSVGElement', () => SVGElement, name => name === 'svg');
+    // The ones that are drawn, which scripts ask for as one.
+    const drawn = /^(a|circle|clippath|defs|ellipse|foreignobject|g|image|line|path|polygon|polyline|rect|svg|switch|symbol|text|textpath|tspan|use)$/i;
+    for (const tag of `A Circle ClipPath Defs Desc Ellipse Filter ForeignObject G Image Line LinearGradient Marker Mask Path Pattern
+      Polygon Polyline RadialGradient Rect SVG Script Stop Style Switch Symbol TSpan Text TextPath Title Use View`.split(/\s+/))
+      svgClass(`SVG${tag}Element`, () => drawn.test(tag) ? SVGGraphicsElement : SVGElement, name => name.toLowerCase() === tag.toLowerCase());
+    svgClass('SVGGraphicsElement', () => SVGElement, name => drawn.test(name));
+    svgClass('SVGGeometryElement', () => SVGGraphicsElement, name => /^(circle|ellipse|line|path|polygon|polyline|rect)$/.test(name));
 
   }
 
@@ -73,7 +84,7 @@
   for (const name of `
     TextEncoder TextDecoder TextEncoderStream TextDecoderStream ReadableStream
     WritableStream TransformStream AbortController AbortSignal MessageChannel
-    MessagePort structuredClone reportError Blob File FileReader FileList DataTransfer FormData
+    MessagePort BroadcastChannel structuredClone reportError Blob File FileReader FileList DataTransfer FormData
     ResizeObserver WebSocket Worker Image Option ErrorEvent PromiseRejectionEvent MessageEvent
     ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent
     SubmitEvent CloseEvent AnimationEvent TransitionEvent ClipboardEvent FocusEvent
@@ -175,14 +186,21 @@
     #body;
     #used = false;
     constructor(body = '', init = {}) {
+      let kind = '';
       this.redirected = !!init.redirected;
       if (body instanceof ReadableStream) this.#stream = body;
-      else this.#body = body == null ? null : body instanceof Uint8Array ? body : new TextEncoder().encode(String(body));
+      else if (body == null) this.#body = null;
+      else {
+        const [data, type] = payload(body);
+        kind = type;
+        this.#body = data instanceof Uint8Array ? data : new TextEncoder().encode(data);
+      }
       this.status = init.status ?? 200;
       this.statusText = init.statusText ?? '';
       this.type = init.type ?? 'default';
       this.url = init.url ?? '';
       this.headers = new Headers(init.headers);
+      if (kind && !this.headers.has('content-type')) this.headers.set('content-type', kind);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     get bodyUsed() { return this.#used || !!this.#stream?.disturbed; }
@@ -208,6 +226,42 @@
     }
     async arrayBuffer() { return (await this.bytes()).buffer; }
     async blob() { return new Blob([await this.bytes()], {type: this.headers.get('content-type') ?? ''}); }
+    async formData() {
+      const type = this.headers.get('content-type') ?? '';
+      const data = new FormData();
+      if (/^application\/x-www-form-urlencoded/i.test(type)) {
+        for (const [name, value] of new URLSearchParams(await this.text())) data.append(name, value);
+        return data;
+      }
+      const line = /^multipart\/form-data;.*boundary="?([^";]+)/i.exec(type)?.[1];
+      if (!line) throw new TypeError('The body is not form data');
+      // One character to a byte, so that a file comes out as it went in.
+      const bytes = await this.bytes();
+      let raw = '';
+      for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      const plain = text => Uint8Array.from(text, c => c.charCodeAt(0));
+      const read = text => new TextDecoder().decode(plain(text));
+      for (const part of ('\r\n' + raw).split('\r\n--' + line).slice(1, -1)) {
+        const at = part.indexOf('\r\n\r\n');
+        const head = read(part.slice(0, at)), body = part.slice(at + 4);
+        const name = /[; ]name="([^"]*)"/i.exec(head)?.[1];
+        const filename = /[; ]filename="([^"]*)"/i.exec(head)?.[1];
+        if (name === undefined) continue;
+        if (filename === undefined) data.append(name, read(body));
+        else data.append(name, new File([plain(body)], filename, {type: /^content-type:\s*(.+)$/im.exec(head)?.[1].trim() ?? 'text/plain'}));
+      }
+      return data;
+    }
+    static json(value, init = {}) {
+      const headers = new Headers(init.headers);
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+      return new Response(JSON.stringify(value), {...init, headers});
+    }
+    static error() { return new Response(null, {status: 0, type: 'error'}); }
+    static redirect(url, status = 302) {
+      if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError('Invalid redirect status');
+      return new Response(null, {status, headers: {location: new URL(url, here()).href}});
+    }
     #stream;
     get body() {
       if (this.#body === null) return null;
@@ -232,7 +286,7 @@
         if (roots.has(this)) throw new DOMException('The element already has a shadow root', 'NotSupportedError');
         const root = document.createDocumentFragment();
         const holder = () => document.createElement('div');
-        Object.defineProperties(root, {host: {value: this}, mode: {value: mode}, innerHTML: {
+        Object.defineProperties(root, {[Symbol.toStringTag]: {value: 'ShadowRoot'}, host: {value: this}, mode: {value: mode}, innerHTML: {
           get() { const box = holder(); box.append(root.cloneNode(true)); return box.innerHTML; },
           set(html) { const box = holder(); box.innerHTML = html; root.replaceChildren(...box.childNodes); },
         }});
@@ -278,19 +332,32 @@
       (el, value) => { if (el.localName === 'meta') el.setAttribute('content', value); });
     const isForm = el => el.localName === 'form';
     const isControl = el => /^(button|fieldset|input|object|output|select|textarea)$/.test(el.localName);
+    const named = (el, name) => el.id === name || el.getAttribute('name') === name;
+    // The fields that share a name, which radio buttons answer as one.
+    const group = fields => Object.defineProperties(fields, {
+      item: {value: i => fields[i] ?? null},
+      value: {
+        get: () => fields.find(el => el.type === 'radio' && el.checked)?.value ?? '',
+        set(value) { const el = fields.find(el => el.type === 'radio' && el.value === String(value)); if (el) el.checked = true; },
+      },
+      [Symbol.toStringTag]: {value: 'RadioNodeList'},
+    });
     const formOf = el => {
       const id = el.getAttribute('form');
-      const form = id === null ? el.closest('form') : document.getElementById(id);
+      const form = id === null ? el.parentElement?.closest('form') : document.getElementById(id);
       return form && isForm(form) ? form : null;
     };
     property('form', isControl, formOf, () => {});
     property('elements', isForm, form => {
-      const list = [...form.ownerDocument.querySelectorAll('button,fieldset,input,object,output,select,textarea')]
+      const list = [...form.getRootNode().querySelectorAll('button,fieldset,input,object,output,select,textarea')]
         .filter(el => formOf(el) === form && el.type !== 'image');
       list.item = i => list[i] ?? null;
-      list.namedItem = name => list.find(el => el.id === name || el.getAttribute('name') === name) ?? null;
+      list.namedItem = name => {
+        const found = list.filter(el => named(el, String(name)));
+        return found.length > 1 ? group(found) : found[0] ?? null;
+      };
       for (const el of list) for (const name of [el.id, el.getAttribute('name')])
-        if (name && !(name in list)) Object.defineProperty(list, name, {value: el, configurable: true});
+        if (name && !(name in list)) Object.defineProperty(list, name, {get: () => list.namedItem(name), configurable: true});
       return list;
     }, () => {});
     const selectedFiles = new WeakMap();
@@ -330,6 +397,21 @@
     const at = line.indexOf(':');
     return [line.slice(0, at), line.slice(at + 1)];
   });
+  // A `data:` URL holds its own answer.
+  function dataResponse(url) {
+    const [, head, text] = /^data:([^,]*),([^#]*)/s.exec(url) ?? [];
+    if (head === undefined) throw new TypeError('Failed to fetch');
+    const bytes = [];
+    for (let i = 0; i < text.length; i++) {
+      const hex = text[i] === '%' && /^[\da-f]{2}$/i.test(text.slice(i + 1, i + 3));
+      bytes.push(hex ? parseInt(text.slice(i + 1, i + 3), 16) : text.charCodeAt(i));
+      if (hex) i += 2;
+    }
+    const encoded = /;\s*base64\s*$/i.test(head);
+    const body = encoded ? Uint8Array.from(atob(String.fromCharCode(...bytes)), c => c.charCodeAt(0)) : Uint8Array.from(bytes);
+    const type = head.replace(/;\s*base64\s*$/i, '');
+    return new Response(body, {url, type: 'basic', headers: {'content-type': type.startsWith(';') ? 'text/plain' + type : type || 'text/plain;charset=US-ASCII'}});
+  }
   expose('fetch', function fetch(input, init) {
     return new Promise((resolve, reject) => {
       const request = new Request(input, init);
@@ -341,6 +423,7 @@
         controller?.error(signal.reason);
         reject(signal.reason);
       }, {once: true});
+      if (request.url.startsWith('data:')) return resolve(dataResponse(request.url));
       submit(request.url, false, (status, body, url, headers, opaque, stage, data, redirected, foreign) => {
         if (cancelled) return;
         if (!status) {
@@ -360,6 +443,20 @@
 
   class XMLHttpRequest {
     #listeners = new Map();
+    // Pages look for these with `in` before they set them.
+    onreadystatechange = null;
+    onloadstart = null;
+    onprogress = null;
+    onload = null;
+    onerror = null;
+    onabort = null;
+    ontimeout = null;
+    onloadend = null;
+    timeout = 0;
+    statusText = '';
+    responseXML = null;
+    upload = Object.assign(new EventTarget(), {onprogress: null, onload: null, onerror: null, onloadend: null});
+    overrideMimeType() {}
     addEventListener(type, fn) {
       if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
       this.#listeners.get(type).add(fn);
@@ -367,7 +464,7 @@
     removeEventListener(type, fn) { this.#listeners.get(type)?.delete(fn); }
     dispatchEvent(event) {
       retarget(event, this);
-      for (const fn of this.#listeners.get(event.type) ?? []) fn.call(this,event);
+      for (const fn of this.#listeners.get(event.type) ?? []) (typeof fn === 'function' ? fn : fn.handleEvent).call(typeof fn === 'function' ? this : fn, event);
       return !event.defaultPrevented;
     }
     #version = 0;
@@ -385,7 +482,7 @@
     responseURL = '';
     withCredentials = false;
     #fire(type) {
-      const event = new Event(type);
+      const event = type === 'readystatechange' ? new Event(type) : new ProgressEvent(type);
       this.dispatchEvent(event);
       if (typeof this['on'+type] === 'function') this['on'+type](event);
     }
@@ -399,6 +496,7 @@
       this.#version++;
       this.#sent = false;
       this.status = 0;
+      this.statusText = '';
       this.response = null;
       this.responseText = this.responseURL = '';
       this.#state(1);
@@ -428,6 +526,8 @@
       if (kind && !this.#headers.has('content-type')) this.#headers.set('content-type', kind);
       this.#sent = true;
       const version = this.#version;
+      this.#fire('loadstart');
+      if (version !== this.#version) return;
       const finish = (status, body, url, headers = '') => {
         if (version !== this.#version) return;
         this.#received = new Headers(received(headers));
@@ -440,13 +540,31 @@
           if (version !== this.#version) return;
           if (this.responseType === 'json') {
             try { this.response = JSON.parse(body); } catch { this.response = null; }
-          } else this.response = this.responseText = body;
+          } else if (typeof body !== 'string') this.response = body;
+          else {
+            this.response = this.responseText = body;
+            if (this.responseType === 'document' || !this.responseType && /[/+]xml\b/i.test(this.#received.get('content-type') ?? '')) {
+              const html = /^text\/html/i.test(this.#received.get('content-type') ?? '');
+              this.responseXML = typeof DOMParser === 'function' ? new DOMParser().parseFromString(body, html ? 'text/html' : 'text/xml') : null;
+              if (this.responseType) { this.response = this.responseXML; this.responseText = ''; }
+            }
+          }
         }
         this.#sent = false;
+        if (status) this.#fire('progress');
         this.#state(4);
         this.#fire(status ? 'load' : 'error');
         this.#fire('loadend');
       };
+      // Bytes, and a URL that holds its answer, come as `fetch` has them.
+      const bytes = /^(arraybuffer|blob)$/.test(this.responseType);
+      if (this.#async && (bytes || this.#url.startsWith('data:'))) {
+        fetch(this.#url, {method: this.#method, headers: this.#headers, body: data, credentials: this.withCredentials ? 'include' : 'same-origin'})
+          .then(async answer => finish(answer.status, await (bytes ? answer[this.responseType === 'blob' ? 'blob' : 'arrayBuffer']() : answer.text()),
+            answer.url, [...answer.headers].map(([k, v]) => `${k}:${v}\n`).join('')))
+          .catch(() => finish(0));
+        return;
+      }
       try { const result = submit(this.#url, true, finish, sent(this.#headers), this.#method, data, this.withCredentials ? 'include' : 'same-origin', 'cors', 'follow', !this.#async);
         if (!this.#async) {
           const [status, text, url, headers] = JSON.parse(result);
