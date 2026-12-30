@@ -184,6 +184,12 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        crate::wrappers::drop_tables(&mut self.isolate);
+    }
+}
+
 /// What V8 said about errors nobody caught.
 #[derive(Default)]
 struct Uncaught(Vec<(String, Global<v8::Value>)>);

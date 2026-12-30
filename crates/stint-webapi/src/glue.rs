@@ -11,7 +11,7 @@ use std::cell::{Ref, RefMut};
 use stint_dom::{Document, NodeKey};
 use v8::{FunctionCallback, FunctionTemplate, Local, MapFnTo, PinScope, PropertyAttribute, Value};
 
-use crate::builder::{self, Templates};
+use crate::builder::Templates;
 use stint_js::wrappers::WrapperTable;
 
 use crate::interop::{self, Args, Rv, Tagged};
@@ -872,29 +872,64 @@ pub fn method<'s>(
 /// Declare an attribute on the interface's prototype the way a browser
 /// does: an accessor whose getter and setter are functions, so that
 /// `getOwnPropertyDescriptor` shows them and a read with no node to
-/// answer for throws. Once every template is a function, since the
-/// descriptor needs the prototype object.
+/// answer for throws. Before any template is a function, so that V8 makes
+/// those two only when a script first asks: there are hundreds.
 pub fn attribute<'s>(
-    scope: &PinScope<'s, '_>,
-    templates: &Templates<'_>,
-    interface: Interface,
+    scope: &PinScope<'s, '_, ()>,
+    interface: Local<'s, FunctionTemplate>,
     name: &str,
     getter: impl MapFnTo<FunctionCallback>,
     setter: impl MapFnTo<FunctionCallback>,
 ) {
-    let Some(prototype) = prototype(scope, templates, interface) else {
-        return;
-    };
-    let template = templates.get(interface);
-    let signature = v8::Signature::new(scope, template);
-    let get = member_function(scope, &format!("get {name}"), 0, signature, getter);
-    let set = member_function(scope, &format!("set {name}"), 1, signature, setter);
-    let mut descriptor = v8::PropertyDescriptor::new_from_get_set(get.cast(), set.cast());
+    let get = member_function(scope, interface, &format!("get {name}"), 0, getter);
+    let set = member_function(scope, interface, &format!("set {name}"), 1, setter);
     // An accessor is not enumerable and may be defined again, as a
     // browser's are.
-    descriptor.set_enumerable(false);
-    descriptor.set_configurable(true);
-    let _ = prototype.define_property(scope, interop::name(scope, name), &descriptor);
+    interface.prototype_template(scope).set_accessor_property(
+        interop::name(scope, name),
+        Some(get),
+        Some(set),
+        PropertyAttribute::DONT_ENUM,
+    );
+}
+
+/// The same, read-only: a browser reports that as having no setter.
+pub fn readonly_attribute<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    interface: Local<'s, FunctionTemplate>,
+    name: &str,
+    getter: impl MapFnTo<FunctionCallback>,
+) {
+    let get = member_function(scope, interface, &format!("get {name}"), 0, getter);
+    interface.prototype_template(scope).set_accessor_property(
+        interop::name(scope, name),
+        Some(get),
+        None,
+        PropertyAttribute::DONT_ENUM,
+    );
+}
+
+/// Put a constant on the interface's constructor and its prototype,
+/// before any template is a function.
+pub fn constant<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    interface: Local<'s, FunctionTemplate>,
+    name: &str,
+    value: i64,
+) {
+    let number = if (0..=i64::from(u32::MAX)).contains(&value) {
+        v8::Integer::new_from_unsigned(scope, value as u32)
+    } else {
+        v8::Integer::new(scope, value as i32)
+    };
+    let name = interop::name(scope, name);
+    let fixed = || {
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM | PropertyAttribute::DONT_DELETE
+    };
+    interface.set_with_attr(name, number.cast(), fixed());
+    interface
+        .prototype_template(scope)
+        .set_with_attr(name, number.cast(), fixed());
 }
 
 /// Put a static operation on the interface's constructor: a function
@@ -959,28 +994,6 @@ pub fn array_method<'s>(
     }
 }
 
-/// The same, read-only.
-pub fn readonly_attribute<'s>(
-    scope: &PinScope<'s, '_>,
-    templates: &Templates<'_>,
-    interface: Interface,
-    name: &str,
-    getter: impl MapFnTo<FunctionCallback>,
-) {
-    let Some(prototype) = prototype(scope, templates, interface) else {
-        return;
-    };
-    let template = templates.get(interface);
-    let signature = v8::Signature::new(scope, template);
-    let get = member_function(scope, &format!("get {name}"), 0, signature, getter);
-    // A browser reports a read-only accessor as having no setter.
-    let mut descriptor =
-        v8::PropertyDescriptor::new_from_get_set(get.cast(), interop::undefined(scope).cast());
-    descriptor.set_enumerable(false);
-    descriptor.set_configurable(true);
-    let _ = prototype.define_property(scope, interop::name(scope, name), &descriptor);
-}
-
 /// The prototype object of `interface`, once its template is a function.
 fn prototype<'s>(
     scope: &PinScope<'s, '_>,
@@ -993,44 +1006,22 @@ fn prototype<'s>(
         .and_then(|prototype| prototype.to_object(scope))
 }
 
-/// A function for a member, with its length and its name, under a
-/// signature that makes V8 refuse a receiver that is not the
+/// The template of a function for a member, with its length and its name,
+/// under a signature that makes V8 refuse a receiver that is not the
 /// interface's, with an `Illegal invocation` `TypeError`.
 fn member_function<'s>(
-    scope: &PinScope<'s, '_>,
+    scope: &PinScope<'s, '_, ()>,
+    interface: Local<'s, FunctionTemplate>,
     name: &str,
     length: u32,
-    signature: Local<'s, v8::Signature>,
     callback: impl MapFnTo<FunctionCallback>,
-) -> Local<'s, v8::Function> {
+) -> Local<'s, FunctionTemplate> {
     let template = v8::FunctionTemplate::builder(callback)
         .length(length as i32)
-        .signature(signature)
+        .signature(v8::Signature::new(scope, interface))
         .build(scope);
     template.set_class_name(interop::text(scope, name));
     template
-        .get_function(scope)
-        .expect("a function template makes a function")
-}
-
-/// Put a constant on the interface's constructor and its prototype, once
-/// every template is a function.
-pub fn constant(
-    scope: &PinScope<'_, '_>,
-    templates: &Templates<'_>,
-    interface: Interface,
-    name: &str,
-    value: i64,
-) {
-    let Some(constructor) = templates.get(interface).get_function(scope) else {
-        return;
-    };
-    let number = if (0..=i64::from(u32::MAX)).contains(&value) {
-        v8::Integer::new_from_unsigned(scope, value as u32).cast::<Value>()
-    } else {
-        v8::Integer::new(scope, value as i32).cast::<Value>()
-    };
-    builder::fixed(scope, constructor, name, number);
 }
 
 #[cfg(test)]

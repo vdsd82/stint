@@ -289,7 +289,7 @@ impl Emitter<'_> {
         out.push_str(
             "    pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {\n",
         );
-        if !methods.is_empty() {
+        if !(methods.is_empty() && attributes.is_empty() && constants.is_empty()) {
             out.push_str("        let interface = templates.get(INTERFACE);\n");
         }
         for Installed {
@@ -304,11 +304,33 @@ impl Emitter<'_> {
             )
             .unwrap();
         }
+        for (name, readonly) in &attributes {
+            let callback = format!("a_{}", snake(name));
+            if *readonly {
+                writeln!(
+                    out,
+                    "        glue::readonly_attribute(scope, interface, \"{name}\", {callback}_get);"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "        glue::attribute(scope, interface, \"{name}\", {callback}_get, {callback}_set);"
+                )
+                .unwrap();
+            }
+        }
+        for (name, value) in &constants {
+            writeln!(
+                out,
+                "        glue::constant(scope, interface, \"{name}\", {value});"
+            )
+            .unwrap();
+        }
         out.push_str("    }\n\n");
 
-        out.push_str("    /// Put the static operations, the accessors and the\n");
-        out.push_str("    /// constants where scripts find them, once every template\n");
-        out.push_str("    /// is a function.\n");
+        out.push_str("    /// Put the static operations and what comes from `Array` where\n");
+        out.push_str("    /// scripts find them, once every template is a function.\n");
         out.push_str("    pub fn publish(scope: &PinScope<'_, '_>, templates: &Templates<'_>) {\n");
         for Installed {
             name,
@@ -319,29 +341,6 @@ impl Emitter<'_> {
             writeln!(
                 out,
                 "        glue::static_method(scope, templates, INTERFACE, \"{name}\", {length}, {callback});"
-            )
-            .unwrap();
-        }
-        for (name, readonly) in &attributes {
-            let callback = format!("a_{}", snake(name));
-            if *readonly {
-                writeln!(
-                    out,
-                    "        glue::readonly_attribute(scope, templates, INTERFACE, \"{name}\", {callback}_get);"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "        glue::attribute(scope, templates, INTERFACE, \"{name}\", {callback}_get, {callback}_set);"
-                )
-                .unwrap();
-            }
-        }
-        for (name, value) in &constants {
-            writeln!(
-                out,
-                "        glue::constant(scope, templates, INTERFACE, \"{name}\", {value});"
             )
             .unwrap();
         }

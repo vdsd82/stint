@@ -237,6 +237,14 @@
         return value;
       }})});
     }
+    // These write an attribute an element may be watching too.
+    for (const [key, desc] of Object.entries(Object.getOwnPropertyDescriptors(Element.prototype))) if (key.startsWith('aria')) {
+      const name = 'aria-' + key.slice(4).toLowerCase();
+      Object.defineProperty(Element.prototype, key, {...desc, set: new Proxy(desc.set, {apply(fn, target, [value]) {
+        if (!(target instanceof Element)) return Reflect.apply(fn, target, [value]);
+        if (value == null) target.removeAttribute(name); else target.setAttribute(name, value);
+      }})});
+    }
     make = Document.prototype.createElement;
     Object.defineProperty(Document.prototype, 'createElement', {configurable: true, writable: true, enumerable: true, value: new Proxy(make, {apply(fn, target, args) {
       const element = Reflect.apply(fn, target, args);
@@ -278,7 +286,7 @@
   // Install mutation instrumentation only in documents using observers.
   const registrations = new Map(), looking = new Set();
   let noted = 0;
-  let installed = false;
+  let installed = false, attributed = false;
   function notify(target, type, detail) {
     noted++;
     for (const [observer, {targets, enqueue}] of registrations) {
@@ -292,21 +300,23 @@
       }
     }
   }
-  function instrument() {
-    function wrap(proto, name, mutation, setter = false) {
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      const field = setter ? 'set' : 'value';
-      const original = desc?.[field];
-      if (!original || !desc.configurable) return;
-      desc[field] = new Proxy(original, {apply(fn,target,args) {
-        if (!registrations.size) return Reflect.apply(fn,target,args);
-        const after = mutation(target,args);
-        const value = Reflect.apply(fn,target,args);
-        after();
-        return value;
-      }});
-      Object.defineProperty(proto,name,desc);
-    }
+  function wrap(proto, name, mutation, setter = false) {
+    const desc = Object.getOwnPropertyDescriptor(proto, name);
+    const field = setter ? 'set' : 'value';
+    const original = desc?.[field];
+    if (!original || !desc.configurable) return;
+    desc[field] = new Proxy(original, {apply(fn,target,args) {
+      if (!registrations.size) return Reflect.apply(fn,target,args);
+      const after = mutation(target,args);
+      const value = Reflect.apply(fn,target,args);
+      after();
+      return value;
+    }});
+    Object.defineProperty(proto,name,desc);
+  }
+  // Only once one asks for attributes: this replaces hundreds of setters, and
+  // V8 lays the whole prototype out again for each.
+  function instrumentAttributes() {
     const attr = (el, [name]) => {
       const attributeName = String(name).toLowerCase(), oldValue = el.getAttribute(attributeName);
       return () => {
@@ -330,9 +340,11 @@
       return () => { if (noted === was) differ(el,before); };
     };
     const state = /^(on.*|innerHTML|outerHTML|innerText|outerText|textContent|value|checked|selected|selectedIndex|scroll.*|selection.*|files|indeterminate|currentTime|volume|playbackRate|src)$/;
+    // These are one attribute each on every element, so only it is read.
+    const plain = {id:'id',className:'class',slot:'slot',title:'title',lang:'lang',dir:'dir',hidden:'hidden',href:'href',name:'name'};
     for (const proto of [Element.prototype,HTMLElement.prototype])
       for (const [key,desc] of Object.entries(Object.getOwnPropertyDescriptors(proto)))
-        if (desc.set && !state.test(key)) wrap(proto,key,reflect,true);
+        if (desc.set && !state.test(key)) wrap(proto,key,Object.hasOwn(plain,key) ? el => attr(el,[plain[key]]) : reflect,true);
     wrap(HTMLElement.prototype,'src',el => attr(el,['src']),true);
     // `style`, `dataset` and `classList` are written to after they are read:
     // look again at the end of the task's turn.
@@ -355,6 +367,9 @@
         return desc.get.call(this);
       }});
     }
+    attributed = true;
+  }
+  function instrument() {
     const children = node => {
       if (node.nodeType === 3 || node.nodeType === 8) {
         const oldValue = node.data;
@@ -379,7 +394,8 @@
       return () => { for (const fn of done) fn(); };
     };
     const from = args => args.map(node => node instanceof Node ? node.parentNode : null);
-    const into = (target, args) => all([...from(args), target]);
+    // Most often the nodes are new.
+    const into = (target, args) => args.some(node => node?.parentNode) ? all([...from(args), target]) : children(target);
     const beside = (target, args) => all([...from(args), target.parentNode]);
     const around = target => all([target, target.parentNode]);
     wrap(Node.prototype,'removeChild',children);
@@ -417,6 +433,7 @@
       opts.characterData ??= 'characterDataOldValue' in opts;
       if (!opts.childList && !opts.attributes && !opts.characterData) throw new TypeError('Missing observation type');
       if (!installed) instrument();
+      if (opts.attributes && !attributed) instrumentAttributes();
       if (!registrations.has(this)) registrations.set(this,{targets:new Map(),enqueue:record=>{
         this.#records.push(record);
         if (this.#scheduled) return;

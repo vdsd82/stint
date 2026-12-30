@@ -486,6 +486,7 @@ fn load_extra<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) 
             "animation" => script!("animation"),
             "subtle" => script!("subtle"),
             "markup" => script!("markup"),
+            "controls" => script!("controls"),
             _ => return Err(interop::illegal(scope)),
         })
     });
@@ -729,19 +730,29 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
     if !worker {
         let init = bundled(
             scope,
-            include_str!("controls.js"),
-            include_bytes!(concat!(env!("OUT_DIR"), "/controls.js.bin")),
+            include_str!("members.js"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/members.js.bin")),
         );
         let attached = v8::Function::new(scope, attached).unwrap();
+        // A build with checks compares the names with those `controls.js` has.
+        let native = if cfg!(debug_assertions) {
+            let names: Vec<_> = crate::members::names()
+                .map(|name| interop::string(scope, name))
+                .collect();
+            interop::array(scope, names).cast()
+        } else {
+            interop::undefined(scope)
+        };
         let init = v8::Local::<v8::Function>::try_from(init).unwrap();
         let hooks = init
             .call(
                 scope,
                 interop::undefined(scope),
-                &[load.cast(), attached.cast()],
+                &[load.cast(), attached.cast(), native],
             )
-            .expect("install controls");
+            .expect("install members");
         crate::hooks::keep(scope, hooks);
+        interop::world(scope).names_elements.set(true);
     }
 }
 

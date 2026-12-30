@@ -587,8 +587,8 @@ impl Interfaces {
         self
     }
 
-    pub(crate) fn form(&self) -> Option<Global<ObjectTemplate>> {
-        self.form.clone()
+    pub(crate) fn form(&self) -> Option<&Global<ObjectTemplate>> {
+        self.form.as_ref()
     }
 
     pub fn prototype(&self, interface: Interface) -> Global<Object> {
@@ -601,8 +601,8 @@ impl Interfaces {
     }
 
     /// The instance template of `interface`.
-    pub fn instance(&self, interface: Interface) -> Global<ObjectTemplate> {
-        self.instances[interface.index()].clone()
+    pub fn instance(&self, interface: Interface) -> &Global<ObjectTemplate> {
+        &self.instances[interface.index()]
     }
 }
 
@@ -761,6 +761,9 @@ pub struct World {
     /// Whether a form's fields are being looked up, by script that must see
     /// the form's own members.
     pub(crate) finding_field: std::cell::Cell<bool>,
+    /// Whether the realm is made, so that a name it has none of may be an
+    /// element's.
+    pub(crate) names_elements: std::cell::Cell<bool>,
     /// The element each shadow root hangs off.
     shadow_hosts: HashMap<NodeKey, NodeKey>,
     /// The `on*` attributes made into handlers, each with its source.
@@ -837,6 +840,7 @@ impl World {
             current_event: None,
             handler_sources: HashMap::new(),
             finding_field: std::cell::Cell::new(false),
+            names_elements: std::cell::Cell::new(false),
             shadow_hosts: HashMap::new(),
             names: std::cell::RefCell::default(),
             external: HashMap::new(),

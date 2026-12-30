@@ -455,7 +455,7 @@ fn element_named<'s, 'i, 'a, 'r>(
     mut rv: ReturnValue<'r, v8::Value>,
 ) -> v8::Intercepted {
     // Nothing of the page is there while the realm is being made.
-    if interop::world(scope).interfaces().is_none() {
+    if !interop::world(scope).names_elements.get() {
         return v8::Intercepted::kNo;
     }
     let name = name.to_rust_string_lossy(scope);

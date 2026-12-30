@@ -1014,13 +1014,16 @@ fn wrap<'s>(
                 document.is_html_element(key, "form") || document.is_html_element(key, "select")
             });
         match set.form().filter(|_| fields) {
-            Some(form) => (form, Some(set.prototype(interface))),
-            None => (set.instance(interface), None),
+            Some(form) => (
+                local(scope, form),
+                Some(local(scope, &set.prototype(interface))),
+            ),
+            None => (local(scope, set.instance(interface)), None),
         }
     };
-    let wrapper = instance(scope, &template)?;
+    let wrapper = template.new_instance(scope)?;
     if let Some(prototype) = prototype {
-        wrapper.set_prototype(scope, local(scope, &prototype).cast())?;
+        wrapper.set_prototype(scope, prototype.cast())?;
     }
     if !store(wrapper, scope, tag, key) {
         return None;

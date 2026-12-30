@@ -20,6 +20,21 @@ pub struct WrapperTable<K> {
     entries: HashMap<K, v8::Weak<v8::Object>>,
 }
 
+/// How to drop each table of an isolate.
+struct Tables(Vec<fn(&mut v8::Isolate)>);
+
+/// Drop the tables of an isolate that is about to go. V8 collects once more
+/// as it goes, and tells every weak handle it still knows; one that outlives
+/// this can no longer take itself off that list.
+pub(crate) fn drop_tables(isolate: &mut v8::Isolate) {
+    for forget in isolate
+        .remove_slot::<Tables>()
+        .map_or_else(Vec::new, |tables| tables.0)
+    {
+        forget(isolate);
+    }
+}
+
 impl<K> Default for WrapperTable<K> {
     fn default() -> Self {
         Self {
@@ -41,6 +56,14 @@ impl<K: WrapperKey> WrapperTable<K> {
     /// isolate, before any wrapper is made.
     pub fn install(scope: &mut PinScope<'_, '_, ()>) {
         scope.set_slot(Self::default());
+        let forget: fn(&mut v8::Isolate) = |isolate| {
+            isolate.remove_slot::<Self>();
+        };
+        if let Some(tables) = scope.get_slot_mut::<Tables>() {
+            tables.0.push(forget);
+        } else {
+            scope.set_slot(Tables(vec![forget]));
+        }
     }
 
     /// The JavaScript object for `key`, if JavaScript still holds one.
@@ -110,6 +133,17 @@ mod tests {
             let other = wrap(scope, (2, 1));
             assert!(!first.strict_equals(other.cast()));
             assert_eq!(WrapperTable::<Key>::len(scope), 2);
+        });
+    }
+
+    #[test]
+    fn an_engine_that_goes_drops_its_tables_first() {
+        let (mut engine, context) = setup();
+        engine.with_context(&context, |scope| {
+            let _ = wrap(scope, (1, 1));
+            assert_eq!(WrapperTable::<Key>::len(scope), 1);
+            drop_tables(scope);
+            assert!(scope.get_slot::<WrapperTable<Key>>().is_none());
         });
     }
 

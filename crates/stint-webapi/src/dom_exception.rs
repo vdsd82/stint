@@ -130,9 +130,17 @@ fn define<'s>(
     );
 }
 
+/// The codes, which are constants. Before any template is a function.
+pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
+    let interface = templates.get(Interface::DomException);
+    for (_, constant, code) in NAMES {
+        crate::glue::constant(scope, interface, constant, i64::from(*code));
+    }
+}
+
 /// Once every template is a function: `DOMException.prototype` comes after
-/// `Error.prototype`, and the codes are constants.
-pub fn publish(scope: &PinScope<'_, '_>, templates: &Templates<'_>) {
+/// `Error.prototype`.
+pub fn publish(scope: &PinScope<'_, '_>) {
     let Some(prototype) = interop::world(scope)
         .interfaces()
         .map(|set| set.prototype(Interface::DomException))
@@ -147,15 +155,6 @@ pub fn publish(scope: &PinScope<'_, '_>, templates: &Templates<'_>) {
         .and_then(|prototype| prototype.to_object(scope));
     if let Some(error) = error {
         let _ = prototype.set_prototype(scope, error.cast());
-    }
-    for (_, constant, code) in NAMES {
-        crate::glue::constant(
-            scope,
-            templates,
-            Interface::DomException,
-            constant,
-            i64::from(*code),
-        );
     }
 }
 

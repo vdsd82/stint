@@ -275,25 +275,3 @@ pub fn object_method<'s, F>(
         PropertyAttribute::DONT_ENUM,
     );
 }
-
-/// Put a value on a constructor and its prototype as a constant is: not
-/// writable, not enumerable, not to be deleted.
-pub fn fixed<'s>(
-    scope: &PinScope<'s, '_>,
-    constructor: Local<'s, v8::Function>,
-    name: &str,
-    value: Local<'s, v8::Value>,
-) {
-    let key = interop::name(scope, name);
-    // A constant is fixed for good, as in a browser.
-    fn attrs() -> PropertyAttribute {
-        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM | PropertyAttribute::DONT_DELETE
-    }
-    let _ = constructor.define_own_property(scope, key, value, attrs());
-    let prototype = constructor
-        .get(scope, interop::name(scope, "prototype").cast())
-        .and_then(|prototype| prototype.to_object(scope));
-    if let Some(prototype) = prototype {
-        let _ = prototype.define_own_property(scope, key, value, attrs());
-    }
-}

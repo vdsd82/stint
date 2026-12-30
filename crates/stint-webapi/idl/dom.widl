@@ -219,13 +219,18 @@ interface StyleSheetList {
 };
 
 // The `on*` attributes HTML's `GlobalEventHandlers` gives a document, an
-// HTML element and the window: those Stint answers. The rest of the
-// mixin waits for the media and form events they name.
+// HTML element and the window: those Stint answers.
 [Exposed=Window]
 interface mixin GlobalEventHandlers {
   attribute EventHandler onabort;
+  attribute EventHandler onanimationend;
+  attribute EventHandler onanimationiteration;
+  attribute EventHandler onanimationstart;
   attribute EventHandler onauxclick;
+  attribute EventHandler onbeforeinput;
   attribute EventHandler onblur;
+  attribute EventHandler oncancel;
+  attribute EventHandler oncanplay;
   attribute EventHandler onchange;
   attribute EventHandler onclick;
   attribute EventHandler onclose;
@@ -240,6 +245,7 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler ondragover;
   attribute EventHandler ondragstart;
   attribute EventHandler ondrop;
+  attribute EventHandler onended;
   attribute EventHandler onerror;
   attribute EventHandler onfocus;
   attribute EventHandler onfocusin;
@@ -251,6 +257,8 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onkeypress;
   attribute EventHandler onkeyup;
   attribute EventHandler onload;
+  attribute EventHandler onloadeddata;
+  attribute EventHandler onloadedmetadata;
   attribute EventHandler onmousedown;
   attribute EventHandler onmouseenter;
   attribute EventHandler onmouseleave;
@@ -259,11 +267,28 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onmouseover;
   attribute EventHandler onmouseup;
   attribute EventHandler onpaste;
+  attribute EventHandler onpause;
+  attribute EventHandler onplay;
+  attribute EventHandler onplaying;
+  attribute EventHandler onpointercancel;
+  attribute EventHandler onpointerdown;
+  attribute EventHandler onpointerenter;
+  attribute EventHandler onpointerleave;
+  attribute EventHandler onpointermove;
+  attribute EventHandler onpointerout;
+  attribute EventHandler onpointerover;
+  attribute EventHandler onpointerup;
   attribute EventHandler onreset;
   attribute EventHandler onresize;
   attribute EventHandler onscroll;
   attribute EventHandler onselect;
+  attribute EventHandler onselectionchange;
+  attribute EventHandler onslotchange;
   attribute EventHandler onsubmit;
+  attribute EventHandler ontimeupdate;
   attribute EventHandler ontoggle;
+  attribute EventHandler ontransitionend;
+  attribute EventHandler ontransitionstart;
+  attribute EventHandler onvolumechange;
   attribute EventHandler onwheel;
 };
