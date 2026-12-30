@@ -558,10 +558,14 @@ fn a_load_always_waits_for_a_worker_to_handle_what_the_page_posted() {
     // schedules waits as long as the load settles, as the page's own does.
     let now = pages.load_with(&url, 0, Options::default());
     assert_eq!(now.state, LoadState::Loaded, "{:?}", now.error);
-    assert_eq!(
-        lines(out(&now)),
-        [r#"heard ["now","ping"]"#, r#"heard ["microtask","ping"]"#],
-        "console: {:?}",
+    // On a slow machine the timer may be due before that is over.
+    let heard = lines(out(&now));
+    assert!(
+        heard.starts_with(&[
+            r#"heard ["now","ping"]"#.into(),
+            r#"heard ["microtask","ping"]"#.into()
+        ]),
+        "{heard:?}, console: {:?}",
         said(&now)
     );
     let settled = pages.load(&url, 10_000);

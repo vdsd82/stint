@@ -62,8 +62,9 @@ pub(crate) struct Start {
 /// What a worker tells its page.
 pub(crate) enum Said {
     Console(ConsoleEntry),
-    /// The worker has done all that was asked of it, and waits.
-    Idle,
+    /// The worker's script has run, and it has dealt with this many of the
+    /// messages its page posted.
+    Idle(u64),
     /// A `postMessage` to the page, still serialized.
     Message(Sent),
     /// A script threw, and nothing caught it.
@@ -118,8 +119,10 @@ struct Spawned {
     /// a timer, a fetch, an import.
     busy: Arc<AtomicBool>,
     /// Whether an answer is pending: the worker's script has not run yet,
-    /// or the page posted to it and it has not gone quiet since.
+    /// or it has not dealt with all that the page posted to it.
     waiting: bool,
+    /// How many messages the page posted to it.
+    posted: u64,
     /// The page ended the worker, and whatever it says from then on is
     /// not heard.
     ended: bool,
@@ -151,6 +154,7 @@ impl Pool {
             busy,
             // Its script has not run yet.
             waiting: true,
+            posted: 0,
             ended: false,
             done: false,
             thread: None,
@@ -203,7 +207,9 @@ impl Pool {
         if worker.done || worker.ended || worker.told.send(Told::Message(sent)).is_err() {
             return false;
         }
-        // An answer to it is pending until the worker goes quiet again.
+        // An answer to it is pending until the worker says it has dealt with
+        // this one too: what it says of those before may still be on its way.
+        worker.posted += 1;
         worker.waiting = true;
         true
     }
@@ -237,7 +243,7 @@ impl Pool {
                         }
                         break;
                     }
-                    Ok(Said::Idle) => worker.waiting = false,
+                    Ok(Said::Idle(dealt)) => worker.waiting = dealt < worker.posted,
                     Ok(said) => {
                         if !worker.ended {
                             heard.push((worker.id, said));
@@ -371,6 +377,7 @@ fn run(
     // given, which is when what the page asked of it is answered, whatever
     // the worker still has pending of its own.
     let mut answered = false;
+    let mut dealt = 0;
     let deadline = started.checked_add(budget.timeout);
     loop {
         if worker.ended() {
@@ -381,6 +388,7 @@ fn run(
             match told.try_recv() {
                 Ok(Told::Message(sent)) => {
                     worker.hear(&sent);
+                    dealt += 1;
                     answered = false;
                 }
                 Ok(Told::Stop) => stop.store(true, Ordering::Release),
@@ -403,7 +411,7 @@ fn run(
         busy.store(!matches!(turn, Turn::Quiet(None)), Ordering::Release);
         if !answered {
             answered = true;
-            let _ = said.send(Said::Idle);
+            let _ = said.send(Said::Idle(dealt));
         }
         let next = match turn {
             Turn::Quiet(next) => next,
@@ -424,7 +432,7 @@ fn run(
         match told.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(Told::Message(sent)) => {
                 worker.hear(&sent);
-                // The page waits for this one to be dealt with too.
+                dealt += 1;
                 answered = false;
             }
             Ok(Told::Stop) => break,
