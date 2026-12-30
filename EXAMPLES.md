@@ -432,6 +432,13 @@ stint query http://127.0.0.1:3000/ --format links
 [{"href":"http://127.0.0.1:3000/about","text":"about us"}]
 ```
 
+`--format map` lists only addresses of the same site, each once and without
+its fragment:
+
+```json
+["http://127.0.0.1:3000/about"]
+```
+
 ### Tables
 
 ```sh

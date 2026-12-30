@@ -800,7 +800,8 @@ to native rendering.
 
 A 403 or an HTTP 202 challenge can be the site’s own HTML. Inspect
 `--json --no-scripts --dump none` and the `status` and `challenge` fields.
-The latter recognizes explicit AWS WAF and Cloudflare challenge headers.
+The latter recognizes explicit AWS WAF and Cloudflare challenge headers,
+and a small 403 or 429 page that asks whether you are a robot.
 When permitted, open the page in your normal browser and copy the rendered
 document element’s outer HTML. On macOS, run `pbpaste | stint extract`.
 For a saved HTML file use `stint extract < page.html`. Extraction never

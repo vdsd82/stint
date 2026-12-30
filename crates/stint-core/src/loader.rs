@@ -471,7 +471,7 @@ fn load_one(
         && !asked
         && options.init_scripts.is_empty()
         && options.wait_for.is_none()
-        && response.is_ok()
+        && (response.is_ok() || is_bot_check_status(response.status()))
         && is_html(response.mime()) == Some(true)
         && let Some(len) = response
             .content_length()
@@ -486,6 +486,9 @@ fn load_one(
         });
         match chunk {
             Ok(Some(Ok(bytes))) => {
+                if is_bot_check_page(response.status(), &bytes) {
+                    outcome.challenge = true;
+                }
                 if bytes.len() as u64 == len
                     && (!options.scripts
                         || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<script")))
@@ -799,6 +802,22 @@ fn is_html(mime: Option<&str>) -> Option<bool> {
         mime.eq_ignore_ascii_case("text/html")
             || mime.eq_ignore_ascii_case("application/xhtml+xml"),
     )
+}
+
+/// Whether a refused document is a bot check that asks a visitor to prove
+/// they are human, such as the PerimeterX page that Bloomberg serves with a
+/// 403. Stint does not solve these; it reports them as a challenge.
+fn is_bot_check_status(status: u16) -> bool {
+    matches!(status, 403 | 429)
+}
+
+fn is_bot_check_page(status: u16, body: &[u8]) -> bool {
+    const MARKERS: [&[u8]; 2] = [b"px-captcha", b"are you a robot?"];
+    is_bot_check_status(status)
+        && MARKERS.iter().any(|marker| {
+            body.windows(marker.len())
+                .any(|window| window.eq_ignore_ascii_case(marker))
+        })
 }
 
 /// Whether a document that begins with these bytes is HTML, as browsers
@@ -2671,6 +2690,16 @@ mod tests {
         for content in ["", "5", "5;", "x;url=/two", "url=/two"] {
             assert_eq!(of(content), None, "{content}");
         }
+    }
+
+    #[test]
+    fn a_bot_check_refused_with_403_or_429_is_a_challenge() {
+        let block = b"<title>Bloomberg - Are you a robot?</title><div id=\"px-captcha\"></div>";
+        assert!(is_bot_check_page(403, block));
+        assert!(is_bot_check_page(429, b"<h1>ARE YOU A ROBOT?</h1>"));
+        // The same text served with a success status is just a page.
+        assert!(!is_bot_check_page(200, block));
+        assert!(!is_bot_check_page(403, b"<h1>Forbidden</h1>"));
     }
 
     #[test]

@@ -602,6 +602,46 @@ fn frames_are_shown_when_asked_for() {
 }
 
 #[test]
+fn a_map_lists_each_address_of_the_same_site_once() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/dir/page",
+        Route::html(
+            "<a href=/one>1</a><a href='/one#part'>1 again</a><a href=two?q=1>2</a>
+             <a href=https://other.test/>other</a><a href=mailto:a@b.test>mail</a>
+             <a href='http://['>broken</a><a>none</a>",
+        ),
+    )]);
+    let mapped = stint(&["query", "--format", "map", &server.url("/dir/page")]);
+    assert_eq!(code(&mapped), 0, "{}", err(&mapped));
+    let found: Value = serde_json::from_str(&text(&mapped)).expect("a JSON list");
+    assert_eq!(
+        found,
+        serde_json::json!([server.url("/one"), server.url("/dir/two?q=1")])
+    );
+}
+
+#[test]
+fn a_page_that_asks_for_a_human_is_a_challenge() {
+    let refused = |body: &str| Route::Body {
+        content_type: "text/html",
+        body: body.into(),
+        status: 403,
+    };
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        ("/robot", refused("<h1>Are you a robot?</h1>")),
+        ("/closed", refused("<h1>Forbidden</h1>")),
+    ]);
+    for (path, asks) in [("/robot", true), ("/closed", false)] {
+        let fetched = stint(&["fetch", "--json", "--dump", "none", &server.url(path)]);
+        let report: Value = serde_json::from_str(&text(&fetched)).expect("a JSON object");
+        assert_eq!(report["status"], 403);
+        assert_eq!(report["challenge"], asks, "{report}");
+    }
+}
+
+#[test]
 fn robots_txt_is_obeyed_when_asked() {
     let pages = Pages::new();
     let server = pages.server(vec![
