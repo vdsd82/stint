@@ -89,6 +89,9 @@
 
   const registrations = new Map();
   const registrationOf = now => {
+    // Its workers are there from the start, to be told how they get on even
+    // before the page looks at them.
+    for (const told of [now.installing, now.waiting, now.active]) workerOf(told);
     const known = registrations.get(now.id);
     if (known) {
       known.now = now;

@@ -19,6 +19,7 @@ use stint_net::Client;
 use stint_webapi::cookies::Cookies;
 use stint_webapi::modules::Import;
 use stint_webapi::resources::Pending;
+use stint_webapi::storage::Storage;
 use stint_webapi::structured_clone::Sent;
 use stint_webapi::{ConsoleEntry, Level, Realm, RealmError, RealmOptions, TimerRun, World};
 
@@ -52,6 +53,8 @@ pub(crate) struct Start {
     /// Whether timers run in the worker, which is the load's setting.
     pub timers: bool,
     pub cookies: Option<Arc<dyn Cookies>>,
+    /// The page's: its databases and caches.
+    pub storage: Storage,
     pub client: Client,
     pub io: tokio::runtime::Handle,
 }
@@ -273,6 +276,7 @@ fn run(
         started,
         name: start.name,
         cookies: start.cookies,
+        storage: start.storage,
         client: &start.client,
         io: &start.io,
         stop: Arc::clone(&stop),
@@ -460,6 +464,7 @@ pub(crate) struct Setup<'a> {
     pub started: Instant,
     pub name: String,
     pub cookies: Option<Arc<dyn Cookies>>,
+    pub storage: Storage,
     pub client: &'a Client,
     pub io: &'a tokio::runtime::Handle,
     pub stop: Arc<AtomicBool>,
@@ -493,6 +498,7 @@ impl<'a> Worker<'a> {
         let origin = realm.with_world(&mut engine, |world| {
             world.window_name = setup.name;
             world.cookies = setup.cookies;
+            world.storage = setup.storage;
             world.origin()
         });
         let mut worker = Self {
@@ -555,12 +561,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Make it a service worker, which `host` answers.
-    pub fn become_service(
-        &mut self,
-        storage: stint_webapi::storage::Storage,
-        host: Box<dyn stint_webapi::service::Scope>,
-    ) {
-        self.world(|world| world.storage = storage);
+    pub fn become_service(&mut self, host: Box<dyn stint_webapi::service::Scope>) {
         self.realm.serve_worker(&mut self.engine, host);
     }
 

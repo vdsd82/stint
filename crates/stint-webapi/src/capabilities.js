@@ -1,5 +1,5 @@
 // One timeline per global scope. The host handles digests and PNG compression.
-((binary,loadDatabase,load) => {
+((binary,loadDatabase,load,loadCaches) => {
   'use strict';
   const define = (object,key,value) => Object.defineProperty(object,key,{value,writable:true,configurable:true});
   const expose = ctor => define(globalThis,ctor.name,ctor);
@@ -12,6 +12,14 @@
   let database;
   for(const key of ['indexedDB','IDBCursor','IDBCursorWithValue','IDBFactory','IDBDatabase','IDBTransaction','IDBObjectStore','IDBIndex','IDBRequest','IDBOpenDBRequest','IDBKeyRange'])
     lazy(globalThis,key,()=>(database??=loadDatabase())[key]);
+  // Only a secure context has these. `add` is to fetch as the scope itself
+  // does, whatever a page later puts in the place of its `fetch`.
+  if(loadCaches){
+    const {fetch,Request,Response}=globalThis;
+    let caches;
+    for(const key of ['caches','Cache','CacheStorage'])
+      lazy(globalThis,key,()=>(caches??=loadCaches()(fetch,Request,Response))[key]);
+  }
   let subtle;
   for(const key of ['SubtleCrypto','CryptoKey']) lazy(globalThis,key,()=>(subtle??=makeCrypto())[key]);
   lazy(crypto,'subtle',()=>(subtle??=makeCrypto()).instance);

@@ -492,6 +492,19 @@ fn load_database<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'
     }
 }
 
+fn load_caches<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
+    let init = bundled(
+        scope,
+        include_str!("caches.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/caches.js.bin")),
+    );
+    let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+    let ask = v8::Function::new(scope, crate::caches::ask).unwrap();
+    if let Some(value) = init.call(scope, interop::undefined(scope), &[ask.cast()]) {
+        rv.set(value);
+    }
+}
+
 pub(crate) fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
     let len = bytes.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
@@ -682,10 +695,16 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
     let binary = v8::Function::new(scope, binary).unwrap();
     let database = v8::Function::new(scope, load_database).unwrap();
     let load = v8::Function::new(scope, load_extra).unwrap();
+    let origin = interop::world(scope).origin();
+    let caches = if crate::caches::secure(&origin) {
+        v8::Function::new(scope, load_caches).unwrap().cast()
+    } else {
+        interop::undefined(scope)
+    };
     init.call(
         scope,
         interop::undefined(scope),
-        &[binary.cast(), database.cast(), load.cast()],
+        &[binary.cast(), database.cast(), load.cast(), caches],
     )
     .expect("install capabilities");
 }

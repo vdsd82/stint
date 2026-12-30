@@ -16,6 +16,7 @@ mod asymmetric;
 pub mod bindings;
 pub mod blobs;
 mod builder;
+pub mod caches;
 mod canvas;
 mod collection;
 pub mod cookies;

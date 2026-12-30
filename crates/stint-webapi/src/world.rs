@@ -689,6 +689,8 @@ pub struct World {
     pub handles: HashMap<String, v8::Global<v8::Value>>,
     pub modules: crate::modules::Graph,
     pub storage: crate::storage::Storage,
+    /// The caches its scripts have open, by the number they know each by.
+    pub(crate) open_caches: Vec<crate::caches::Kept>,
     /// The session's cookies, if it keeps any.
     pub cookies: Option<std::sync::Arc<dyn crate::cookies::Cookies>>,
     pub requests: std::collections::VecDeque<crate::resources::Pending>,
@@ -779,6 +781,7 @@ impl World {
             service: Default::default(),
             workers_allowed: true,
             storage: Default::default(),
+            open_caches: Vec::new(),
             cookies: None,
             referrer: options.referrer.clone(),
             user_agent: options.user_agent.clone(),

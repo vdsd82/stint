@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use stint_net::{Client, Destination, Request};
+use stint_webapi::caches::secure;
 use stint_webapi::cookies::Cookies;
 use stint_webapi::resources::Call;
 use stint_webapi::service::{Answer, Container, Event, Scope};
@@ -32,6 +33,12 @@ use crate::worker::{Said, Turn, Work, Worker};
 /// How many registrations a session keeps: each may have an isolate. The
 /// one used longest ago makes room for another.
 const MAX_REGISTRATIONS: usize = 16;
+
+/// How long a load waits for a worker to install and activate, from when it
+/// begins to. One that signs a page's requests is ready well within this. One
+/// that puts a whole site in a cache may take minutes, for which no browser
+/// holds a page up either; it goes on while the load does, and in the next.
+const INSTALL_WAIT: Duration = Duration::from_secs(2);
 
 /// The service workers of a session, for its loads to share: a clone is of
 /// the same ones. The workers end with the last clone.
@@ -125,6 +132,8 @@ struct Record {
     scope: String,
     module: bool,
     stage: Stage,
+    /// When it began to install.
+    installing: Instant,
     told: Sender<Told>,
     stop: Arc<AtomicBool>,
     /// Whether it is at something it asked for itself.
@@ -443,6 +452,7 @@ impl Shared {
         if let Some(worker) = state.workers.get_mut(&id) {
             worker.code = code;
             worker.stage = Stage::Installing;
+            worker.installing = Instant::now();
         }
         state.answer_jobs(jobs, Ok(at));
         if let Some(before) = before {
@@ -616,6 +626,7 @@ impl Shared {
                 scope: scope.to_owned(),
                 module,
                 stage: Stage::Parsed,
+                installing: Instant::now(),
                 told,
                 stop: Arc::clone(&stop),
                 busy: Arc::clone(&busy),
@@ -697,21 +708,6 @@ fn registrable(origin: &str, script: &str, scope: &str) -> Result<(), Refused> {
         }
     }
     Ok(())
-}
-
-/// Whether scripts of an origin may use service workers at all: over a
-/// secure connection, or from this machine.
-pub(crate) fn secure(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|url| match (url.scheme(), url.host()) {
-        ("https", _) => true,
-        ("http", Some(url::Host::Domain(name))) => {
-            let name = name.trim_end_matches('.');
-            name == "localhost" || name.ends_with(".localhost")
-        }
-        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
-        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
-        _ => false,
-    })
 }
 
 /// The pages of one load, a frame each, among those of its session. They
@@ -862,10 +858,13 @@ impl Pages {
             for worker in state.workers.values().filter(|w| w.origin == page.origin) {
                 waiting |= worker.messages > 0
                     || (page.heeds
-                        && matches!(
-                            worker.stage,
-                            Stage::Parsed | Stage::Installing | Stage::Activating
-                        ));
+                        && match worker.stage {
+                            Stage::Parsed => true,
+                            Stage::Installing | Stage::Activating => {
+                                worker.installing.elapsed() < INSTALL_WAIT
+                            }
+                            _ => false,
+                        });
                 active |= worker.busy.load(Ordering::Acquire);
             }
         }
@@ -1377,6 +1376,7 @@ fn serve(start: &Start, told: &Receiver<Told>, said: &Sender<Said>, hears: &Rece
         started: making.started,
         name: String::new(),
         cookies: making.cookies.clone(),
+        storage: making.storage.clone(),
         client: &making.client,
         io: &making.io,
         stop: Arc::clone(&start.stop),
@@ -1392,7 +1392,7 @@ fn serve(start: &Start, told: &Receiver<Told>, said: &Sender<Said>, hears: &Rece
         shared: Arc::clone(&start.shared),
         pending: Arc::clone(&pending),
     };
-    worker.become_service(making.storage.clone(), Box::new(host));
+    worker.become_service(Box::new(host));
 
     // The script itself. Its errors are the console's, and the page's.
     let code = match script(start, &|| worker.ended()) {
@@ -1576,21 +1576,57 @@ fn pass_on(start: &Start, hears: &Receiver<Said>) {
 mod tests {
     use super::*;
 
+    /// The worker of a page on the internet may not look into the network
+    /// Stint is on, no more than the page may.
     #[test]
-    fn only_a_secure_page_or_one_of_this_machine_has_service_workers() {
-        for (url, may) in [
-            ("https://shop.test/", true),
-            ("http://shop.test/", false),
-            ("http://localhost:3000/", true),
-            ("http://app.localhost/", true),
-            ("http://127.0.0.1:8080/", true),
-            ("http://[::1]/", true),
-            ("http://10.0.0.1/", false),
-            ("http://localhost.evil.test/", false),
-            ("about:blank", false),
-        ] {
-            assert_eq!(secure(url), may, "{url}");
-        }
+    fn a_worker_cannot_reach_into_the_local_network() {
+        let io = tokio::runtime::Runtime::new().expect("a runtime");
+        let (said, hears) = std::sync::mpsc::channel();
+        let client = Client::new(Default::default(), &Default::default()).expect("a client");
+        let mut worker = Worker::new(crate::worker::Setup {
+            url: "https://shop.test/sw.js".into(),
+            module: false,
+            options: RealmOptions::new("https://shop.test/"),
+            budget: Budget::default(),
+            started: Instant::now(),
+            name: String::new(),
+            cookies: None,
+            storage: Storage::default(),
+            client: &client,
+            io: io.handle(),
+            stop: Arc::default(),
+            said: &said,
+        })
+        .expect("a worker");
+        worker.become_service(Box::new(Host {
+            id: 1,
+            shared: Arc::default(),
+            pending: Pending::default(),
+        }));
+        assert!(worker.classic(
+            "(async () => {
+  for (const at of ['127.0.0.1', 'localhost', '[::1]', '10.0.0.1', '192.168.1.1', '169.254.169.254', 'nas.local']) {
+    const url = `https://${at}:1/`;
+    for (const ask of [() => fetch(url), () => fetch(url, {mode: 'no-cors'}),
+      () => caches.open('one').then(cache => cache.add(url))])
+      console.log(await ask().then(() => 'reached ' + at, error => error.message));
+  }
+})();"
+        ));
+        let mut work = Work::new(true);
+        while !matches!(worker.turn(&mut work), Turn::Quiet(_)) {}
+        worker.flush();
+        let lines: Vec<String> = hears
+            .try_iter()
+            .filter_map(|said| match said {
+                Said::Console(entry) => Some(entry.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            ["A page cannot reach further into the local network than it is"; 21]
+        );
     }
 
     #[test]

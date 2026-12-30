@@ -12,13 +12,18 @@ pub struct Storage {
     local: Areas,
     databases: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     session: Areas,
+    caches: Arc<Mutex<crate::caches::Caches>>,
 }
 impl Storage {
+    pub(crate) fn caches(&self) -> Arc<Mutex<crate::caches::Caches>> {
+        self.caches.clone()
+    }
     pub fn new_tab(&self) -> Self {
         Self {
             local: self.local.clone(),
             databases: self.databases.clone(),
             session: Default::default(),
+            caches: self.caches.clone(),
         }
     }
 }
