@@ -1,18 +1,28 @@
 // All fields in a row are evaluated relative to the same matching element.
 // Use arrays of pairs so even unusual caller-supplied field names are data.
+// `shown` is what hidden.js returns: text leaves out what the page hides.
 ({fields, rows, limit, formats}) => {
   const all = (selector, root=document) => Array.from(root.querySelectorAll(selector));
-  const clean = text => text.trim().replace(/\s+/g,' ');
-  const text = node => clean(node.textContent);
+  const {clean, text, isHidden} = shown;
+  // The first `limit` that pass, looking no further than those.
+  const first = (nodes, passes) => {
+    const taken = [];
+    for (const node of nodes) {
+      if (taken.length===limit) break;
+      if (passes(node)) taken.push(node);
+    }
+    return taken;
+  };
   const absolute = value => {
     try { return new URL(value,document.baseURI).href; } catch { return null; }
   };
   const results = {};
   if (fields.length) {
     const read = (el,attr) => attr ? el.getAttribute(attr) : text(el);
+    const readable = rule => el => rule.attribute || !isHidden(el);
     const extract = root => Object.fromEntries(fields.map(([name,rule]) => {
-      const nodes = rule.selector ? all(rule.selector,root).slice(0,limit) : [root];
-      const values = nodes.map(el=>read(el,rule.attribute));
+      const nodes = rule.selector ? all(rule.selector,root) : [root];
+      const values = first(nodes,readable(rule)).map(el=>read(el,rule.attribute));
       return [name,rule.all ? values : values[0] ?? null];
     }));
     results.fields=rows ? all(rows).slice(0,limit).map(extract) : extract(document.documentElement);
@@ -20,7 +30,7 @@
   if (formats.includes('images')) results.images=all('img[src]').slice(0,limit).map(img=>({
     src:absolute(img.getAttribute('src')), alt:img.getAttribute('alt') ?? ''
   }));
-  if (formats.includes('headings')) results.headings=all('h1,h2,h3,h4,h5,h6').slice(0,limit)
+  if (formats.includes('headings')) results.headings=first(all('h1,h2,h3,h4,h5,h6'),el=>!isHidden(el))
     .map(el=>({level:Number(el.localName[1]),text:text(el)}));
   if (formats.includes('jsonld') || formats.includes('products')) {
     const blocks=[];
@@ -43,13 +53,16 @@
     }
   }
   if (formats.includes('article')) {
-    const source=document.querySelector('article') || document.querySelector('main') || document.body;
-    const copy=source.cloneNode(true);
-    for (const el of all('script,style,nav,footer,aside,template,noscript,[hidden],[aria-hidden="true"]',copy))
-      el.remove();
+    const source=['article','main'].flatMap(tag=>all(tag)).find(el=>!isHidden(el)) || document.body;
+    const aside=el=>el.matches('nav,footer,aside,[aria-hidden="true"]');
+    const beside=el=>{
+      for (; el!==source; el=el.parentElement) if (aside(el)) return true;
+      return false;
+    };
+    const heading=all('h1',source).find(el=>!isHidden(el) && !beside(el));
     const meta=name=>document.querySelector('meta[name="'+name+'"]')?.getAttribute('content') ?? null;
-    results.article={title:clean(copy.querySelector('h1')?.textContent || document.title),
-      author:meta('author'),description:meta('description'),text:text(copy)};
+    results.article={title:heading && text(heading,aside) || clean(document.title),
+      author:meta('author'),description:meta('description'),text:text(source,aside)};
   }
   if (formats.includes('map')) {
     const seen=new Set();

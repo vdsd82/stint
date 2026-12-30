@@ -6,6 +6,22 @@ use stint_net::{ClientOptions, Identity};
 
 use crate::budget::Budget;
 
+/// The viewport of a load that sets none, as `(width, height)`.
+pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 720);
+
+/// Which of a page's stylesheets are read, for its text to leave out what
+/// they hide. Its scripts see none of this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stylesheets {
+    /// None: the text goes by inline styles alone.
+    Skip,
+    /// Those in the page itself, and what its scripts added.
+    Page,
+    /// Those, and the external ones, which are fetched for it.
+    #[default]
+    All,
+}
+
 /// A load's settings. Everything here is a default a caller may change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -19,6 +35,7 @@ pub struct Options {
     pub scripts: bool,
     /// Automation settings applied before the first document script.
     pub init_scripts: Vec<String>,
+    /// The viewport, as `(width, height)`, or [`DEFAULT_VIEWPORT`].
     pub viewport: Option<(u32, u32)>,
     pub trace_api: bool,
     pub storage: Option<stint_webapi::storage::Storage>,
@@ -32,10 +49,18 @@ pub struct Options {
     /// Whether scripts may make dedicated workers. Without it, a page sees
     /// no `Worker` at all, as a browser without them.
     pub workers: bool,
+    /// The service workers of the session this load is part of, for pages
+    /// to register and be served by. Without them, a page sees no
+    /// `navigator.serviceWorker`, and it never does over plain HTTP, but for
+    /// one of this machine. As they come, loads with a clone of these
+    /// options share them.
+    pub service_workers: Option<crate::ServiceWorkers>,
     /// Whether the documents `iframe` elements show are loaded, each as a
     /// frame of its own on the page's isolate, under the same budget.
     /// Without it, an `iframe` shows nothing and fires no `load`.
     pub frames: bool,
+    /// Which stylesheets are read for the page's text.
+    pub stylesheets: Stylesheets,
 }
 
 impl Default for Options {
@@ -52,7 +77,9 @@ impl Default for Options {
             timers: true,
             settle: Duration::ZERO,
             workers: true,
+            service_workers: Some(Default::default()),
             frames: false,
+            stylesheets: Stylesheets::All,
         }
     }
 }

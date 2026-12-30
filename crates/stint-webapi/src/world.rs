@@ -696,6 +696,8 @@ pub struct World {
     pub blobs: crate::blobs::Store,
     pub worker: WorkerSide,
     pub workers: Workers,
+    /// Its side of the service workers of its session.
+    pub service: crate::service::Service,
     /// Whether scripts may make workers, which is the loader's to say.
     pub workers_allowed: bool,
     /// The document's URL.
@@ -774,6 +776,7 @@ impl World {
                 ..WorkerSide::default()
             },
             workers: Default::default(),
+            service: Default::default(),
             workers_allowed: true,
             storage: Default::default(),
             cookies: None,

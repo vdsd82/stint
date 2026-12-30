@@ -144,3 +144,20 @@ fn state_selectors_parse_and_defined_follows_the_registry() {
     );
     assert_eq!(said(&outcome), ["0 0 1", "1 0"]);
 }
+
+#[test]
+fn element_siblings_are_found_past_text_and_comments() {
+    let outcome = page(
+        "<div><b></b> text <!-- note --><i></i>
+          <u></u> end</div><script>
+          const [b, i, u] = document.querySelector('div').children;
+          console.log(b.nextElementSibling === i, i.nextElementSibling === u, u.nextElementSibling);
+          console.log(u.previousElementSibling === i, i.previousElementSibling === b, b.previousElementSibling);
+          console.log(b.nextSibling.nextElementSibling === i, u.nextSibling.previousElementSibling === u);
+        </script>",
+    );
+    assert_eq!(
+        said(&outcome),
+        ["true true null", "true true null", "true true"]
+    );
+}

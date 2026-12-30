@@ -196,7 +196,7 @@ stint fetch --json --dump none http://127.0.0.1:3000/ http://127.0.0.1:3000/abou
 ```
 
 ```json
-{"url":"http://127.0.0.1:3000/about","status":200,"challenge":false,"mime":"text/html","bytes":37,"state":"loaded","error":null,"scripts":0,"timers":0,"timings":{"response_ms":0,"dom_content_loaded_ms":2,"load_ms":2},"console":[]}
+{"url":"http://127.0.0.1:3000/about","status":200,"challenge":false,"mime":"text/html","bytes":37,"state":"loaded","error":null,"scripts":0,"timers":0,"pending_timers":0,"timings":{"response_ms":0,"dom_content_loaded_ms":2,"load_ms":2},"console":[]}
 ```
 
 With `--dump text` or `--dump html`, the object also has a `text` or `html`
@@ -204,10 +204,57 @@ field. `state` is one of:
 
 | `state` | Meaning |
 |---|---|
-| `loaded` | The whole page arrived |
-| `truncated` | The network ran out of time or bytes. What arrived was parsed |
+| `loaded` | The whole page arrived and its load event fired. The page may still change: see `pending_timers` |
+| `truncated` | The network ran out of time or bytes, or `--timeout` ended the settle wait while timers were pending. What arrived was parsed. See `error` |
 | `script-limit` | Scripts were stopped. The rest was parsed without them |
 | `failed` | Nothing could be loaded. See `error` |
+
+`loaded` does not mean the page is complete. `pending_timers` counts the
+timers still waiting to run when the load ended, across every frame. A
+page that fills in its content from a timer reports `loaded` with a
+pending timer until `--settle` is long enough for it to run. `timers`
+counts the timer callbacks that did run.
+
+### What the text output leaves out
+
+`stint fetch`, `stint extract` and the `text` format of `stint query`, the
+server and the MCP tools leave out text the page hides with:
+
+- the `hidden` attribute
+- `display: none`, with the `@media` rules that match the page's viewport
+  (1280 by 720 unless you set one)
+- `visibility: hidden`, but not what is set back to `visible` inside it
+
+These count wherever a page sets them: inline, in a `<style>` block, in an
+external stylesheet or one it imports, in rules a script adds with
+`insertRule` or `adoptedStyleSheets`, and in the styles of a frame shown
+with `--frames`, which apply to that frame alone.
+
+External stylesheets are extra requests, made after the page has loaded and
+only for text. A page may use 64 of them, up to 4 MiB each and 16 MiB
+together, and a read waits at most 5 seconds. One that cannot be had is
+named on the console, and the text is printed without it. To ask for none:
+
+```sh
+stint fetch --no-stylesheets http://127.0.0.1:3000/
+```
+
+Text hidden in any other way is still printed: `opacity: 0`, text placed
+off screen, `aria-hidden` and a closed `<details>`.
+
+The Markdown, article, headings and tables formats, text read through a
+selector and the text of `extract` fields follow the same rules. A field
+skips hidden elements and takes the first one shown, or `null`. Reading an
+`attribute` still works on a hidden element, `links` still lists hidden
+links, and naming a `script` in a selector still gives its source. For the
+raw text of a hidden element, use `stint eval`.
+
+The `snapshot` format follows them too, and also leaves out `aria-hidden`
+elements. A control hidden behind a styled label, as some checkboxes and
+file inputs are, is not in the outline, but a selector still reaches it.
+
+`innerText` inside a page goes by `hidden` and inline styles alone. Do not
+rely on any of this to keep hidden text from an agent.
 
 ### Many pages, one process
 

@@ -160,7 +160,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let doc = stint_dom::parse_html(&html).document;
-            print!("{}", stint_dom::to_text(&doc, None));
+            let styles = stint_dom::Styles::in_document(&doc, stint_core::DEFAULT_VIEWPORT);
+            print!("{}", stint_dom::to_visible_text(&doc, &styles));
             ExitCode::SUCCESS
         }
         Command::Fetch(args) => fetch::run(&args),

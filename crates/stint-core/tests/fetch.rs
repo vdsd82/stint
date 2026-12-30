@@ -331,6 +331,85 @@ fn an_untimed_page_does_not_wait_out_the_settle() {
 }
 
 #[test]
+fn timers_still_pending_at_the_end_are_counted() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/page",
+        Route::html(r#"<body><p>loading</p><script>setTimeout(() => document.body.dataset.done = "yes", 30000);</script></body>"#),
+    )]);
+
+    let outcome = pages.load(&server.url("/page"), Options::default());
+    assert_eq!(outcome.state, LoadState::Loaded);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.timers, 0);
+    assert_eq!(outcome.pending_timers, 1);
+}
+
+#[test]
+fn a_timeout_that_ends_the_settle_wait_is_marked() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/page",
+        Route::html(r#"<body><p>loading</p><script>setTimeout(() => document.body.dataset.done = "yes", 30000);</script></body>"#),
+    )]);
+    let options = Options {
+        settle: Duration::from_secs(10),
+        ..Options::default().with_budget(Budget {
+            timeout: Duration::from_millis(800),
+            ..Budget::default()
+        })
+    };
+
+    let started = Instant::now();
+    let outcome = pages.load(&server.url("/page"), options);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "waited past the timeout"
+    );
+    assert_eq!(outcome.state, LoadState::Truncated);
+    assert_eq!(outcome.pending_timers, 1);
+    let error = outcome
+        .error
+        .as_deref()
+        .expect("the cut to the wait is said");
+    assert!(error.contains("1 timer still pending"), "{error}");
+    assert!(!outcome.html().contains("data-done"));
+}
+
+#[test]
+fn text_leaves_out_what_the_page_styles_hide() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/page",
+        Route::html(
+            r#"<html><head><style>
+  .gone { display: none }
+  @media (min-width: 900px) { .wide-only { display: none } }
+  .veiled { visibility: hidden }
+  .veiled .shown { visibility: visible }
+</style></head><body>
+  <p class="gone">stylesheet hidden</p>
+  <p class="wide-only">media hidden</p>
+  <p class="veiled">veiled <span class="shown">inner shown</span></p>
+  <p style="display: none">inline hidden</p>
+  <p>visible</p>
+</body></html>"#,
+        ),
+    )]);
+
+    let outcome = pages.load(&server.url("/page"), Options::default());
+    assert_eq!(outcome.state, LoadState::Loaded);
+    assert_eq!(outcome.text(), "inner shown\nvisible\n");
+
+    let narrow = Options {
+        viewport: Some((600, 800)),
+        ..Options::default()
+    };
+    let outcome = pages.load(&server.url("/page"), narrow);
+    assert_eq!(outcome.text(), "media hidden\ninner shown\nvisible\n");
+}
+
+#[test]
 fn timers_can_be_left_altogether() {
     let pages = Pages::new();
     let server = pages.server(vec![(

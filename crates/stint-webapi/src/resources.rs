@@ -54,6 +54,8 @@ pub struct Call {
     pub redirect: String,
     pub mode: Mode,
     pub credentials: Include,
+    /// The page that asks, when a service worker may answer it.
+    pub client: Option<u64>,
     /// Set for a `blob:` URL, which never reaches the network.
     pub stored: Option<Kept>,
 }
@@ -233,6 +235,7 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             cross_origin,
             mode,
             credentials,
+            client: interop::world(scope).service.client,
             stored,
         };
         if xhr && args.get(9).is_true() {
@@ -431,7 +434,7 @@ fn history_url<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>)
     });
 }
 
-fn bundled<'s>(
+pub(crate) fn bundled<'s>(
     scope: &mut PinScope<'s, '_>,
     js: &str,
     data: &'static [u8],
@@ -489,7 +492,7 @@ fn load_database<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'
     }
 }
 
-fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
+pub(crate) fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
     let len = bytes.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
