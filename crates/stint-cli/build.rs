@@ -8,9 +8,17 @@ fn main() {
     {
         return;
     }
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64".to_owned(),
+        Ok(arch) => arch.to_owned(),
+        Err(error) => panic!("Cargo names the architecture: {error}"),
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new("swiftc")
-        .args(["-O", "-module-cache-path"])
+        // Or it would ask for the macOS it was built on. `stint` itself runs
+        // from this one.
+        .args(["-O", "-target", &format!("{arch}-apple-macosx11.0")])
+        .arg("-module-cache-path")
         .arg(out.join("swift-cache"))
         .args(["src/WebKitRenderer.swift", "-o"])
         .arg(out.join("stint-webkit"))
