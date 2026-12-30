@@ -569,6 +569,24 @@ fn a_workers_own_timers_wait_only_as_long_as_the_load_settles() {
 }
 
 #[test]
+fn the_last_a_worker_says_is_heard() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/worker.js",
+            Route::script("setTimeout(() => postMessage('last'), 2)"),
+        ),
+        ("/page", Route::html(&page("new Worker('/worker.js')", ""))),
+    ]);
+    // It goes quiet right after, at any point of what the page is at.
+    for _ in 0..150 {
+        let outcome = pages.load(&server.url("/page"), 10_000);
+        assert_eq!(outcome.error, None);
+        assert_eq!(lines(out(&outcome)), [r#"heard "last""#]);
+    }
+}
+
+#[test]
 fn a_page_may_be_told_to_have_no_workers() {
     let pages = Pages::new();
     let server = pages.server(vec![(

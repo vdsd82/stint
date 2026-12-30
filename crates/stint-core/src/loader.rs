@@ -2474,6 +2474,9 @@ impl LivePage<'_> {
                 asked = Instant::now();
             }
             self.start_workers();
+            // Asked before they are heard: what a worker says before it goes
+            // quiet has then been said in time.
+            let working = self.workers.active();
             // What the page made of it, such as ending a worker, is seen to
             // in the next round.
             let answered = match self.hear_workers() {
@@ -2582,7 +2585,7 @@ impl LivePage<'_> {
                 && !downloads.active()
                 && !self.workers.waiting()
                 && !asked
-                && !((self.workers.active() || serving) && !time_up)
+                && !((working || serving) && !time_up)
                 && (!self.options.timers
                     || ran >= budget.max_timers
                     || time_up
