@@ -605,8 +605,14 @@ macro_rules! handlers {
 
 handlers! {
     get_onabort, set_onabort, "abort";
+    get_onanimationend, set_onanimationend, "animationend";
+    get_onanimationiteration, set_onanimationiteration, "animationiteration";
+    get_onanimationstart, set_onanimationstart, "animationstart";
     get_onauxclick, set_onauxclick, "auxclick";
+    get_onbeforeinput, set_onbeforeinput, "beforeinput";
     get_onblur, set_onblur, "blur";
+    get_oncancel, set_oncancel, "cancel";
+    get_oncanplay, set_oncanplay, "canplay";
     get_onchange, set_onchange, "change";
     get_onclick, set_onclick, "click";
     get_onclose, set_onclose, "close";
@@ -621,6 +627,7 @@ handlers! {
     get_ondragover, set_ondragover, "dragover";
     get_ondragstart, set_ondragstart, "dragstart";
     get_ondrop, set_ondrop, "drop";
+    get_onended, set_onended, "ended";
     get_onerror, set_onerror, "error";
     get_onfocus, set_onfocus, "focus";
     get_onfocusin, set_onfocusin, "focusin";
@@ -632,6 +639,8 @@ handlers! {
     get_onkeypress, set_onkeypress, "keypress";
     get_onkeyup, set_onkeyup, "keyup";
     get_onload, set_onload, "load";
+    get_onloadeddata, set_onloadeddata, "loadeddata";
+    get_onloadedmetadata, set_onloadedmetadata, "loadedmetadata";
     get_onmousedown, set_onmousedown, "mousedown";
     get_onmouseenter, set_onmouseenter, "mouseenter";
     get_onmouseleave, set_onmouseleave, "mouseleave";
@@ -640,11 +649,28 @@ handlers! {
     get_onmouseover, set_onmouseover, "mouseover";
     get_onmouseup, set_onmouseup, "mouseup";
     get_onpaste, set_onpaste, "paste";
+    get_onpause, set_onpause, "pause";
+    get_onplay, set_onplay, "play";
+    get_onplaying, set_onplaying, "playing";
+    get_onpointercancel, set_onpointercancel, "pointercancel";
+    get_onpointerdown, set_onpointerdown, "pointerdown";
+    get_onpointerenter, set_onpointerenter, "pointerenter";
+    get_onpointerleave, set_onpointerleave, "pointerleave";
+    get_onpointermove, set_onpointermove, "pointermove";
+    get_onpointerout, set_onpointerout, "pointerout";
+    get_onpointerover, set_onpointerover, "pointerover";
+    get_onpointerup, set_onpointerup, "pointerup";
     get_onreset, set_onreset, "reset";
     get_onresize, set_onresize, "resize";
     get_onscroll, set_onscroll, "scroll";
     get_onselect, set_onselect, "select";
+    get_onselectionchange, set_onselectionchange, "selectionchange";
+    get_onslotchange, set_onslotchange, "slotchange";
     get_onsubmit, set_onsubmit, "submit";
+    get_ontimeupdate, set_ontimeupdate, "timeupdate";
     get_ontoggle, set_ontoggle, "toggle";
+    get_ontransitionend, set_ontransitionend, "transitionend";
+    get_ontransitionstart, set_ontransitionstart, "transitionstart";
+    get_onvolumechange, set_onvolumechange, "volumechange";
     get_onwheel, set_onwheel, "wheel";
 }

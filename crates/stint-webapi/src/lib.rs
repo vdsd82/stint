@@ -32,6 +32,7 @@ mod hooks;
 pub mod interfaces;
 pub mod interop;
 mod layout;
+pub mod members;
 pub mod modules;
 pub mod native;
 mod platform;

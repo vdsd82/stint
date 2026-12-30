@@ -36,6 +36,10 @@ pub fn headless_defaults() -> PlatformOptions {
             // for hours. A page that lives for a second rarely gets there, and
             // pays the compile cost for nothing.
             "--invocation-count-for-maglev=2000".to_owned(),
+            // V8 starts with room for about half a megabyte of new objects, and
+            // setting up a page alone fills that twice. It is only touched as
+            // it fills.
+            "--min-semi-space-size=2".to_owned(),
         ],
         thread_pool_size: 2,
     }

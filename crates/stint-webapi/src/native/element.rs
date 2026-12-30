@@ -94,22 +94,84 @@ pub fn get_attributes(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Platform
     })
 }
 
-pub fn get_slot(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Option<String>, Thrown> {
-    Ok(cx.read(|_, document| document.attribute(this, "slot").map(str::to_owned)))
+fn attribute_or_none(cx: &mut Cx<'_, '_, '_>, this: NodeKey, name: &str) -> Option<String> {
+    cx.read(|_, document| document.attribute(this, name).map(str::to_owned))
 }
 
-pub fn set_slot(
-    cx: &mut Cx<'_, '_, '_>,
-    this: NodeKey,
-    value: Option<String>,
-) -> Result<(), Thrown> {
+/// Write an attribute, or take it away.
+fn set_attribute_or_none(cx: &mut Cx<'_, '_, '_>, this: NodeKey, name: &str, value: Option<&str>) {
     match value {
-        Some(value) => cx.change(|document| document.set_attribute_html(this, "slot", &value)),
+        Some(value) => cx.change(|document| document.set_attribute_html(this, name, value)),
         None => {
-            cx.change(|document| document.remove_attribute(this, "slot"));
+            cx.change(|document| document.remove_attribute(this, name));
         }
     }
-    Ok(())
+}
+
+macro_rules! nullable {
+    ($($get:ident, $set:ident, $name:literal;)*) => {
+        $(
+            #[doc = concat!("The `", $name, "` attribute, or `null` with none.")]
+            pub fn $get(
+                cx: &mut Cx<'_, '_, '_>,
+                this: NodeKey,
+            ) -> Result<Option<String>, Thrown> {
+                Ok(attribute_or_none(cx, this, $name))
+            }
+
+            #[doc = concat!("Write the `", $name, "` attribute; `null` takes it away.")]
+            pub fn $set(
+                cx: &mut Cx<'_, '_, '_>,
+                this: NodeKey,
+                value: Option<String>,
+            ) -> Result<(), Thrown> {
+                set_attribute_or_none(cx, this, $name, value.as_deref());
+                Ok(())
+            }
+        )*
+    };
+}
+
+nullable! {
+    get_slot, set_slot, "slot";
+    get_aria_atomic, set_aria_atomic, "aria-atomic";
+    get_aria_auto_complete, set_aria_auto_complete, "aria-autocomplete";
+    get_aria_busy, set_aria_busy, "aria-busy";
+    get_aria_checked, set_aria_checked, "aria-checked";
+    get_aria_col_count, set_aria_col_count, "aria-colcount";
+    get_aria_col_index, set_aria_col_index, "aria-colindex";
+    get_aria_col_span, set_aria_col_span, "aria-colspan";
+    get_aria_current, set_aria_current, "aria-current";
+    get_aria_description, set_aria_description, "aria-description";
+    get_aria_disabled, set_aria_disabled, "aria-disabled";
+    get_aria_expanded, set_aria_expanded, "aria-expanded";
+    get_aria_has_popup, set_aria_has_popup, "aria-haspopup";
+    get_aria_hidden, set_aria_hidden, "aria-hidden";
+    get_aria_invalid, set_aria_invalid, "aria-invalid";
+    get_aria_key_shortcuts, set_aria_key_shortcuts, "aria-keyshortcuts";
+    get_aria_label, set_aria_label, "aria-label";
+    get_aria_level, set_aria_level, "aria-level";
+    get_aria_live, set_aria_live, "aria-live";
+    get_aria_modal, set_aria_modal, "aria-modal";
+    get_aria_multi_line, set_aria_multi_line, "aria-multiline";
+    get_aria_multi_selectable, set_aria_multi_selectable, "aria-multiselectable";
+    get_aria_orientation, set_aria_orientation, "aria-orientation";
+    get_aria_placeholder, set_aria_placeholder, "aria-placeholder";
+    get_aria_pos_in_set, set_aria_pos_in_set, "aria-posinset";
+    get_aria_pressed, set_aria_pressed, "aria-pressed";
+    get_aria_read_only, set_aria_read_only, "aria-readonly";
+    get_aria_required, set_aria_required, "aria-required";
+    get_aria_role_description, set_aria_role_description, "aria-roledescription";
+    get_aria_row_count, set_aria_row_count, "aria-rowcount";
+    get_aria_row_index, set_aria_row_index, "aria-rowindex";
+    get_aria_row_span, set_aria_row_span, "aria-rowspan";
+    get_aria_selected, set_aria_selected, "aria-selected";
+    get_aria_set_size, set_aria_set_size, "aria-setsize";
+    get_aria_sort, set_aria_sort, "aria-sort";
+    get_aria_value_max, set_aria_value_max, "aria-valuemax";
+    get_aria_value_min, set_aria_value_min, "aria-valuemin";
+    get_aria_value_now, set_aria_value_now, "aria-valuenow";
+    get_aria_value_text, set_aria_value_text, "aria-valuetext";
 }
 
 /// The value of the attribute, or the empty string.

@@ -210,13 +210,15 @@ fn audit() -> String {
                         check(threw === 'TypeError: Illegal invocation', where + ' read on the prototype ' + (threw === '' ? 'did not throw' : 'threw ' + threw));
                     }}
                 }}
-                // What `controls.js` and `document.js` add prints as script: it is no binding of the IDL's.
+                // What `members.js` and `document.js` add prints as script: it is no binding of the IDL's.
                 const scripted = own => {{
                     const {{value, get, set}} = Object.getOwnPropertyDescriptor(proto, own);
                     return [value, get, set].some(fn => typeof fn === 'function' && !Function.prototype.toString.call(fn).includes('[native code]'));
                 }};
+                // `members.rs` has those that only some tags have.
+                const byTag = new Set(info.name === 'HTMLElement' ? {by_tag:?} : []);
                 for (const own of Object.getOwnPropertyNames(proto)) {{
-                    if (scripted(own)) continue;
+                    if (scripted(own) || byTag.has(own)) continue;
                     check(documented.has(own), info.name + '.prototype.' + own + ' is not in the IDL');
                 }}
                 // An iterable interface iterates as an array does.
@@ -235,7 +237,8 @@ fn audit() -> String {
             }}
             return report.join('\n');
         }})()"#,
-        described = described()
+        described = described(),
+        by_tag = stint_webapi::members::names().collect::<Vec<_>>()
     ))
 }
 
@@ -451,7 +454,7 @@ fn accessors_are_where_a_browser_has_them() {
                 return JSON.stringify(out);
             })()"#
         ),
-        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
+        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,constructor,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
     );
 }
 
@@ -1451,10 +1454,10 @@ fn an_event_is_made_and_dispatched_as_the_dom_standard_says() {
             r#"lse,false,0,true,false,null,null,"number"],["5",true,true,false,0],[1,1,1,"#,
             r#"1,1,"Event",true],[0,1,2,3,0,3,2,1,false,false],["get type",0,null,false,t"#,
             r#"rue,"get returnValue","set returnValue",1,true],"composedPath,stopPropagat"#,
-            r#"ion,stopImmediatePropagation,preventDefault,initEvent,constructor,type,tar"#,
+            r#"ion,stopImmediatePropagation,preventDefault,initEvent,type,tar"#,
             r#"get,srcElement,currentTarget,eventPhase,bubbles,cancelable,returnValue,def"#,
             r#"aultPrevented,cancelBubble,composed,isTrusted,timeStamp,NONE,CAPTURING_PHA"#,
-            r#"SE,AT_TARGET,BUBBLING_PHASE","TypeError: Failed to construct 'Event': Plea"#,
+            r#"SE,AT_TARGET,BUBBLING_PHASE,constructor","TypeError: Failed to construct 'Event': Plea"#,
             r#"se use the 'new' operator, this DOM object constructor cannot be called as"#,
             r#" a function.","TypeError: Failed to construct 'Event': 1 argument required"#,
             r#", but only 0 present.","TypeError: Failed to construct 'Event': The provid"#,

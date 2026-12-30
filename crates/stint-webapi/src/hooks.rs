@@ -1,4 +1,4 @@
-//! What the native side asks of `controls.js` and `observers.js`: to report an error or a
+//! What the native side asks of `members.js` and `observers.js`: to report an error or a
 //! rejection to the page, to find a form's fields, and to say that a link
 //! has loaded. Each is a function the script hands over when it is
 //! installed; a worker has none.
@@ -15,7 +15,7 @@ pub(crate) fn keep(scope: &PinScope<'_, '_>, made: Local<'_, Value>) {
         return;
     };
     for name in [
-        "report", "rejected", "field", "item", "linked", "pause", "resume",
+        "report", "rejected", "field", "item", "linked", "get", "set", "pause", "resume",
     ] {
         if let Some(hook) = made
             .get(scope, interop::name(scope, name).cast())
@@ -31,15 +31,20 @@ fn key(name: &str) -> String {
     format!("hook {name}")
 }
 
+/// One of the functions.
+pub(crate) fn hook<'s>(scope: &PinScope<'s, '_>, name: &str) -> Option<Local<'s, v8::Function>> {
+    let hook = interop::world(scope).object(&key(name))?;
+    Some(interop::local(scope, &hook).cast())
+}
+
 /// Call one of the functions. `None` when there is none, or it threw.
 pub(crate) fn call<'s>(
     scope: &mut PinScope<'s, '_>,
     name: &str,
     args: &[Local<'s, Value>],
 ) -> Option<Local<'s, Value>> {
-    let hook = interop::world(scope).object(&key(name))?;
+    let hook = hook(scope, name)?;
     v8::tc_scope!(let tc, scope);
-    let hook = interop::local(tc, &hook).cast::<v8::Function>();
     let undefined = interop::undefined(tc);
     hook.call(tc, undefined, args)
 }
@@ -191,6 +196,9 @@ pub(crate) fn document_named<'s, 'i, 'a, 'r>(
     _args: v8::PropertyCallbackArguments<'a>,
     mut rv: v8::ReturnValue<'r, Value>,
 ) -> v8::Intercepted {
+    if !interop::world(scope).names_elements.get() {
+        return v8::Intercepted::kNo;
+    }
     let name = name.to_rust_string_lossy(scope);
     match named(scope, &name, true) {
         Some(value) => {

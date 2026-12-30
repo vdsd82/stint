@@ -71,9 +71,9 @@ fn a_node_interface() {
             "glue::method(scope, interface, \"appendData\", 1, m_append_data);",
             "glue::method(scope, interface, \"take\", 0, m_take);",
             "glue::method(scope, interface, \"gather\", 0, m_gather);",
-            "glue::attribute(scope, templates, INTERFACE, \"data\", a_data_get, a_data_set);",
-            "glue::readonly_attribute(scope, templates, INTERFACE, \"length\", a_length_get);",
-            "glue::constant(scope, templates, INTERFACE, \"THING_NODE\", 7);",
+            "glue::attribute(scope, interface, \"data\", a_data_get, a_data_set);",
+            "glue::readonly_attribute(scope, interface, \"length\", a_length_get);",
+            "glue::constant(scope, interface, \"THING_NODE\", 7);",
             "MemberInfo { name: \"take\", kind: Kind::Method, length: 0 },",
             "MemberInfo { name: \"data\", kind: Kind::Attribute { readonly: false }, length: 0 },",
             "MemberInfo { name: \"THING_NODE\", kind: Kind::Constant(7), length: 0 },",
@@ -268,7 +268,7 @@ fn an_iterable_interface_has_arrays_methods() {
         &rust,
         &[
             "glue::method(scope, interface, \"item\", 1, m_item);",
-            "glue::readonly_attribute(scope, templates, INTERFACE, \"length\", a_length_get);",
+            "glue::readonly_attribute(scope, interface, \"length\", a_length_get);",
             "glue::array_method(scope, templates, INTERFACE, \"entries\");",
             "glue::array_method(scope, templates, INTERFACE, \"keys\");",
             "glue::array_method(scope, templates, INTERFACE, \"values\");",
@@ -391,7 +391,7 @@ fn events_and_event_targets_bind() {
     );
     // A constant is on every interface that inherits it.
     assert_eq!(
-        rust.matches("glue::constant(scope, templates, INTERFACE, \"NONE\", 0);")
+        rust.matches("glue::constant(scope, interface, \"NONE\", 0);")
             .count(),
         2
     );

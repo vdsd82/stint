@@ -635,7 +635,7 @@ fn publish(scope: &mut PinScope<'_, '_>, templates: &Templates<'_>, worker: bool
     crate::interop::world_mut(scope)
         .install_interfaces(Interfaces::new(prototypes, constructors, instances).with_form(form));
     crate::bindings::publish(scope, templates);
-    crate::dom_exception::publish(scope, templates);
+    crate::dom_exception::publish(scope);
     if worker {
         for interface in [
             Interface::WorkerGlobalScope,
