@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stint agent skills: install guide</title>
+<style>
+  :root { --ink:#14272C; --muted:#4b5b5f; --line:#d9dfe0; --accent:#B4562C; --bg:#fbfaf7; --code:#f1efe9; }
+  body { margin:0; font:16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 820px; margin: 0 auto; padding: 40px 20px 80px; }
+  h1 { font-size: 2rem; margin-bottom: .2em; }
+  h2 { margin-top: 2.2em; border-bottom: 1px solid var(--line); padding-bottom: .3em; }
+  h3 { margin-top: 1.6em; }
+  .lead { color: var(--muted); font-size: 1.1rem; }
+  code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code); padding: .1em .35em; border-radius: 4px; }
+  pre { background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+  th, td { text-align: left; border-bottom: 1px solid var(--line); padding: 8px 10px; vertical-align: top; }
+  th { font-size: .9rem; color: var(--muted); }
+  .note { border-left: 4px solid var(--accent); padding: .6em 1em; background: #fff; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Stint agent skills</h1>
+<p class="lead">A skill that teaches your coding agent to build Stint, pick the right
+command, and connect to a live browser tab over <code>stint mcp</code>.</p>
+
+<h2>What is in the repository</h2>
+<table>
+  <thead><tr><th>Agent</th><th>File</th><th>Read by</th></tr></thead>
+  <tbody>
+    <tr><td>Claude Code</td><td><code>.claude/skills/stint/SKILL.md</code></td><td>Claude Code skills</td></tr>
+    <tr><td>Codex</td><td><code>.agents/skills/stint/SKILL.md</code></td><td>Codex, and other agents that read <code>.agents/skills</code></td></tr>
+    <tr><td>OpenCode</td><td><code>.opencode/skills/stint/SKILL.md</code></td><td>OpenCode skills</td></tr>
+    <tr><td>Cursor</td><td><code>.cursor/rules/stint.mdc</code></td><td>Cursor rules</td></tr>
+  </tbody>
+</table>
+<p>The Claude Code, Codex and OpenCode files have the same content. The Cursor file has
+the same guide with Cursor's rule header.</p>
+
+<h2>1. Get the skill files</h2>
+<p>Clone Stint, or update your existing checkout from <code>main</code>:</p>
+<pre><code>git clone https://github.com/vdsd82/stint
+cd stint
+# or, in an existing checkout:
+git switch main && git pull</code></pre>
+
+<h2>2. Install for your agent</h2>
+<p>Copy the folder for your agent into the project where you want to use Stint.
+Run these from the Stint repository root, with <code>PROJECT</code> set to the path of
+your project.</p>
+
+<h3>Claude Code</h3>
+<pre><code>PROJECT=/path/to/your/project
+mkdir -p "$PROJECT/.claude/skills"
+cp -R .claude/skills/stint "$PROJECT/.claude/skills/"</code></pre>
+<p>For all your projects, copy it into your user skills folder instead:</p>
+<pre><code>mkdir -p ~/.claude/skills
+cp -R .claude/skills/stint ~/.claude/skills/</code></pre>
+
+<h3>Codex</h3>
+<pre><code>PROJECT=/path/to/your/project
+mkdir -p "$PROJECT/.agents/skills"
+cp -R .agents/skills/stint "$PROJECT/.agents/skills/"</code></pre>
+
+<h3>OpenCode</h3>
+<pre><code>PROJECT=/path/to/your/project
+mkdir -p "$PROJECT/.opencode/skills"
+cp -R .opencode/skills/stint "$PROJECT/.opencode/skills/"</code></pre>
+
+<h3>Cursor</h3>
+<pre><code>PROJECT=/path/to/your/project
+mkdir -p "$PROJECT/.cursor/rules"
+cp .cursor/rules/stint.mdc "$PROJECT/.cursor/rules/"</code></pre>
+
+<h3>Any other agent</h3>
+<p>Use the <code>.agents/skills/stint/SKILL.md</code> file. Put it in the folder your
+agent reads skills from, or paste its body into the agent's instructions file.</p>
+
+<h2>3. Build Stint</h2>
+<p>The skill expects the binary at <code>target/release/stint</code> in the Stint repository.</p>
+<pre><code>cargo build --release -p stint-cli
+target/release/stint --version</code></pre>
+
+<h2>4. Connect over MCP (optional)</h2>
+<p>To give the agent a live browser tab, register Stint as an MCP server. Use the absolute
+path to the binary.</p>
+<pre><code># Claude Code
+claude mcp add --transport stdio --scope user stint -- "$PWD/target/release/stint" mcp
+
+# Codex
+codex mcp add stint -- "$PWD/target/release/stint" mcp</code></pre>
+
+<h2>5. Check that it works</h2>
+<p>Start a fresh agent session and ask it to read a page with Stint:</p>
+<pre><code>Use Stint to fetch https://example.com and report the page title.</code></pre>
+<p>The expected title is <code>Example Domain</code>.</p>
+
+<p class="note">The skills describe the commands in this repository. If the commands change,
+update all four files together so they stay the same.</p>
+
+</main>
+</body>
+</html>

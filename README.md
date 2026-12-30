@@ -827,6 +827,22 @@ honoured; CDP and WebDriver BiDi see the top-level frame only.
 - `--rate-limit MS` leaves at least that long between two requests to one
   host, robots or no robots.
 
+## Agent skills
+
+Stint ships a skill for coding agents. It teaches the agent to build Stint, pick a command, and connect over `stint mcp`.
+The same guide is in four places, one for each agent:
+
+| Agent | File in the repository |
+|---|---|
+| Claude Code | `.claude/skills/stint/SKILL.md` |
+| Codex, and any agent that reads `.agents/skills` | `.agents/skills/stint/SKILL.md` |
+| OpenCode | `.opencode/skills/stint/SKILL.md` |
+| Cursor | `.cursor/rules/stint.mdc` |
+
+Read the [install guide](docs/agent-skills.html) for the full steps. In short, copy
+the folder for your agent into the project you want to use Stint in, or into
+your user skills directory.
+
 ## How it is built
 
 A Cargo workspace of small crates, each behind its own boundary:
