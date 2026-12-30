@@ -50,7 +50,12 @@ pub fn extract(
 }
 
 /// The source that calls `script` on `document`, for the elements hidden.
-fn reading(hidden: &stint_dom::Hidden, document: &str, script: &str, arguments: &str) -> String {
+pub fn reading(
+    hidden: &stint_dom::Hidden,
+    document: &str,
+    script: &str,
+    arguments: &str,
+) -> String {
     format!(
         "((document)=>((shown)=>({script})({arguments}))(({})(document,{})))({document})",
         include_str!("hidden.js"),

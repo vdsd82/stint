@@ -1118,6 +1118,23 @@ impl LivePage<'_> {
         self.page
             .world(|w| w.with_document(|d| stint_dom::hidden_elements(d, &styles)))
     }
+    /// Look at the page's document with every computed style, as its external
+    /// stylesheets have it too. They are fetched for this, each once.
+    pub fn styled<R>(&mut self, inspect: impl FnOnce(&crate::Cascade<'_>) -> R) -> R {
+        self.styles(0, MAX_STYLE_WAIT);
+        let scripted = self.page.scripted(0);
+        let (sheets, client, io) = (&self.sheets, self.client, self.io);
+        self.page.world(|world| {
+            let site = crate::styles::Site {
+                base: world.base(),
+                viewport: world.viewport,
+                client,
+                io,
+                left: Duration::ZERO,
+            };
+            world.with_document(|document| sheets.look(document, &scripted, &site, inspect))
+        })
+    }
     /// What the styles of a frame's document come to, as it stands. Its
     /// external stylesheets are fetched for this, each once.
     fn styles(&mut self, frame: usize, left: Duration) -> Styles {

@@ -86,6 +86,12 @@ fn tools() -> Value {
             json!([]),
         ),
         (
+            "brand",
+            "Read the brand of the site the current page is on: name, logos, icons, colors, fonts, button and heading styles, social profiles and company details. Give a url to load it first",
+            json!({"url":url}),
+            json!([]),
+        ),
+        (
             "type",
             "Type text into an element key by key, as a keyboard does, for fields that listen to keys. Use fill for the rest",
             json!({"selector":selector,"text":{"type":"string"}}),
@@ -260,6 +266,12 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             };
             let io = tab.io().clone();
             crate::audit::look(&io, tab, record.as_ref(), choice).map(|report| report.to_string())
+        }
+        "brand" => {
+            if let Some(url) = args["url"].as_str() {
+                tab.load(url)?;
+            }
+            crate::brand::look(tab).map(|brand| brand.to_string())
         }
         "wait_for" => wait_for(tab, args),
         "snapshot" => crate::snapshot::tool(tab, args),

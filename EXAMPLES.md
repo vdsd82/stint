@@ -13,6 +13,7 @@ Every command, with an example you can copy and what it prints. Start with
 | Save an image or a PDF | [`stint screenshot`, `stint pdf`](#6-save-images-and-pdfs) |
 | Save a file a site gives | [`stint download`](#download-a-file) |
 | Find what is wrong with a page | [`stint audit`](#audit-a-page) |
+| Get a site's logos, colors and fonts | [`stint brand`](#read-a-sites-brand) |
 | Know when a page changes | [`stint watch`](#watch-a-page-for-changes) |
 | Read HTML I already saved | [`stint extract`](#7-read-saved-html-stint-extract) |
 | Give an AI agent a browser | [`stint mcp`](#8-connect-an-ai-agent-stint-mcp) |
@@ -778,6 +779,33 @@ ones. `--fail-on` exits with 1 for a finding as bad as that, for use in
 CI. These are fixed rules: a page without findings is not proven good, and
 colors and contrast are not judged.
 
+### Read a site's brand
+
+```sh
+stint brand example.com
+stint brand https://example.com/ | jq '.logo, .colors.primary'
+```
+
+It prints one JSON object, read from the page itself, without an account or
+another service:
+
+| Key | Holds |
+|---|---|
+| `name`, `domain`, `description`, `slogan`, `language` | What the page calls itself |
+| `logo`, `logos` | The likeliest logo, then the others. Each has a `url`, or an `svg` drawn in the page. A `declared` one is from the page's JSON-LD |
+| `icons`, `images` | The icons it names, and its pictures for link previews |
+| `colors` | `primary`, `background`, `text`, `link`, and a `palette` with how many elements have each |
+| `fonts` | Each family in use, what for, its files, and whether it is from `google`, `adobe`, the `site` or the `system` |
+| `styleguide` | `light` or `dark`, the type of `h1` to `h4` and `p`, and the look of buttons and links |
+| `socials`, `links` | Profiles elsewhere, and the about, careers, contact, blog, pricing, docs, privacy and terms pages |
+| `company` | Legal name, email, phone, address, founding date, ticker and employees, where the page states them |
+
+The logo, the primary color and the main button are picked by fixed rules, so
+look at them before you print them on anything. A page does not say what it
+leaves out: that is `null`, and Stint does not guess an industry or look a
+company up. It reads the external stylesheets for this. A page that answers
+with an error, such as a check for robots, is refused with exit code 1.
+
 ### Watch a page for changes
 
 ```sh
@@ -856,6 +884,7 @@ Here is the sequence the agent can use.
 | `tabs` | `action`, `tab`, `url` | Lists the tabs, or with `new`, `switch` and `close` changes them |
 | `downloads` | `download` | Lists the files pages gave, or reads one by its number |
 | `audit` | `url`, `links` | Says what is amiss with the page |
+| `brand` | `url` | Reads the site's logos, colors, fonts, profiles and company details |
 | `console` | | What the page said since this was last asked, errors included |
 | `get_cookies` | | The session's cookies. They are the login |
 | `set_cookies` | `cookies` | Takes cookies as `get_cookies` lists them |
@@ -1005,6 +1034,7 @@ of one session in turn.
 | POST `/screenshot`, `/pdf` | Base64 PNG or PDF in the JSON response, or the file itself when `Accept` is `image/png`, `image/jpeg` or `application/pdf` |
 | POST `/download` | The file at an address, or what the `actions` on a page give, as Base64. Raw when `Accept` is `application/octet-stream` |
 | POST `/audit` | What is amiss with a page. `"audit":{"links":true}` follows its links |
+| POST `/brand` | A site's logos, colors, fonts, profiles and company details |
 | POST `/crawl` | Start reading a site, page after page |
 | GET `/crawl`, `/crawl/{id}` | The crawls, or one with its results from `?offset=` up to `?limit=` |
 | DELETE `/crawl/{id}` | Stop one |
@@ -1017,7 +1047,7 @@ Use `formats` on the general routes. Shortcuts such as `/content` already
 choose a format. The available keys are `text`, `html`, `markdown`, `links`,
 `metadata`, `tables`, `snapshot`, `images`, `headings`, `article`, `jsonld`,
 `products`, `map`, `console`, `cookies`, `chunks`, `downloads`, `har`,
-`audit`, `png`, `jpeg` and `pdf`. `chunks` is the page's Markdown in parts of about
+`audit`, `brand`, `png`, `jpeg` and `pdf`. `chunks` is the page's Markdown in parts of about
 `maxTokens` (500 unless given), each with the headings it stands under, for
 search indexes and language models. Tokens are estimated. Article extraction prefers
 `article`, then `main`, then the body, removing common navigation and hidden

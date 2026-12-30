@@ -648,6 +648,9 @@ fn files_forms_and_audits_are_asked_for_like_pages() {
         "{findings:?}"
     );
 
+    let brand = server.data("brand", json!({"url":site.url("/form")}));
+    assert_eq!(brand["brand"]["colors"]["background"], "#ffffff");
+
     let counted = server.ask("GET", "/metrics", "", "");
     let counted = String::from_utf8(counted.body).unwrap();
     assert!(

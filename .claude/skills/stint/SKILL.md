@@ -1,6 +1,6 @@
 ---
 name: stint
-description: Use Stint, the headless browser engine in this repo, to read what a web page shows after its JavaScript runs, with no Chrome. Use it to get a page's rendered text, links, tables, metadata, HTML, screenshot or PDF; to run JavaScript in a page and get JSON back; to find the GET API a page calls and generate a typed client for it; to save a file a page gives; to audit a page or watch it for changes; or to drive a live page over MCP. Do not use it for static files, for pages you can read with curl, or for logged-in flows that need a real Chrome profile.
+description: Use Stint, the headless browser engine in this repo, to read what a web page shows after its JavaScript runs, with no Chrome. Use it to get a page's rendered text, links, tables, metadata, HTML, screenshot or PDF; to run JavaScript in a page and get JSON back; to find the GET API a page calls and generate a typed client for it; to save a file a page gives; to audit a page or watch it for changes; to read a site's logos, colors and fonts; or to drive a live page over MCP. Do not use it for static files, for pages you can read with curl, or for logged-in flows that need a real Chrome profile.
 ---
 
 # Stint
@@ -19,6 +19,7 @@ image. It has no Chromium. The source is this repository.
 | A value computed by the page's JS | `stint eval --script 'EXPR' URL` | Returns the JSON result |
 | A file, also one behind a button | `stint download` | Saves it under a new name, never over another file |
 | What is wrong with a page | `stint audit` | Search, accessibility, performance and security findings |
+| A site's logos, colors, fonts and profiles | `stint brand` | Reads the page and its stylesheets, as JSON |
 | Whether a page changed | `stint watch --state FILE` | Prints the changed lines since the last run |
 | Interact with a page (click, fill, read) | `stint mcp` tools | Keeps one live tab across steps |
 | JSON or text from a plain API | `curl` | Stint adds nothing there |
@@ -121,6 +122,11 @@ file or a directory. For a file behind a link or button, give the page and
 `--json` prints them as JSON, `--links` also follows up to 200 links and
 names the broken ones, and `--fail-on error` exits with `1` when there is one.
 
+**`stint brand URL`** prints a site's brand as JSON: `name`, `logo`, `logos`,
+`icons`, `images`, `colors`, `fonts`, `styleguide`, `socials`, `links` and
+`company`. Fixed rules pick the logo and the primary color, so say so when you
+pass them on. What the page does not state is `null`.
+
 **`stint watch URL --state FILE`** remembers the page in `FILE`. The first
 run only writes it. Later runs print removed lines with `-` and added lines
 with `+`. Exit code `0` means no change, `1` means it changed and `2` means
@@ -192,7 +198,7 @@ codex mcp add stint -- "$PWD/target/release/stint" mcp
 | For | Tools |
 |---|---|
 | Loading | `navigate`, `fetch`, `reload`, `tabs` |
-| Reading | `read`, `snapshot`, `screenshot`, `console`, `downloads`, `audit`, `api`, `evaluate` |
+| Reading | `read`, `snapshot`, `screenshot`, `console`, `downloads`, `audit`, `brand`, `api`, `evaluate` |
 | Acting | `click`, `fill`, `fill_form`, `type`, `press`, `select`, `check`, `hover`, `scroll`, `set_files` |
 | Waiting | `wait_for`, `wait` |
 | Cookies | `get_cookies`, `set_cookies`, `clear_cookies` |
@@ -214,7 +220,7 @@ listen on this machine only; `--host` needs a token and is not encrypted.
 
 Command code is in `crates/stint-cli/src/`: `fetch.rs`, `query.rs`,
 `api.rs`, `mcp.rs` (tool list and dispatch), `saving.rs` (downloads),
-`audit.rs`, `watch.rs`, `render.rs`, `snapshot.rs`,
+`audit.rs`, `brand.rs`, `watch.rs`, `render.rs`, `snapshot.rs`,
 `cdp.rs`, `webdriver.rs`. The engine is in `stint-core` (loading, budgets),
 `stint-js` (V8), `stint-dom` (HTML and selectors), `stint-net` (HTTP),
 `stint-webapi` (browser APIs), `stint-codegen` (`api` client output),

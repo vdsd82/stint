@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stint_dom::{Document, NodeKey, Sources, Styles};
+use stint_dom::{Computed, Document, NodeKey, ReadStyles, Setting, Sources, Styles};
 use stint_net::{Client, Destination, Request};
 use tokio::time::Instant;
 use url::Url;
@@ -15,7 +15,7 @@ use url::Url;
 use crate::scripts::decode;
 
 /// What the stylesheets of one page may come to, imports included.
-const MAX_SHEETS: usize = 64;
+const MAX_SHEETS: usize = 256;
 const MAX_SHEET: usize = 4 << 20;
 const MAX_TOTAL: usize = 16 << 20;
 /// The longest a page's text waits for its stylesheets.
@@ -52,7 +52,73 @@ pub(crate) struct Site<'a> {
     pub left: Duration,
 }
 
+/// A page's document with what all of its stylesheets come to, those of
+/// other origins included. This is for who loads the page: the page's own
+/// scripts are not told.
+pub struct Cascade<'a> {
+    pub document: &'a Document,
+    pub computed: &'a Computed,
+    pub setting: &'a Setting<'a>,
+    /// Every stylesheet that was read: the address it is relative to, and
+    /// its CSS.
+    pub sheets: &'a [(String, Arc<str>)],
+}
+
 impl Sheets {
+    /// Look at a document whose stylesheets [`Self::read`] has fetched.
+    pub fn look<R>(
+        &self,
+        document: &Document,
+        scripted: &Scripted,
+        site: &Site<'_>,
+        inspect: impl FnOnce(&Cascade<'_>) -> R,
+    ) -> R {
+        let page = Url::parse(site.base).ok();
+        let base = page.as_ref().map(|page| base_of(document, page));
+        let external = |from: Option<&str>, reference: &str| {
+            let url = address(base.as_ref(), from, reference)?;
+            let css = self.held.get(&url)?.clone()?;
+            Some((url, css))
+        };
+        let sources = Sources {
+            external: &external,
+            owned: &scripted.owned,
+            adopted: &scripted.adopted,
+        };
+        let root = document.document_node();
+        let mut read = ReadStyles::default();
+        let computed = Computed::of(document, root, site.viewport, &sources, &mut read, None);
+        let own = base.as_ref().map_or(site.base, Url::as_str);
+        let mut sheets: Vec<(String, Arc<str>)> = self
+            .held
+            .iter()
+            .filter_map(|(url, css)| Some((url.clone(), css.clone()?)))
+            .collect();
+        // The map has no order of its own.
+        sheets.sort_unstable();
+        for key in document.elements_by_tag_name(root, "style") {
+            let css = match scripted.owned.get(&key) {
+                Some(css) => css.as_str().into(),
+                None => document.text_content(key).into(),
+            };
+            sheets.push((own.to_owned(), css));
+        }
+        let adopted = scripted.adopted.iter();
+        sheets.extend(adopted.map(|css| (own.to_owned(), css.as_str().into())));
+        let whole = |reference: &str| {
+            address(base.as_ref(), None, reference).unwrap_or_else(|| reference.to_owned())
+        };
+        inspect(&Cascade {
+            document,
+            computed: &computed,
+            setting: &Setting {
+                document,
+                address: &whole,
+            },
+            sheets: &sheets,
+        })
+    }
+
     /// What the document's styles come to, with its external stylesheets
     /// fetched if `fetch`. What could not be had is said in `said`.
     pub fn read(
@@ -69,13 +135,7 @@ impl Sheets {
         for round in 0.. {
             let missing = RefCell::new(Vec::new());
             let external = |from: Option<&str>, reference: &str| {
-                let base = match from {
-                    Some(from) => Url::parse(from).ok()?,
-                    None => base.clone()?,
-                };
-                let mut url = base.join(reference).ok()?;
-                url.set_fragment(None);
-                let url = String::from(url);
+                let url = address(base.as_ref(), from, reference)?;
                 match self.held.get(&url) {
                     Some(css) => css.clone().map(|css| (url, css)),
                     None => {
@@ -192,6 +252,18 @@ async fn one(client: &Client, page: &Url, url: &str) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(decode(&bytes))
+}
+
+/// The whole address of a stylesheet named in the document, or in the
+/// stylesheet at `from`.
+fn address(base: Option<&Url>, from: Option<&str>, reference: &str) -> Option<String> {
+    let mut url = match from {
+        Some(from) => Url::parse(from).ok()?.join(reference),
+        None => base?.join(reference),
+    }
+    .ok()?;
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 /// What the document's relative URLs are resolved against: what its first

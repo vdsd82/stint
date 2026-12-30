@@ -244,6 +244,7 @@ More commands do one job each:
 stint download https://example.com/report.pdf
 stint download https://example.com/reports --click '#latest' -o latest.pdf
 stint audit https://example.com/ --links --fail-on error
+stint brand example.com
 stint watch https://example.com/prices --selector .price --state prices.txt
 stint completions zsh > ~/.zfunc/_stint
 ```
@@ -616,7 +617,8 @@ optional MIME type. An empty array clears the selection.
 `fill_form` fills in a whole form by what its fields are called, and
 `submit` sends it. A link or script that opens a new tab makes that the
 current one, and `tabs` lists, switches and closes them. `read` answers a
-long page in parts with `maxTokens` and `part`. `audit` looks a page over.
+long page in parts with `maxTokens` and `part`. `audit` looks a page over,
+and `brand` reads a site's logos, colors, fonts and profiles.
 
 ```json
 {"fields":{"Full name":"Ann","Country":"Japan","I agree":true},"submit":true}
