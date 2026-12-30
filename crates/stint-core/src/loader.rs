@@ -408,6 +408,7 @@ fn load_one(
             stopped: None,
             frames_changed: false,
             late_loads: Vec::new(),
+            coming: false,
             workers: Pool::default(),
             downloads: Default::default(),
             may_leave: false,
@@ -586,6 +587,7 @@ fn load_one(
         stopped: None,
         frames_changed: false,
         late_loads: Vec::new(),
+        coming: false,
         workers: Pool::default(),
         may_leave,
         looked_after: false,
@@ -873,6 +875,8 @@ pub struct LivePage<'a> {
     /// whose `load` is still to fire: once the script that made them is
     /// done, as a browser's does.
     late_loads: Vec<(usize, NodeKey)>,
+    /// Whether the code of a script the page inserted is on its way.
+    coming: bool,
     /// The dedicated workers its scripts made, each on a thread of its own.
     workers: Pool,
     /// Its requests on their way.
@@ -1099,7 +1103,8 @@ impl LivePage<'_> {
         self.services.lease(self.started);
         self.run_timers(None, Duration::ZERO, Some(&mut |_: &mut Self| true));
         self.stopped.is_none()
-            && (self.downloads.active()
+            && (self.coming
+                || self.downloads.active()
                 || self.workers.active()
                 || self.options.timers && self.outcome.pending_timers > 0)
     }
@@ -1379,6 +1384,24 @@ impl LivePage<'_> {
         for frame in 0..self.page.frame_count() {
             self.run(frame, |scripts| scripts.queued(true));
         }
+    }
+
+    /// The same for a page that has loaded, which goes on while the code of
+    /// such a script is on its way.
+    fn run_ready(&mut self) {
+        let mut coming = false;
+        for frame in 0..self.page.frame_count() {
+            if self
+                .page
+                .world_in(frame, |world| world.has_queued_scripts())
+            {
+                self.run(frame, |scripts| {
+                    coming |= scripts.ready()?;
+                    Ok(())
+                });
+            }
+        }
+        self.coming = coming;
     }
 
     /// Whether the page is about to be left for another. One that has loaded
@@ -2496,7 +2519,11 @@ impl LivePage<'_> {
                 break;
             }
             if self.started.elapsed() >= budget.timeout {
-                if downloads.active() || self.workers.busy() || self.services.at_work().0 {
+                if self.coming
+                    || downloads.active()
+                    || self.workers.busy()
+                    || self.services.at_work().0
+                {
                     self.stopped = Some(Stop::Terminated);
                 }
                 break;
@@ -2545,7 +2572,7 @@ impl LivePage<'_> {
                 Err(error) => self.page.log(Level::Uncaught, error.describe()),
                 Ok(true) => {
                     self.frames_changed = true;
-                    self.run_queued();
+                    self.run_ready();
                     continue;
                 }
                 Ok(false) => {}
@@ -2592,7 +2619,7 @@ impl LivePage<'_> {
                     self.page.log_in(frame, Level::Uncaught, e.describe());
                 }
                 self.frames_changed = true;
-                self.run_queued();
+                self.run_ready();
                 continue;
             }
             if self.options.timers && ran < budget.max_timers {
@@ -2604,11 +2631,11 @@ impl LivePage<'_> {
                 }
                 if due > 0 {
                     self.frames_changed = true;
-                    self.run_queued();
+                    self.run_ready();
                     continue;
                 }
             }
-            self.run_queued();
+            self.run_ready();
             if self.page.waiting(downloads.active()) {
                 continue;
             }
@@ -2618,6 +2645,7 @@ impl LivePage<'_> {
             let time_up = Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r));
             let (asked, serving) = self.services.at_work();
             if !answered
+                && !self.coming
                 && !downloads.active()
                 && !self.workers.waiting()
                 && !asked

@@ -765,6 +765,8 @@ pub struct World {
     inert: HashSet<NodeKey>,
     /// Script elements scripts inserted, waiting to be fetched and run.
     queued: Vec<NodeKey>,
+    /// Those whose `async` a script turned off, which run in their order.
+    ordered: HashSet<NodeKey>,
     /// `document.write` output waiting for the parser.
     writes: Vec<String>,
     current_script: Option<NodeKey>,
@@ -854,6 +856,7 @@ impl World {
             closed: HashSet::default(),
             inert: HashSet::default(),
             queued: Vec::new(),
+            ordered: HashSet::default(),
             writes: Vec::new(),
             current_script: None,
             current_event: None,
@@ -1044,6 +1047,7 @@ impl World {
         self.dom = Dom::Parsing(Box::new(HtmlParser::again(document)));
         self.scripts.clear();
         self.queued.clear();
+        self.ordered.clear();
         self.seen = 0;
         self.rewriting = Some(false);
         self.ready_state = ReadyState::Loading;
@@ -1141,6 +1145,45 @@ impl World {
         self.queued.remove(index);
         self.started.insert(script.key);
         Some(script)
+    }
+
+    /// The first script queued that need not wait: an external one does while
+    /// `coming` says it is on its way. The others go on without it, but for
+    /// those that run in order, which it holds up when it is one of them.
+    pub fn next_ready_script(
+        &mut self,
+        mut coming: impl FnMut(&str, bool) -> bool,
+    ) -> Option<Script> {
+        let mut held_up = false;
+        let (index, script) = (0..self.queued.len()).find_map(|index| {
+            let key = self.queued[index];
+            let script = self.script(key)?;
+            let ordered = !self.is_async(key);
+            let waits = ordered && held_up
+                || matches!(&script.source, Source::External(url)
+                    if coming(url, script.kind == ScriptKind::Module));
+            held_up |= ordered && waits;
+            (!waits).then_some((index, script))
+        })?;
+        self.queued.remove(index);
+        self.started.insert(script.key);
+        Some(script)
+    }
+
+    /// Whether a script element runs as soon as its code has come: one with
+    /// the attribute, and one a script made unless it was told otherwise.
+    pub fn is_async(&self, key: NodeKey) -> bool {
+        self.with_document(|document| document.has_attribute(key, "async"))
+            || !self.scripts.contains(&key) && !self.ordered.contains(&key)
+    }
+
+    /// A script set the `async` property of a script element.
+    pub(crate) fn set_async(&mut self, key: NodeKey, on: bool) {
+        if on {
+            self.ordered.remove(&key);
+        } else {
+            self.ordered.insert(key);
+        }
     }
 
     /// Where the external scripts among those queued are, each with whether

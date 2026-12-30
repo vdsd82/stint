@@ -193,6 +193,7 @@ fn text(cx: &mut Cx<'_, '_, '_>, this: NodeKey, of: Reflected) -> Result<String,
 
 fn boolean(cx: &mut Cx<'_, '_, '_>, this: NodeKey, of: Reflected) -> Result<bool, Thrown> {
     let read = match of {
+        Reflected::Bool("async") if is_script(cx, this) => cx.world().is_async(this),
         Reflected::Bool(attribute) => {
             cx.read(|_, document| document.has_attribute(this, attribute))
         }
@@ -204,6 +205,10 @@ fn boolean(cx: &mut Cx<'_, '_, '_>, this: NodeKey, of: Reflected) -> Result<bool
         _ => return Err(cx.throw("Illegal invocation")),
     };
     Ok(read)
+}
+
+fn is_script(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> bool {
+    cx.read(|_, document| document.is_html_element(this, "script"))
 }
 
 fn toggle_default(of: Reflected) -> bool {
@@ -291,6 +296,9 @@ fn write_boolean(
                 cx.change(|document| document.quietly(write));
             } else {
                 cx.change(write);
+            }
+            if attribute == "async" && is_script(cx, this) {
+                cx.world_mut().set_async(this, value);
             }
         }
         Reflected::Toggle {
