@@ -166,6 +166,31 @@ impl<'a> Scripts<'a> {
         }
     }
 
+    /// Run those a script inserted whose code has come, as a browser does
+    /// once the page is there: the page goes on while the others are on their
+    /// way. Whether any still is.
+    pub fn ready(&mut self) -> Result<bool, Stop> {
+        loop {
+            let waiting = self
+                .page
+                .world_in(self.frame, |world| world.queued_addresses());
+            self.ask(waiting);
+            let page = self.page.url_in(self.frame);
+            let ahead = std::mem::take(&mut self.page.ahead);
+            let next = self.page.world_in(self.frame, |world| {
+                world.next_ready_script(|url, module| ahead.is_coming(&page, url, module))
+            });
+            self.page.ahead = ahead;
+            let Some(script) = next else {
+                return Ok(!self
+                    .page
+                    .world_in(self.frame, |world| world.queued_addresses())
+                    .is_empty());
+            };
+            self.one(script)?;
+        }
+    }
+
     fn one(&mut self, script: Script) -> Result<(), Stop> {
         if self.page.elapsed() >= self.budget.timeout {
             return Err(Stop::Terminated);

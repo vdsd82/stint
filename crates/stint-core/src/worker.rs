@@ -422,7 +422,11 @@ fn run(
             (None, None) => Instant::now() + IDLE,
         };
         match told.recv_timeout(wake.saturating_duration_since(Instant::now())) {
-            Ok(Told::Message(sent)) => worker.hear(&sent),
+            Ok(Told::Message(sent)) => {
+                worker.hear(&sent);
+                // The page waits for this one to be dealt with too.
+                answered = false;
+            }
             Ok(Told::Stop) => break,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,

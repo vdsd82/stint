@@ -38,9 +38,8 @@ pub fn add_event_listener<'s>(
     // The same listener, with the same capture flag, registers once.
     let repeats = cx
         .world()
-        .listeners_with_ids(this, &kind)
-        .into_iter()
-        .any(|(_, capture, original)| capture == listen.capture && original == callback.original);
+        .listener_id(this, &kind, listen.capture, &callback.original)
+        .is_some();
     if !repeats {
         let id = cx.world_mut().add_listener(
             this,
@@ -82,16 +81,12 @@ pub fn remove_event_listener<'s>(
         return Ok(());
     };
     let Options { capture, .. } = read_options(cx, &options)?;
-    let ids: Vec<u64> = cx
+    let id = cx
         .world()
-        .listeners_with_ids(this, &kind)
-        .into_iter()
-        .filter(|(_, registered, original)| {
-            *registered == capture && *original == callback.original
-        })
-        .map(|(id, _, _)| id)
-        .collect();
-    cx.world_mut().remove_listeners(this, &kind, &ids);
+        .listener_id(this, &kind, capture, &callback.original);
+    if let Some(id) = id {
+        cx.world_mut().remove_listeners(this, &kind, &[id]);
+    }
     Ok(())
 }
 

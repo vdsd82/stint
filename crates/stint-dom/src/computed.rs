@@ -1247,7 +1247,7 @@ fn is_color(name: &str) -> bool {
 }
 
 /// A color as `rgb()` or `rgba()`, if it is one that can be written so.
-fn color(value: &str) -> Option<String> {
+pub fn color(value: &str) -> Option<String> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     if lower == "transparent" {

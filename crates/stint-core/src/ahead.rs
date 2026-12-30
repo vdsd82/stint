@@ -118,6 +118,13 @@ impl Ahead {
         coming.begun.swap(true, Ordering::AcqRel).then_some(coming)
     }
 
+    /// Whether a script asked for ahead has yet to come.
+    pub fn is_coming(&self, page: &str, url: &str, module: bool) -> bool {
+        self.coming
+            .get(&(page.to_owned(), url.to_owned(), module))
+            .is_some_and(|coming| !coming.task.is_finished())
+    }
+
     /// Who asks for a script: a module of another origin is a CORS fetch,
     /// without cookies.
     pub fn transport(

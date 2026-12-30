@@ -139,6 +139,58 @@ fn what_a_module_imports_comes_side_by_side_and_once() {
 }
 
 #[test]
+fn a_page_goes_on_while_what_it_inserts_is_on_its_way() {
+    let (net, log) = (Net::new(), Log::default());
+    let server = net.server(vec![
+        (
+            "/",
+            Route::html(
+                "<body><script>
+                 const add = (src, async) => {
+                   const script = document.createElement('script');
+                   if (async !== undefined) script.async = async;
+                   script.src = src;
+                   script.onload = () => console.log('loaded ' + src);
+                   document.body.append(script);
+                   return script.async;
+                 };
+                 addEventListener('load', () => setTimeout(() => {
+                   console.log(add('/slow.js'), add('/first.js', false), add('/second.js', false));
+                   add('/quick.js');
+                   setTimeout(() => console.log('timer'), 100);
+                 }));
+                 </script>",
+            ),
+        ),
+        ("/slow.js", log.script(900, 200, "console.log('slow')")),
+        ("/first.js", log.script(500, 200, "console.log('first')")),
+        ("/second.js", log.script(0, 200, "console.log('second')")),
+        ("/quick.js", log.script(0, 200, "console.log('quick')")),
+    ]);
+    // The settle time is over long before the last of them comes.
+    let options = Options {
+        settle: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let outcome = net.load(&server.url("/"), &options);
+    assert_eq!(
+        said(&outcome),
+        [
+            "true false false",
+            "quick",
+            "loaded /quick.js",
+            "timer",
+            "first",
+            "loaded /first.js",
+            "second",
+            "loaded /second.js",
+            "slow",
+            "loaded /slow.js",
+        ]
+    );
+}
+
+#[test]
 fn a_crawler_that_takes_its_time_asks_for_one_at_a_time() {
     let routes = |log: &Log| {
         vec![

@@ -48,7 +48,11 @@
       const at = pair.indexOf(':');
       if (at <= 0) continue;
       const name=pair.slice(0,at).trim();
-      result[name.startsWith('--') ? name : name.toLowerCase()] = pair.slice(at+1).trim();
+      const key=name.startsWith('--') ? name : name.toLowerCase(), value=pair.slice(at+1).trim();
+      result[key] = value;
+      // The shorthand says the size, and the height of the lines after it.
+      const [,size,line,important='']=key==='font'&&/(?:^|\s)((?:\d*\.)?\d+(?:[a-z]+|%))(?:\s*\/\s*([\d.]+[a-z%]*|normal))?\s[^!]*(!\s*important)?/i.exec(value)||[];
+      if(size) { result['font-size']=size+important; result['line-height']=(line??'normal')+important; }
     }
     return result;
   }
@@ -62,24 +66,57 @@
   let around=new WeakMap();
   let computedStyles=new WeakMap();
   let sheets = new Map(), sizes = new Map();
+  // How wide the font a picture is drawn in has each character, for a size of
+  // one pixel. Without it that is an estimate.
+  let advances = null;
+  const wide = /[\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff00-\uff60]/;
+  const measure = (text,size) => {
+    if(!advances) return text.length*0.55*size;
+    let sum=0;
+    for(const c of text) sum+=advances[c.codePointAt(0)-32]??(wide.test(c)?1:0.55);
+    return sum*size;
+  };
+  const SIZE = Symbol('size');
+  const usual = {h1:32,h2:24,h3:20};
+  // A size of text, given the one around it.
+  const sizeOf = (value,around,tag) => {
+    const by=/^((?:\d*\.)?\d+)em$/i.exec(value??'');
+    return Math.min(180,Math.max(1,by?by[1]*around:px(value,usual[tag]||around,around)));
+  };
   // Boxes and rules are kept until the document or the viewport changes.
   let boxes = [], byElement = new Map(), state = '';
   // Rules by the id, class or tag their last part needs, so that an element
   // is only compared with those that could match it.
   let rules = new Map(), source = '';
   function addRule(order, text, rule) {
-    const bare = text.replace(/\([^()]*(\([^()]*\)[^()]*)*\)/g, '');
-    const parts = bare === text ? text.split(',') : [text];
-    for (const part of parts) {
-      const selector = part.trim();
+    // An escaped character, as in Tailwind's `.md\:flex`, and a string mean
+    // nothing to what follows, so a character of no other use stands in.
+    const held=[];
+    const plain=text.replace(/\\(?:([0-9a-f]{1,6})\s?|([^]))|"[^"]*"|'[^']*'/gi,(raw,hex,char)=>{
+      const code=parseInt(hex,16);
+      held.push([raw,hex?(code&&code<=0x10ffff?String.fromCodePoint(code):'\ufffd'):char??'']);
+      return String.fromCharCode(0xdfff+held.length);
+    });
+    const back=(text,which)=>held.length?text.replace(/[\ue000-\uf8ff]/g,char=>held[char.charCodeAt(0)-0xe000]?.[which]??char):text;
+    if(held.length>6400) return;
+    // What is in brackets may hold commas and spaces of its own.
+    const inside=[];
+    let flat=plain;
+    for(let was; was!==flat;) { was=flat; flat=flat.replace(/\([^()]*\)/g,part=>{ inside.push(part); return `<${inside.length-1}>`; }); }
+    const whole=part=>{ while(/<\d+>/.test(part)) part=part.replace(/<(\d+)>/g,(_,i)=>inside[i]); return part; };
+    for (const part of flat.split(',')) {
+      const said=whole(part.trim()), selector=back(said,0);
+      const last=/[^\s>+~]*$/.exec(part.trim().replace(/<\d+>/g,'').replace(/\[\s*([^\]=~|^$*\s]*)[^\]]*\]/g,'[$1]'))[0];
+      // What a pseudo-element looks like is not what its element does.
+      if(/::|:(?:before|after|first-line|first-letter)\b/i.test(last)) continue;
       try { document.documentElement.matches(selector); } catch { continue; }
-      const last = bare === text ? /[^\s>+~]*$/.exec(selector.replace(/\[[^\]]*\]/g, ''))[0].replace(/:.*$/, '') : '';
-      const key = last.includes('\\') ? '*' : (/#[\w-]+/.exec(last) || /\.[\w-]+/.exec(last) || /^[a-z][\w-]*/i.exec(last) || ['*'])[0];
-      const name = /^[a-z]/i.test(key) ? key.toLowerCase() : key;
+      const bare=last.replace(/:.*$/,''), attribute=/\[[\w-]+(?=\])/.exec(last)?.[0].toLowerCase();
+      const key=back((/#[\w\x80-\uffff-]+/.exec(bare) || /\.[\w\x80-\uffff-]+/.exec(bare) || /^[a-z][\w-]*/i.exec(bare) || [/:root\b/i.test(last)?'html':attribute??'*'])[0],1);
+      const name=/^[a-z]/i.test(key) ? key.toLowerCase() : key;
       if (!rules.has(name)) rules.set(name, []);
-      const simple=selector.replace(/:where\([^()]*\)/g,'').replace(/:(?:not|is|has)\(/g,' ');
-      const rank=[(simple.match(/#[\w-]+/g)||[]).length,
-        (simple.match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+/g)||[]).length,
+      const simple=said.replace(/:where\([^()]*\)/g,'').replace(/:(?:not|is|has)\(/g,' ');
+      const rank=[(simple.match(/#[\w\x80-\uffff-]+/g)||[]).length,
+        (simple.match(/\.[\w\x80-\uffff-]+|\[[^\]]*\]|:[\w-]+/g)||[]).length,
         (simple.match(/(?:^|[\s>+~])[a-z][\w-]*/gi)||[]).length];
       rules.get(name).push([order, selector, rule, rank]);
     }
@@ -89,6 +126,7 @@
     const take = key => { const some = rules.get(key); if (some) for (const rule of some) if (el.matches(rule[1])) found.push(rule); };
     take('*');
     take(el.localName);
+    for (const name of el.getAttributeNames()) take('[' + name);
     const id = el.getAttribute('id');
     if (id) take('#' + id);
     const names = el.getAttribute('class');
@@ -109,15 +147,21 @@
   }
   function compute(adopted) {
     const boxes = [];
+    // Each question is asked once: the answer holds until the next layout.
+    const answers=new Map();
+    const media=query=>{
+      if(!answers.has(query)) answers.set(query,matchMedia(query).matches);
+      return answers.get(query);
+    };
     let all = '';
     let sheetIndex=0;
     for (const style of document.querySelectorAll('style,link[rel=stylesheet]')) {
       const text=style.localName==='style' ? document.styleSheets[sheetIndex++]?.cssRules.map(rule=>rule.cssText).join('\n') : sheets.get(style.getAttribute('href'));
-      const media=style.getAttribute('media');
-      if(text && (!media||matchMedia(media).matches)) all+=text+'\n';
+      const only=style.getAttribute('media');
+      if(text && (!only||media(only))) all+=text+'\n';
     }
     all=(all+adopted).replace(/@media\s*([^{}]+)\{((?:[^{}]|\{[^{}]*\})*)\}/gi,
-      (_,query,body)=>matchMedia(query).matches?body:'');
+      (_,query,body)=>media(query)?body:'');
     if (all !== source) {
       source = all;
       rules = new Map();
@@ -146,6 +190,17 @@
           s[k]=s[k].replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)/g,
             (_,key,fallback)=>vars[key]??fallback??'');
       }
+      // Lengths in the size of the element's own text, which is known here.
+      const around=parent?.[SIZE]??16;
+      if(s['font-size']) s['font-size']=s['font-size'].replace(/((?:\d*\.)?\d+)em\b/gi,(_,n)=>n*around+'px');
+      const size=vars[SIZE]=sizeOf(s['font-size'],around,el.localName);
+      for(const k of Object.keys(s)) {
+        if(k.startsWith('--')||/url\(|["']/.test(s[k])) continue;
+        if(/\d(?:em|ch|ex)\b/i.test(s[k]))
+          s[k]=s[k].replace(/(^|[\s(,+\-*\/])((?:\d*\.)?\d+)(em|ch|ex)\b/gi,(_,before,n,unit)=>before+n*size*(/em/i.test(unit)?1:0.5)+'px');
+        if(/light-dark\(/i.test(s[k]))
+          s[k]=s[k].replace(/light-dark\(\s*((?:[^(),]|\([^()]*\))+),\s*((?:[^(),]|\([^()]*\))+)\)/gi,(_,light,night)=>(media('(prefers-color-scheme: dark)')?night:light).trim());
+      }
       computedStyles.set(el,{s,vars,important});
       return {s,vars};
     }
@@ -167,8 +222,8 @@
     function edges(s,name,defaultValue,basis){
       const parts=s[name]?.split(/\s+/)??[];
       const top=parts[0],right=parts[1]??top,bottom=parts[2]??top,left=parts[3]??right;
-      return [px(s[name+'-top']??top,defaultValue,basis),px(s[name+'-right']??right,defaultValue,basis),
-        px(s[name+'-bottom']??bottom,defaultValue,basis),px(s[name+'-left']??left,defaultValue,basis)];
+      const side=value=>value==='auto'?0:px(value,defaultValue,basis);
+      return [side(s[name+'-top']??top),side(s[name+'-right']??right),side(s[name+'-bottom']??bottom),side(s[name+'-left']??left)];
     }
     function template(value,basis){
       const list=[];
@@ -206,7 +261,14 @@
       const {s,vars}=computed(el,parent);
       if (s.display==='none' || s.visibility==='hidden') return 0;
       const control = ['input','textarea','button','select'].includes(tag);
-      const size = Math.min(180,Math.max(1,px(s['font-size'],({h1:32,h2:24,h3:20})[tag]||inherit.size,inherit.size)));
+      const size = vars[SIZE];
+      // A number is inherited as it is, and a length as what it comes to.
+      const height1 = s['line-height'];
+      const leading = !height1||height1==='inherit' ? inherit.leading : /^[\d.]+$/.test(height1) ? +height1
+        : height1==='normal' ? null : px(height1,null,size)===null ? null : px(height1,null,size)+'px';
+      const line1 = leading===null||leading===undefined ? size*1.3 : typeof leading==='number' ? leading*size : parseFloat(leading);
+      const said = s['text-align']?.replace(/^-webkit-/,'').toLowerCase();
+      const align = !said||said==='inherit' ? (tag==='button'||tag==='center'||tag==='th'?'center':inherit.align) : said;
       const [mt,mr,mb,ml]=edges(s,'margin',tag==='body'?8:/^(p|h[1-6])$/.test(tag)?10:0,width);
       const [pt,pr,pb,pl]=edges(s,'padding',control?5:0,width);
       around.set(el,{padding:[pt,pr,pb,pl],margin:[mt,mr,mb,ml]});
@@ -229,19 +291,28 @@
       const inside=Math.max(0,w-pl-pr);
       const box = {el,image,x,y,w,h:0,fixed:s.position==='fixed'||!!inherit.fixed,
         scrolls:/auto|scroll|hidden|clip/.test(`${s.overflow} ${s['overflow-y']}`),
-        clipped:!!(inherit.clipped||inherit.scrolls),size,color,bg:s['background-color']||s.background||(control?'#e5e7eb':''),lines:[]};
+        clipped:!!(inherit.clipped||inherit.scrolls),size,color,leading,align,bg:s['background-color']||s.background||(control?'#e5e7eb':''),lines:[]};
       boxes.push(box);
       let cursor=y+pt;
       const text = t => {
-        const columns=Math.max(1,Math.floor(inside/(0.55*size)));
-        let line='';
+        let line='', used=0;
+        const space=measure(' ',size);
+        const put=()=>{
+          const over=align==='center'?(inside-used)/2:align==='right'||align==='end'?inside-used:0;
+          box.lines.push([x+pl+Math.max(0,over),cursor+(line1-size*1.3)/2,line]);
+          cursor+=line1;line='';used=0;
+        };
         for(const word of t.trim().split(/\s+/)){
-          if(line && line.length+word.length+1>columns){
-            box.lines.push([x+pl,cursor,line]);cursor+=size*1.3;line='';
-          }
-          line+=(line?' ':'')+word;
+          // Chinese and Japanese may break between any two characters.
+          const parts=wide.test(word)?word.match(/[\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff00-\uff60][\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f]*|[^\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\uff00-\uff60]+/g):[word];
+          parts.forEach((part,i)=>{
+            const more=measure(part,size), before=line&&!i?space:0;
+            if(line && used+before+more>inside+0.01) put();
+            else if(before) {line+=' ';used+=space;}
+            line+=part;used+=more;
+          });
         }
-        if(line){box.lines.push([x+pl,cursor,line]);cursor+=size*1.3;}
+        if(line) put();
       };
       if(canvas||framed) { /* What it shows replaces fallback content. */ }
       else if(control && tag!=='button') text(el.value??el.getAttribute('value')??el.getAttribute('placeholder')??'');
@@ -298,7 +369,7 @@
       box.h=forced?.[3]??Math.max(0,px(s['min-height'],0,innerHeight)+vertical,Math.min(px(s['max-height'],Infinity,innerHeight)+vertical,px(height,natural-vertical,innerHeight)+vertical));
       return absolute?0:box.h+mt+mb;
     }
-    if(document.body) visit(document.body,0,0,innerWidth,{color:'black',size:16},0,computed(document.documentElement,null).vars);
+    if(document.body) visit(document.body,0,0,innerWidth,{color:'black',size:16,align:'start'},0,computed(document.documentElement,null).vars);
     return boxes;
   }
   const define=(obj,key,value)=>Object.defineProperty(obj,key,{value,configurable:true,writable:true});
@@ -462,12 +533,18 @@
   if (!globalThis.SVGElement) define(globalThis,"SVGElement",class SVGElement extends Element {});
   if (!globalThis.ShadowRoot) define(globalThis,"ShadowRoot",class ShadowRoot extends DocumentFragment {});
   if (!Element.prototype.checkVisibility) define(Element.prototype,"checkVisibility",function(){return rect(this).height>0});
-  define(globalThis,'__stintPaint',(css,images)=>{
+  define(globalThis,'__stintPaint',(css,images,widths)=>{
     sheets=new Map(css);
     sizes=new Map(images);
+    advances=widths;
     state="";
     let pixels=16*1024*1024;
-    return layout().map(({el,...box})=>{
+    const painted=layout();
+    // The background of the page, or else of its body, is behind all of it.
+    const of=el=>{ const s=computedStyles.get(el)?.s; return s&&(s['background-color']||s.background); };
+    const behind=of(document.documentElement)||of(document.body);
+    const canvas=behind?[{el:document.documentElement,x:0,y:0,w:innerWidth,h:height(),size:16,color:'black',bg:behind,lines:[]}]:[];
+    return [...canvas,...painted].map(({el,...box})=>{
       if(el.localName==='canvas' && el.width*el.height<=pixels && el.width<=4096 && el.height<=4096){
         pixels-=el.width*el.height;
         box.image=el.toDataURL();

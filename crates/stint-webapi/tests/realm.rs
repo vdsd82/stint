@@ -827,6 +827,41 @@ fn on_properties_and_attributes_are_handlers() {
 }
 
 #[test]
+fn a_handler_and_a_listener_may_be_the_same_function() {
+    let mut page = Page::new(URL);
+    page.load("<html><body></body></html>");
+    page.js(
+        "window.hits = 0; const f = () => { hits++ }; const b = document.body;\
+         b.onclick = f; b.addEventListener('click', f); b.addEventListener('click', f);\
+         b.click(); window.both = hits;\
+         b.removeEventListener('click', f); b.click();",
+    );
+    assert_eq!(page.string("[both, hits].join()"), "2,3");
+}
+
+#[test]
+fn asking_for_media_leaves_nothing_behind() {
+    let mut page = Page::new(URL);
+    page.load("<html><body></body></html>");
+    page.js("window.added = 0; const add = globalThis.addEventListener;\
+         globalThis.addEventListener = function (...a) { added++; return add.apply(this, a) };\
+         for (let i = 0; i < 5000; i++) matchMedia('(min-width: ' + i + 'px)').matches;\
+         window.idle = added; window.told = [];\
+         const wide = matchMedia('(min-width: 5000px)'), f = e => told.push(e.matches);\
+         wide.addListener(f); const other = matchMedia('(min-width: 5000px)');\
+         other.addEventListener('change', f); other.removeEventListener('change', f);\
+         Object.defineProperty(globalThis, 'innerWidth', { value: 6000, configurable: true });\
+         dispatchEvent(new Event('resize')); dispatchEvent(new Event('resize'));\
+         wide.removeListener(f);\
+         Object.defineProperty(globalThis, 'innerWidth', { value: 100, configurable: true });\
+         dispatchEvent(new Event('resize'));");
+    assert_eq!(
+        page.string("[idle, added, told.join()].join('|')"),
+        "0|2|true"
+    );
+}
+
+#[test]
 fn the_engine_can_fire_events() {
     let mut page = Page::new(URL);
     page.load(

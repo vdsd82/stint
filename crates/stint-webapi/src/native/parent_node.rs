@@ -1,6 +1,10 @@
 //! `ParentNode`: what a node that holds elements answers, whoever it is.
 
-use stint_dom::{Document, NodeKey};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use stint_dom::{Document, NodeKey, SelectorList};
 
 use crate::glue::{Cx, Js, NodeOrString, Platform, Thrown};
 use crate::native::node::{insert, may_insert};
@@ -92,12 +96,34 @@ pub fn query_selector_all(
     fresh(cx, Interface::NodeList, Collection::Fixed(found.into()))
 }
 
-/// A selector list, or the `SyntaxError` a browser throws.
-pub(crate) fn selectors_of(
-    cx: &Cx<'_, '_, '_>,
-    source: &str,
-) -> Result<stint_dom::SelectorList, Thrown> {
-    stint_dom::SelectorList::parse(source).map_err(|error| cx.syntax_error(error.to_string()))
+/// How many selectors are remembered, and how long one of them may be.
+const SELECTORS: usize = 8192;
+const SELECTOR_LENGTH: usize = 1024;
+
+thread_local! {
+    /// The selectors asked for lately. What one means depends on its text
+    /// alone, so the pages of a thread share them.
+    static PARSED: RefCell<HashMap<String, Rc<SelectorList>>> = RefCell::default();
+}
+
+/// A selector list, or the `SyntaxError` a browser throws. Scripts ask the
+/// same few of every element, so one is read once.
+pub(crate) fn selectors_of(cx: &Cx<'_, '_, '_>, source: &str) -> Result<Rc<SelectorList>, Thrown> {
+    if let Some(list) = PARSED.with_borrow(|parsed| parsed.get(source).cloned()) {
+        return Ok(list);
+    }
+    let list = SelectorList::parse(source)
+        .map(Rc::new)
+        .map_err(|error| cx.syntax_error(error.to_string()))?;
+    if source.len() <= SELECTOR_LENGTH {
+        PARSED.with_borrow_mut(|parsed| {
+            if parsed.len() >= SELECTORS {
+                parsed.clear();
+            }
+            parsed.insert(source.to_owned(), list.clone());
+        });
+    }
+    Ok(list)
 }
 
 /// What a `(Node or DOMString)...` argument came to.
