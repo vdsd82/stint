@@ -136,6 +136,18 @@ fn on_prototype(
 
 // ---- `style` ----
 
+/// The element the object is the computed style of, when it is one.
+fn computed(
+    scope: &PinScope<'_, '_>,
+    args: &PropertyCallbackArguments<'_>,
+) -> Option<Option<stint_dom::NodeKey>> {
+    let (_, key) = interop::tagged_of(scope, args.holder())?;
+    match interop::world(scope).platform_objects.get(key) {
+        Some(Kept::Computed(element)) => Some(*element),
+        _ => None,
+    }
+}
+
 fn style_named_get<'s, 'i, 'a, 'r>(
     scope: &mut PinScope<'s, 'i>,
     name: Local<'a, v8::Name>,
@@ -145,6 +157,16 @@ fn style_named_get<'s, 'i, 'a, 'r>(
     let property = name.to_rust_string_lossy(scope);
     if on_prototype(scope, &args, name) {
         return v8::Intercepted::kNo;
+    }
+    if let Some(element) = computed(scope, &args) {
+        let css = style::css_name(&property);
+        return match crate::native::css_style_declaration::value(scope, element, &css) {
+            Some(value) => {
+                rv.set(interop::string(scope, &value));
+                v8::Intercepted::kYes
+            }
+            None => v8::Intercepted::kNo,
+        };
     }
     let Ok(declarations) = declarations(scope, &args) else {
         return v8::Intercepted::kNo;
@@ -165,6 +187,14 @@ fn style_named_set<'s, 'i, 'a, 'r>(
     let property = name.to_rust_string_lossy(scope);
     if on_prototype(scope, &args, name) {
         return v8::Intercepted::kNo;
+    }
+    if computed(scope, &args).is_some() {
+        crate::dom_exception::throw(
+            scope,
+            "NoModificationAllowedError",
+            "These styles are computed, and therefore read-only.",
+        );
+        return v8::Intercepted::kYes;
     }
     let mut set = || -> Result<(), Thrown> {
         let element = facet_element(scope, &args)?;
@@ -226,6 +256,15 @@ fn style_at<'s, 'i, 'a, 'r>(
     args: PropertyCallbackArguments<'a>,
     mut rv: ReturnValue<'r, Value>,
 ) -> v8::Intercepted {
+    if computed(scope, &args).is_some() {
+        return match stint_dom::style_names().nth(index as usize) {
+            Some(name) => {
+                rv.set(interop::string(scope, name));
+                v8::Intercepted::kYes
+            }
+            None => v8::Intercepted::kNo,
+        };
+    }
     let Ok(declarations) = declarations(scope, &args) else {
         return v8::Intercepted::kNo;
     };
@@ -242,6 +281,12 @@ fn style_enumerate<'s, 'i, 'a, 'r>(
     args: PropertyCallbackArguments<'a>,
     mut rv: ReturnValue<'r, v8::Array>,
 ) {
+    if computed(scope, &args).is_some() {
+        let names: Vec<Local<'s, Value>> = stint_dom::style_names()
+            .map(|name| interop::string(scope, &style::script_name(name)))
+            .collect();
+        return rv.set(v8::Array::new_with_elements(scope, &names));
+    }
     let Ok(declarations) = declarations(scope, &args) else {
         return;
     };
@@ -344,11 +389,11 @@ fn dataset_named_set<'s, 'i, 'a, 'r>(
         return v8::Intercepted::kNo;
     };
     if value.is_null_or_undefined() {
-        interop::world_mut(scope).with_document_mut(|document| {
+        interop::change(scope, |document| {
             document.remove_attribute(element, &attribute);
         });
     } else if let Ok(text) = interop::to_string(scope, value) {
-        interop::world_mut(scope).with_document_mut(|document| {
+        interop::change(scope, |document| {
             document.set_attribute_html(element, &attribute, &text);
         });
     }
@@ -373,7 +418,7 @@ fn dataset_named_delete<'s, 'i, 'a, 'r>(
     let Ok(element) = facet_element(scope, &args) else {
         return v8::Intercepted::kNo;
     };
-    interop::world_mut(scope).with_document_mut(|document| {
+    interop::change(scope, |document| {
         document.remove_attribute(element, &attribute);
     });
     rv.set_bool(true);

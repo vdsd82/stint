@@ -5,6 +5,11 @@ use stint_dom::NodeKey;
 use crate::glue::{Cx, Thrown};
 use crate::native::{length, offset_of, text_of, too_far};
 
+/// `new Text(data)`.
+pub fn construct(cx: &mut Cx<'_, '_, '_>, data: String) -> Result<NodeKey, Thrown> {
+    Ok(cx.change(|document| document.create_text_node(&data)))
+}
+
 /// `splitText`: a new text node with what follows the `offset`th
 /// character, in this node's place after it.
 pub fn split_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey, offset: u32) -> Result<NodeKey, Thrown> {

@@ -1,12 +1,12 @@
 // `shown` is what hidden.js returns: text leaves out what the page hides.
 (format, selector) => {
   const all = (s, root=document) => Array.from(root.querySelectorAll(s));
-  const {gone, veiled, silent, raw, text, isRemoved, isHidden} = shown;
+  const {gone, veiled, silent, raw, text, lines, isRemoved, isHidden} = shown;
   const url = el => {
     const href = el.getAttribute('href');
     try { return new URL(href, document.URL).href; } catch { return href; }
   };
-  if (selector) return all(selector).filter(el => !isHidden(el)).map(el => text(el));
+  if (selector) return all(selector).filter(el => !isHidden(el)).map(el => lines(el));
   switch (format) {
     case 'links': return all('a[href]').map(a => ({text:text(a), href:url(a)}));
     case 'metadata': {
@@ -19,26 +19,93 @@
     case 'tables': return all('table').filter(el => !isRemoved(el)).map(table =>
       all('tr',table).filter(el => !isRemoved(el)).map(row =>
         all('th,td',row).filter(el => !isRemoved(el)).map(el => text(el))));
+    // What the page says of itself for search engines and link previews.
+    case 'structured': {
+      const data = {title:document.title, url:document.URL, language:document.documentElement.lang || null};
+      const canonical = document.querySelector('link[rel="canonical"]');
+      if (canonical) data.canonical = url(canonical);
+      const put = (into, name, value) => { into[name] = name in into ? [].concat(into[name], value) : value; };
+      const meta = {}, openGraph = {}, twitter = {}, unreadable = [];
+      for (const el of all('meta[content]')) {
+        const name = el.getAttribute('property') || el.getAttribute('name') || el.getAttribute('http-equiv');
+        if (!name) continue;
+        const content = el.getAttribute('content');
+        if (/^twitter:/i.test(name)) put(twitter, name.slice(8), content);
+        else if (/^(og|article|product|book|profile|video|music):/i.test(name)) put(openGraph, name.replace(/^og:/i,''), content);
+        else put(meta, name, content);
+      }
+      const jsonLd = all('script[type="application/ld+json" i]').flatMap(el => {
+        try { return JSON.parse(el.textContent); } catch (error) { unreadable.push(error.message); return []; }
+      });
+      const read = scope => {
+        const item = {type:scope.getAttribute('itemtype'), properties:{}};
+        for (const el of all('[itemprop]',scope)) {
+          if (el.parentElement.closest('[itemscope]')!==scope) continue;
+          const value = el.hasAttribute('itemscope') ? read(el)
+            : el.localName==='meta' ? el.getAttribute('content')
+            : el.hasAttribute('href') ? url(el)
+            : el.hasAttribute('src') ? new URL(el.getAttribute('src'), document.baseURI).href
+            : el.getAttribute('datetime') ?? text(el);
+          for (const name of el.getAttribute('itemprop').split(/\s+/).filter(Boolean)) put(item.properties, name, value);
+        }
+        return item;
+      };
+      const microdata = all('[itemscope]:not([itemprop])').map(read);
+      const alternates = all('link[rel~="alternate"][href]').map(el => ({href:url(el), type:el.getAttribute('type'), language:el.getAttribute('hreflang')}));
+      return {...data, meta, openGraph, twitter, jsonLd, microdata, alternates, ...unreadable.length && {unreadable}};
+    }
     case 'markdown': {
+      const cells = row => Array.from(row.children).filter(el => /^t[dh]$/.test(el.localName) && !gone.has(el));
+      // Lines after the first are set in under the mark before it.
+      const inset = (mark, content) => mark + content.replace(/\n(?=.)/g, '\n' + ' '.repeat(mark.length));
+      const table = (node, walk) => {
+        const rows = all('tr',node).filter(row => row.closest('table')===node && !isRemoved(row))
+          .map(row => cells(row).map(el => walk(el).trim().replace(/\s*\n\s*/g,' ').replace(/\|/g,'\\|')));
+        const width = Math.max(0, ...rows.map(row => row.length));
+        // One column is a layout, and so is one with a table in it.
+        if (width<2 || node.querySelector('table')) return null;
+        const line = row => '| '+Array.from({length:width}, (_,i) => row[i] ?? '').join(' | ')+' |';
+        const [head, ...rest] = rows;
+        return [line(head), '|'+' --- |'.repeat(width), ...rest.map(line)].join('\n');
+      };
       const walk = (node, quiet) => {
         if(node.nodeType === 3) return quiet ? '' : node.textContent.replace(/\s+/g,' ');
         if(node.nodeType !== 1) return '';
         const tag=node.localName;
         if(silent.has(tag) || tag==='head' || gone.has(node)) return '';
-        const content=Array.from(node.childNodes,child => walk(child,veiled.has(node))).join('');
+        if(tag==='pre') return !raw(node).trim() ? '' : '\n\n```\n'+raw(node).replace(/\n$/,'')+'\n```\n\n';
+        if(tag==='img') {
+          const alt=(node.getAttribute('alt') ?? '').trim(), src=node.getAttribute('src');
+          if(!alt || !src || src.startsWith('data:')) return alt;
+          try { return `![${alt}](${new URL(src, document.baseURI).href})`; } catch { return alt; }
+        }
+        if(tag==='hr') return '\n\n---\n\n';
+        const inner = () => Array.from(node.childNodes,child => walk(child,veiled.has(node))).join('');
+        if(tag==='table') {
+          const made=table(node, cell => Array.from(cell.childNodes,child => walk(child,veiled.has(cell))).join(''));
+          if(made) return '\n\n'+made+'\n\n';
+        }
+        const content=inner();
         // No empty heading, item or link where the text was hidden.
         if(content.trim()==='' && veiled.has(node) && node.textContent.trim()!=='') return '';
-        if(/^h[1-6]$/.test(tag)) return '\n\n'+'#'.repeat(+tag[1])+' '+content.trim()+'\n\n';
-        if(tag==='a' && node.hasAttribute('href')) return '['+content+']('+url(node)+')';
-        if(tag==='li') return '\n- '+content.trim();
+        if(/^h[1-6]$/.test(tag)) return content.trim() ? '\n\n'+'#'.repeat(+tag[1])+' '+content.trim().replace(/\s*\n\s*/g,' ')+'\n\n' : '';
+        if(tag==='a' && node.hasAttribute('href')) return content.trim() ? '['+content.trim().replace(/\s*\n\s*/g,' ')+']('+url(node)+')' : '';
+        if(tag==='li') {
+          const list=node.parentElement;
+          const mark=list?.localName==='ol' ? (Number(list.getAttribute('start') ?? 1)+Array.from(list.children).filter(el => el.localName==='li').indexOf(node))+'. ' : '- ';
+          return '\n'+inset(mark, content.trim().replace(/\n{2,}/g,'\n'));
+        }
         if(tag==='br') return '\n';
-        if(tag==='strong' || tag==='b') return '**'+content+'**';
-        if(tag==='em' || tag==='i') return '*'+content+'*';
-        if(tag==='pre') return '\n\n```\n'+raw(node)+'\n```\n\n';
-        if(['p','article','div','section','ul','ol','tr'].includes(tag)) return '\n\n'+content.trim()+'\n\n';
+        if(tag==='code' || tag==='kbd' || tag==='samp') return content.trim() ? '`'+content.trim()+'`' : '';
+        if(tag==='blockquote') return '\n\n'+content.trim().replace(/\n{3,}/g,'\n\n').replace(/^/gm,'> ').replace(/^> $/gm,'>')+'\n\n';
+        const marked = mark => content.trim() ? content.replace(/^(\s*)([^]*?)(\s*)$/, `$1${mark}$2${mark}$3`) : content;
+        if(tag==='strong' || tag==='b') return marked('**');
+        if(tag==='em' || tag==='i') return marked('*');
+        if(tag==='del' || tag==='s') return marked('~~');
+        if(['p','article','div','section','ul','ol','tr','main','header','footer','nav','aside','figure','figcaption','details','summary','dl','dt','dd','form','fieldset','address'].includes(tag)) return '\n\n'+content.trim()+'\n\n';
         return content;
       };
-      return walk(document.body,false).trim().replace(/\n{3,}/g,'\n\n');
+      return walk(document.body,false).trim().replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n');
     }
     default: throw new Error('Unknown output format');
   }

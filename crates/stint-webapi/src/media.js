@@ -3,11 +3,12 @@
   'use strict';
   function mediaTest(query) {
     const features={orientation:innerWidth>innerHeight?'landscape':'portrait','prefers-color-scheme':'light',
-      'prefers-reduced-motion':'no-preference',hover:'hover',pointer:'fine','display-mode':'browser'};
+      'prefers-reduced-motion':'no-preference',hover:'hover',pointer:'fine','display-mode':'browser',
+      ...globalThis.__stintMedia};
     return query.toLowerCase().split(',').some(part=>{
       part=part.trim();
       const matches=part.replace(/^(not|only)\s+/,'').split(/\s+and\s+/).every(term=>{
-        if(['all','screen'].includes(term)) return true;
+        if(term==='all' || term===(features.media||'screen')) return true;
         const m=/^\(\s*(?:(min|max)-)?([\w-]+)\s*:\s*([\w.-]+)\s*\)$/.exec(term);
         if(!m) return false;
         const [,bound,key,value]=m;
@@ -28,12 +29,12 @@
       const weak=new WeakRef(this);
       const changed=()=>{
         const target=weak.deref();
-        if(!target) return removeEventListener('resize',changed);
+        if(!target) return ['resize','__stintmedia'].forEach(type=>removeEventListener(type,changed));
         if(previous===target.matches) return;
         previous=target.matches;
         target.dispatchEvent(Object.assign(new Event('change'),{matches:previous,media:target.media}));
       };
-      addEventListener('resize',changed);
+      for(const type of ['resize','__stintmedia']) addEventListener(type,changed);
     }
     get matches(){ return mediaTest(this.media); }
     addListener(fn){this.addEventListener('change',fn);}

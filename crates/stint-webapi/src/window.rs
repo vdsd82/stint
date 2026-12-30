@@ -70,6 +70,8 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
     window.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
             .getter(interop::asked(element_named))
+            .query(interop::queried(named_query))
+            .enumerator(interop::named(named_all))
             .flags(
                 v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
                     | v8::PropertyHandlerFlags::NON_MASKING,
@@ -96,7 +98,7 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
             .length(1)
             .build(scope)
             .cast(),
-        v8::PropertyAttribute::DONT_ENUM,
+        v8::PropertyAttribute::NONE,
     );
     method(
         scope,
@@ -173,7 +175,7 @@ fn make_performance<'s>(scope: &PinScope<'s, '_>) -> Local<'s, v8::Object> {
         scope,
         interop::name(scope, "timeOrigin"),
         v8::AccessorConfiguration::new(interop::read(performance_time_origin))
-            .property_attribute(v8::PropertyAttribute::DONT_ENUM),
+            .property_attribute(v8::PropertyAttribute::NONE),
     );
     object_method(scope, performance, "now", performance_now);
     object_method(scope, performance, "getEntries", empty_array);
@@ -368,7 +370,7 @@ constant_getter!(origin_get, |scope| string(
 constant_getter!(self_get, |scope| interop::window(scope).cast());
 constant_getter!(length_get, |scope| number(
     scope,
-    interop::world(scope).frames.children.len() as f64
+    interop::world(scope).shown_frames().len() as f64
 ));
 
 /// The frame that shows this one: its window, as this one may have it, and
@@ -435,8 +437,7 @@ fn frame_at<'s, 'i, 'a, 'r>(
     mut rv: ReturnValue<'r, v8::Value>,
 ) -> v8::Intercepted {
     let Some(frame) = interop::world(scope)
-        .frames
-        .children
+        .shown_frames()
         .get(index as usize)
         .copied()
     else {
@@ -459,13 +460,48 @@ fn element_named<'s, 'i, 'a, 'r>(
         return v8::Intercepted::kNo;
     }
     let name = name.to_rust_string_lossy(scope);
-    match crate::hooks::named(scope, &name, false) {
+    let found = if crate::demand::is_rare(&name) {
+        crate::demand::global_of(scope, &name)
+    } else {
+        crate::hooks::named(scope, &name, false)
+    };
+    match found {
         Some(value) => {
             rv.set(value);
             v8::Intercepted::kYes
         }
         None => v8::Intercepted::kNo,
     }
+}
+
+/// Whether there is one of that name, without making anything.
+fn named_query<'s, 'i, 'a, 'r>(
+    scope: &mut PinScope<'s, 'i>,
+    name: Local<'a, v8::Name>,
+    _args: PropArgs<'a>,
+    mut rv: ReturnValue<'r, v8::Integer>,
+) -> v8::Intercepted {
+    if !interop::world(scope).names_elements.get() {
+        return v8::Intercepted::kNo;
+    }
+    let name = name.to_rust_string_lossy(scope);
+    if !crate::demand::is_rare(&name) && crate::hooks::named(scope, &name, false).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_int32(v8::PropertyAttribute::DONT_ENUM.as_u32() as i32);
+    v8::Intercepted::kYes
+}
+
+/// The names of what is made only when asked for.
+fn named_all<'s, 'i, 'r>(
+    scope: &mut PinScope<'s, 'i>,
+    _args: PropArgs<'s>,
+    mut rv: ReturnValue<'r, v8::Array>,
+) {
+    let names: Vec<_> = crate::demand::rare()
+        .map(|name| interop::string(scope, name))
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &names));
 }
 
 /// `event` may be written over, as a page's own `var event` does.
@@ -602,7 +638,7 @@ fn make_console<'s>(scope: &PinScope<'s, '_>) -> Local<'s, v8::Object> {
             scope,
             interop::name(scope, name),
             function.cast(),
-            v8::PropertyAttribute::DONT_ENUM,
+            v8::PropertyAttribute::NONE,
         );
     }
     for name in [
@@ -759,38 +795,13 @@ fn location_to_string<'s, 'i>(scope: &mut PinScope<'s, 'i>, _args: Args<'s>, mut
 fn get_computed_style<'s, 'i>(scope: &mut PinScope<'s, 'i>, args: Args<'s>, mut rv: Rv<'s>) {
     run(scope, &mut rv, |scope| {
         let node = interop::node_arg(scope, &args, 0)?;
-        let inline = interop::world(scope).with_document(|doc| {
-            crate::native::style::parse(doc.attribute(node, "style").unwrap_or_default())
-        });
-        let value = |name: &str, default: &str| {
-            string(
-                scope,
-                crate::native::style::value_of(&inline, name).unwrap_or(default),
-            )
-        };
-        let style = record(
-            scope,
-            [
-                ("length", number(scope, 0.0)),
-                ("cssText", string(scope, "")),
-                ("display", value("display", "block")),
-                ("visibility", value("visibility", "visible")),
-                ("pointerEvents", value("pointer-events", "auto")),
-                ("color", value("color", "rgb(0, 0, 0)")),
-                (
-                    "backgroundColor",
-                    value("background-color", "rgba(0, 0, 0, 0)"),
-                ),
-                ("backgroundImage", value("background-image", "none")),
-                ("backgroundPositionX", value("background-position-x", "0%")),
-                ("fontFamily", value("font-family", "serif")),
-                ("fontSize", value("font-size", "16px")),
-                ("cursor", value("cursor", "auto")),
-                ("letterSpacing", value("letter-spacing", "normal")),
-            ],
-        );
-        object_method(scope, style, "getPropertyValue", empty_string);
-        object_method(scope, style, "getPropertyPriority", empty_string);
+        // A pseudo-element has no style here.
+        let pseudo = args.get(1).to_rust_string_lossy(scope).contains(':');
+        let key = interop::world_mut(scope)
+            .platform_objects
+            .computed((!pseudo).then_some(node));
+        let style = interop::wrap_platform(scope, key, Interface::CssStyleDeclaration)
+            .ok_or_else(|| interop::throw(scope, "The style is not to be had"))?;
         Ok(style.cast())
     });
 }
@@ -848,10 +859,6 @@ fn false_method<'s, 'i>(scope: &mut PinScope<'s, 'i>, _args: Args<'s>, mut rv: R
 
 fn empty_array<'s, 'i>(scope: &mut PinScope<'s, 'i>, _args: Args<'s>, mut rv: Rv<'s>) {
     rv.set(v8::Array::new(scope, 0).cast());
-}
-
-fn empty_string<'s, 'i>(scope: &mut PinScope<'s, 'i>, _args: Args<'s>, mut rv: Rv<'s>) {
-    rv.set(string(scope, ""));
 }
 
 fn null_method<'s, 'i>(_scope: &mut PinScope<'s, 'i>, _args: Args<'s>, mut rv: Rv<'s>) {

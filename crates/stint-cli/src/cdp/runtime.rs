@@ -1,4 +1,5 @@
-use super::{Error, Socket, Target, Value, event, json};
+use super::{Error, Target, Value, json};
+use std::sync::PoisonError;
 
 impl Target {
     pub(super) fn storage(&self, method: &str, p: &Value) -> Result<Value, String> {
@@ -32,42 +33,26 @@ impl Target {
             .filter(|s| !s.is_empty())
             .ok_or("Missing binding name")?;
         let script = format!("__stintBind({}, {add})", json!(name));
-        crate::query::evaluate(&self.tab, script)?;
+        self.tab.run(move |page| {
+            let frames = page.frames().into_iter().map(|info| info.document);
+            for document in std::iter::once(0).chain(frames.collect::<Vec<_>>()) {
+                page.within(document, |page| page.peek(&script));
+            }
+        })?;
+        let kept = &self.wire.bindings;
+        let mut bindings = kept.lock().unwrap_or_else(PoisonError::into_inner);
         if add {
-            self.bindings.insert(name.into());
+            bindings.insert(name.into());
         } else {
-            self.bindings.remove(name);
+            bindings.remove(name);
         }
         // Key zero runs before user-supplied new-document scripts.
-        let init = self
-            .bindings
+        let init = bindings
             .iter()
             .map(|n| format!("__stintBind({},true);", json!(n)))
             .collect::<String>();
         self.tab.scripts.insert(0, init);
         Ok(json!({}))
-    }
-
-    pub(super) fn emit_bindings(&self, s: &mut Socket, session: &Value) -> Result<(), Error> {
-        if self.bindings.is_empty() || self.tab.url.is_empty() {
-            return Ok(());
-        }
-        if let Ok(Value::Array(calls)) = crate::query::evaluate(&self.tab, "__stintDrain()".into())
-        {
-            for call in calls {
-                if let (Some(name), Some(payload)) = (call[0].as_str(), call[1].as_str())
-                    && self.bindings.contains(name)
-                {
-                    event(
-                        s,
-                        session,
-                        "Runtime.bindingCalled",
-                        json!({"name":name,"payload":payload,"executionContextId":self.loader*1000+1}),
-                    )?;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn properties(&mut self, p: &Value) -> Result<Value, Error> {

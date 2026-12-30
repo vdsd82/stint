@@ -4,9 +4,9 @@
 //! records the `<script>` elements it creates, in order. The loader decides
 //! where to pause with [`crate::script_boundary`].
 
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 
 use html5ever::tendril::stream::Utf8LossyDecoder;
 use html5ever::tendril::{ByteTendril, StrTendril, TendrilSink};
@@ -71,15 +71,19 @@ impl Default for HtmlBuilder {
 
 impl HtmlBuilder {
     pub fn new() -> Self {
-        let document = Document::new();
+        Self::on(Document::new())
+    }
+
+    /// Build in a document there is already, which has nothing in it.
+    fn on(document: Document) -> Self {
         Self {
             last: Cell::new(document.document_node()),
             document: RefCell::new(document),
-            fragments: RefCell::new(HashMap::new()),
+            fragments: RefCell::new(HashMap::default()),
             scripts: RefCell::new(Vec::new()),
-            started: RefCell::new(HashSet::new()),
-            closed: RefCell::new(HashSet::new()),
-            inert: RefCell::new(HashSet::new()),
+            started: RefCell::new(HashSet::default()),
+            closed: RefCell::new(HashSet::default()),
+            inert: RefCell::new(HashSet::default()),
             quirks: Cell::new(QuirksMode::NoQuirks),
             errors: Cell::new(0),
         }
@@ -340,6 +344,15 @@ impl HtmlParser {
     pub fn new() -> Self {
         Self {
             inner: Utf8LossyDecoder::new(GuardedParser::document(HtmlBuilder::new())),
+        }
+    }
+
+    /// Parse into `document` anew. The nodes it had stay alive, outside of
+    /// the tree.
+    pub fn again(mut document: Document) -> Self {
+        document.clear_children(document.document_node());
+        Self {
+            inner: Utf8LossyDecoder::new(GuardedParser::document(HtmlBuilder::on(document))),
         }
     }
 

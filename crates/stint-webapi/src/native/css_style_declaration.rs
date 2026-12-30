@@ -5,22 +5,30 @@
 use stint_dom::NodeKey;
 
 use crate::glue::{Cx, Thrown};
-use crate::native::style;
+use crate::native::{computed, style};
 use crate::platform::Object as Kept;
 use crate::world::Interface;
 
 pub fn get_css_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
+    if of_computed(cx, this).is_some() {
+        return Ok(String::new());
+    }
     let element = element(cx, this)?;
     Ok(style::write(&style::read(cx, element)))
 }
 
 pub fn set_css_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey, value: String) -> Result<(), Thrown> {
+    unchanging(cx, this)?;
     let element = element(cx, this)?;
     cx.change(|document| document.set_attribute_html(element, "style", &value));
     Ok(())
 }
 
 pub fn get_length(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<u32, Thrown> {
+    if let Some(element) = of_computed(cx, this) {
+        let names = element.and_then(|key| computed::ask(cx.scope_mut(), key, |_, _| ()));
+        return Ok(names.map_or(0, |()| stint_dom::style_names().len() as u32));
+    }
     let element = element(cx, this)?;
     let count = style::read(cx, element).len();
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
@@ -28,6 +36,10 @@ pub fn get_length(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<u32, Thrown>
 
 /// The property at `index`, as CSS spells it, or the empty string.
 pub fn item(cx: &mut Cx<'_, '_, '_>, this: NodeKey, index: u32) -> Result<String, Thrown> {
+    if of_computed(cx, this).is_some() {
+        let name = stint_dom::style_names().nth(index as usize);
+        return Ok(name.unwrap_or_default().to_owned());
+    }
     let element = element(cx, this)?;
     let declarations = style::read(cx, element);
     Ok(declarations
@@ -40,6 +52,11 @@ pub fn get_property_value(
     this: NodeKey,
     property: String,
 ) -> Result<String, Thrown> {
+    if let Some(element) = of_computed(cx, this) {
+        let name = style::property_name(property.trim());
+        return Ok(value(cx.scope_mut(), element, &name)
+            .map_or_else(String::new, |value| value.to_string()));
+    }
     let element = element(cx, this)?;
     let property = style::property_name(&property);
     let declarations = style::read(cx, element);
@@ -53,6 +70,9 @@ pub fn get_property_priority(
     this: NodeKey,
     property: String,
 ) -> Result<String, Thrown> {
+    if of_computed(cx, this).is_some() {
+        return Ok(String::new());
+    }
     let element = element(cx, this)?;
     let property = style::property_name(&property);
     let important = style::read(cx, element)
@@ -74,6 +94,7 @@ pub fn set_property(
     value: String,
     priority: String,
 ) -> Result<(), Thrown> {
+    unchanging(cx, this)?;
     let element = element(cx, this)?;
     let property = style::property_name(property.trim());
     let priority = priority.trim().to_ascii_lowercase();
@@ -101,6 +122,7 @@ pub fn remove_property(
     this: NodeKey,
     property: String,
 ) -> Result<String, Thrown> {
+    unchanging(cx, this)?;
     let element = element(cx, this)?;
     let property = style::property_name(property.trim());
     let mut declarations = style::read(cx, element);
@@ -121,4 +143,42 @@ fn element(cx: &Cx<'_, '_, '_>, this: NodeKey) -> Result<NodeKey, Thrown> {
         .filter(|object| object.interface() == Interface::CssStyleDeclaration)
         .and_then(Kept::element)
         .ok_or_else(|| cx.throw("Illegal invocation"))
+}
+
+/// The element a computed style is of, when the object is one: `Some(None)`
+/// for one that has nothing to say.
+fn of_computed(cx: &Cx<'_, '_, '_>, this: NodeKey) -> Option<Option<NodeKey>> {
+    match cx.world().platform_objects.get(this) {
+        Some(Kept::Computed(element)) => Some(*element),
+        _ => None,
+    }
+}
+
+/// A computed style is only for reading.
+fn unchanging(cx: &Cx<'_, '_, '_>, this: NodeKey) -> Result<(), Thrown> {
+    if of_computed(cx, this).is_none() {
+        return Ok(());
+    }
+    Err(cx.error(
+        "NoModificationAllowedError",
+        "These styles are computed, and therefore read-only.",
+    ))
+}
+
+/// What a property of a computed style is. `None` when there is none of
+/// that name.
+pub(crate) fn value(
+    scope: &mut v8::PinScope<'_, '_>,
+    element: Option<NodeKey>,
+    name: &str,
+) -> Option<std::sync::Arc<str>> {
+    // An element outside of the document has the names and no values.
+    match element.and_then(|key| {
+        computed::ask(scope, key, |styles, setting| {
+            styles.value(setting, key, name)
+        })
+    }) {
+        Some(value) => value,
+        None => Some("".into()),
+    }
 }

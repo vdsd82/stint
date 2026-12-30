@@ -23,6 +23,7 @@ html5ever = "0.40.1"
 markup5ever = "0.40.0"
 selectors = "0.44.0"
 cssparser = "0.38.0"
+rustc-hash = "2.1"
 precomputed-hash = "0.1.1"
 bytes = "1"
 # The version wreq parses cookies with.

@@ -21,6 +21,7 @@ mod canvas;
 mod collection;
 mod compression;
 pub mod cookies;
+pub mod demand;
 mod dom_exception;
 mod element_tag;
 pub mod evaluation;
@@ -46,6 +47,7 @@ mod window;
 pub mod world;
 
 pub use realm::{Realm, RealmError, RealmOptions, TimerRun, WorkerError, WorkerEvent};
+pub use socket::SocketRules;
 pub use world::{
     Collection, ConsoleEntry, Interface, Level, Listen, ReadyState, Script, Source, Target,
     WorkerStart, World,

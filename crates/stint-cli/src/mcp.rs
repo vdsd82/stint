@@ -1,8 +1,5 @@
 //! JSON-RPC over newline-delimited stdio. The session owns a single tab.
-use crate::{
-    query,
-    tab::{Followed, Tab},
-};
+use crate::{agent::Agent, query, tab::Tab};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -13,7 +10,7 @@ const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 fn tools() -> Value {
     let url = json!({"type":"string","description":"HTTP or HTTPS URL"});
     let selector = json!({"type":"string","description":"CSS selector"});
-    let format = json!({"type":"string","enum":["text","html","links","metadata","tables","markdown","snapshot"]});
+    let format = json!({"type":"string","enum":["text","html","links","metadata","structured","tables","markdown","snapshot"]});
     let mut list = Vec::new();
     for (name, description, properties, required) in [
         (
@@ -31,14 +28,14 @@ fn tools() -> Value {
         (
             "read",
             "Read the current page or matching elements",
-            json!({"format":format,"selector":selector}),
+            json!({"format":format,"selector":selector,"maxTokens":{"type":"integer","minimum":50,"maximum":100_000,"description":"Answer text or Markdown in parts of about this size, and say how many there are"},"part":{"type":"integer","minimum":1,"default":1}}),
             json!([]),
         ),
         (
             "wait_for",
-            "Wait for a CSS selector to appear, disappear, or contain text while running page timers",
-            json!({"selector":selector,"text":{"type":"string"},"absent":{"type":"boolean","default":false},"timeout":{"type":"integer","minimum":0,"maximum":30000,"default":3000,"description":"Polling budget in milliseconds"}}),
-            json!(["selector"]),
+            "Wait for a CSS selector to appear, disappear, or contain text, or for a script to say something true, while running page timers",
+            json!({"selector":selector,"script":{"type":"string","description":"JavaScript expression to wait for, in place of a selector"},"text":{"type":"string"},"absent":{"type":"boolean","default":false},"timeout":{"type":"integer","minimum":0,"maximum":30000,"default":3000,"description":"Polling budget in milliseconds"}}),
+            json!([]),
         ),
         (
             "snapshot",
@@ -65,9 +62,105 @@ fn tools() -> Value {
             json!(["selector", "value"]),
         ),
         (
+            "fill_form",
+            "Fill in several fields at once, by name, id, label, placeholder or CSS selector, and send the form if submit is true. Values are text, true or false for checkboxes, or a list of choices",
+            json!({"fields":{"type":"object","additionalProperties":{"type":["string","number","boolean","array"],"items":{"type":"string"}}},"submit":{"type":"boolean","default":false}}),
+            json!(["fields"]),
+        ),
+        (
+            "tabs",
+            "List the open tabs, open a new one, switch to one or close one. The other tools work on the current tab. A link or script that opens a new tab makes that the current one",
+            json!({"action":{"type":"string","enum":["list","new","switch","close"],"default":"list"},"tab":{"type":"integer","description":"The number of the tab to switch to or to close"},"url":{"type":"string","description":"What to open in a new tab"}}),
+            json!([]),
+        ),
+        (
+            "downloads",
+            "List the files that pages gave, or read one by its number, as text or base64",
+            json!({"download":{"type":"integer","minimum":1}}),
+            json!([]),
+        ),
+        (
+            "audit",
+            "Look the current page over for what is amiss: search, accessibility, performance and security. Give a url to load it and measure its requests as well",
+            json!({"url":url,"links":{"type":"boolean","default":false,"description":"Follow the page's links and name the broken ones"}}),
+            json!([]),
+        ),
+        (
+            "type",
+            "Type text into an element key by key, as a keyboard does, for fields that listen to keys. Use fill for the rest",
+            json!({"selector":selector,"text":{"type":"string"}}),
+            json!(["selector", "text"]),
+        ),
+        (
+            "press",
+            "Press one key, such as Enter, Escape, ArrowDown or a, on an element or on what has the focus. Enter in a form sends it",
+            json!({"key":{"type":"string"},"selector":selector}),
+            json!(["key"]),
+        ),
+        (
+            "select",
+            "Choose an option of a select element by its value or by what it shows",
+            json!({"selector":selector,"value":{"type":["string","array"],"items":{"type":"string"}},"label":{"type":"string"}}),
+            json!(["selector"]),
+        ),
+        (
+            "check",
+            "Check a checkbox or radio button, or uncheck a checkbox",
+            json!({"selector":selector,"checked":{"type":"boolean","default":true}}),
+            json!(["selector"]),
+        ),
+        (
+            "hover",
+            "Move the pointer over an element, for menus that open that way",
+            json!({"selector":selector}),
+            json!(["selector"]),
+        ),
+        (
+            "scroll",
+            "Scroll to an element, to a height in pixels, or to the end of the page, for pages that load more as they are scrolled",
+            json!({"selector":selector,"y":{"type":"number"}}),
+            json!([]),
+        ),
+        (
+            "wait",
+            "Keep the page running for some time. Prefer wait_for",
+            json!({"time":{"type":"integer","minimum":0,"maximum":crate::actions::LONGEST,"description":"Milliseconds"}}),
+            json!(["time"]),
+        ),
+        (
+            "reload",
+            "Load the current page again and return its final URL and status",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "console",
+            "Read what the page said on its console, errors included, since this was last asked",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "get_cookies",
+            "List the cookies of this session, for set_cookies in another. They are the login: keep them private",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "set_cookies",
+            "Take cookies as get_cookies lists them. One without a domain is for the current page",
+            json!({"cookies":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"domain":{"type":"string"},"url":{"type":"string"},"path":{"type":"string"},"expires":{"type":"number"},"httpOnly":{"type":"boolean"},"secure":{"type":"boolean"},"sameSite":{"type":"string"}},"required":["name","value"]}}}),
+            json!(["cookies"]),
+        ),
+        (
+            "clear_cookies",
+            "Forget every cookie of this session",
+            json!({}),
+            json!([]),
+        ),
+        (
             "screenshot",
             "Return a PNG snapshot of the current page, once late content has had time to arrive",
-            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"}}),
+            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"},"fullPage":{"type":"boolean","default":false,"description":"Picture the whole page, not only its first screen"},"selector":{"type":"string","description":"Picture only the first element this CSS selector matches"},"scale":{"type":"number","minimum":0.1,"maximum":4,"default":1,"description":"Pixels to each CSS pixel"},"dark":{"type":"boolean","default":false,"description":"Draw it for someone who prefers dark colors"}}),
             json!([]),
         ),
         (
@@ -88,8 +181,7 @@ fn tools() -> Value {
     json!({"tools":list})
 }
 
-fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
-    use std::time::{Duration, Instant};
+fn wait_for(tab: &mut Tab, args: &Value) -> Result<String, String> {
     let timeout = match args.get("timeout") {
         None => 3000,
         Some(v) => v
@@ -97,6 +189,12 @@ fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
             .filter(|n| *n <= 30000)
             .ok_or("timeout must be 0..30000 ms")?,
     };
+    if let Some(script) = args["script"].as_str() {
+        return crate::actions::wait_until(tab, script, timeout).map(|()| "ok".into());
+    }
+    let selector = args["selector"]
+        .as_str()
+        .ok_or("Missing string argument selector")?;
     let absent = args
         .get("absent")
         .map(|v| v.as_bool().ok_or("absent must be boolean"))
@@ -114,20 +212,8 @@ fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
         json!(selector),
         json!(text.unwrap_or_default())
     );
-    let deadline = Instant::now() + Duration::from_millis(timeout);
-    loop {
-        if query::evaluate(tab, script.clone())? == Value::Bool(!absent) {
-            return Ok("ok".into());
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!("Condition unmet after {timeout} ms"));
-        }
-        let step = (deadline - now).min(Duration::from_millis(40));
-        tab.run(move |page| page.wait(step))?;
-        // A page with no timers may return immediately.
-        std::thread::sleep(step.saturating_sub(now.elapsed()));
-    }
+    crate::actions::wait_until(tab, &format!("{script} === {}", !absent), timeout)
+        .map(|()| "ok".into())
 }
 
 pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
@@ -148,13 +234,34 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
     if name != "fetch" && args["url"].is_null() {
         tab.follow(false)?;
     }
+    if let Some(done) = crate::actions::act(tab, name, args) {
+        return done;
+    }
     match name {
-        "fetch" | "read" => query::read(
-            tab,
-            args["format"].as_str().unwrap_or("text"),
-            args["selector"].as_str(),
-        ),
-        "wait_for" => wait_for(tab, required("selector")?, args),
+        "fetch" | "read" => {
+            let format = args["format"].as_str().unwrap_or("text");
+            let read = query::read(tab, format, args["selector"].as_str())?;
+            let Some(most) = args["maxTokens"].as_u64() else {
+                return Ok(read);
+            };
+            if !matches!(format, "text" | "markdown") || !(50..=100_000).contains(&most) {
+                return Err("maxTokens is 50..100000, for text and markdown".into());
+            }
+            let part = args["part"].as_u64().unwrap_or(1) as usize;
+            crate::chunks::part(&read, most as usize, part)
+        }
+        "audit" => {
+            let choice = crate::audit::Choice {
+                links: args["links"] == true,
+            };
+            let record = match args["url"].as_str() {
+                Some(url) => Some(tab.recorded(url)?),
+                None => None,
+            };
+            let io = tab.io().clone();
+            crate::audit::look(&io, tab, record.as_ref(), choice).map(|report| report.to_string())
+        }
+        "wait_for" => wait_for(tab, args),
         "snapshot" => crate::snapshot::tool(tab, args),
         "api" => {
             let language = match args["language"].as_str() {
@@ -175,15 +282,20 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             }
         }
         "screenshot" => {
+            let full = args["fullPage"] == true;
             let settle = match &args["settle"] {
                 Value::Null => crate::render::SETTLE_MS,
                 value => value
                     .as_u64()
                     .ok_or("settle must be a whole number of milliseconds")?,
             };
-            tab.run(move |page| page.wait(std::time::Duration::from_millis(settle)))?;
-            crate::render::snapshot(tab, "png", true, tab.size, settle > 0)
-                .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
+            crate::actions::linger(tab, std::time::Duration::from_millis(settle))?;
+            let mut shot = crate::render::Shot::of("png");
+            (shot.full, shot.fit) = (full, settle > 0);
+            shot.picture.scale = args["scale"].as_f64();
+            shot.picture.dark = args["dark"] == true;
+            shot.picture.selector = args["selector"].as_str().map(str::to_owned);
+            crate::render::encoded(tab, &shot)
         }
         "evaluate" => {
             let value = query::evaluate(tab, required("script")?.into())?;
@@ -226,13 +338,7 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             if name != "click" {
                 return Ok("ok".into());
             }
-            Ok(match tab.follow(true)? {
-                Followed::Opened => json!({"url":tab.url,"status":tab.status}).to_string(),
-                Followed::Stayed => "ok".into(),
-                Followed::Missing(field) => {
-                    format!("The form was not sent: check the field {field}")
-                }
-            })
+            crate::actions::followed(tab)
         }
         _ => Err("Unknown tool".into()),
     }
@@ -241,7 +347,7 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-pub fn respond(tab: &mut Tab, msg: &Value) -> Option<Value> {
+pub fn respond(agent: &mut Agent, msg: &Value) -> Option<Value> {
     let id = &msg["id"];
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
         return Some(error(id, -32600, "Invalid request"));
@@ -259,31 +365,41 @@ pub fn respond(tab: &mut Tab, msg: &Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
-            let (text, failed) = match call(tab, params) {
-                Ok(text) => (text, false),
-                Err(e) => (e, true),
+            let (text, beside, failed) = match agent.call(params) {
+                Ok((text, beside)) => (text, beside, false),
+                Err(e) => (e, Vec::new(), true),
             };
             let item = if !failed && params["name"] == "screenshot" {
                 json!({"type":"image","mimeType":"image/png","data":text})
             } else {
                 json!({"type":"text","text":text})
             };
-            json!({"content":[item],"isError":failed})
+            let mut content = vec![item];
+            // What came of it beside the answer.
+            let beside = beside.into_iter();
+            content.extend(beside.map(|told| json!({"type":"text","text":told.to_string()})));
+            json!({"content":content,"isError":failed})
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve() -> ExitCode {
+pub fn serve(folder: Option<std::path::PathBuf>) -> ExitCode {
+    if let Some(folder) = &folder
+        && !folder.is_dir()
+    {
+        eprintln!("stint: {}: there is no such directory", folder.display());
+        return ExitCode::from(2);
+    }
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut tab = Tab::new(runtime.handle(), Default::default());
+    let mut agent = Agent::new(runtime.handle(), folder);
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
             return ExitCode::FAILURE;
         };
         let response = match serde_json::from_str(&line) {
-            Ok(msg) => respond(&mut tab, &msg),
+            Ok(msg) => respond(&mut agent, &msg),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response

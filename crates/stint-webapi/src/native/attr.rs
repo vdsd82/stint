@@ -87,6 +87,88 @@ pub fn get_owner_element(
     Ok(data.element)
 }
 
+// ---- What it is as a node: one alone, with no parent and no children ----
+
+pub fn get_node_type(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<u16, Thrown> {
+    Ok(2)
+}
+
+pub fn get_node_name(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
+    get_name(cx, this)
+}
+
+pub fn get_owner_document(
+    cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(cx.read(|_, document| Some(document.document_node())))
+}
+
+pub fn get_is_connected(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<bool, Thrown> {
+    Ok(false)
+}
+
+pub fn get_parent_node(
+    _cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn get_parent_element(
+    _cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn get_first_child(
+    _cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn get_last_child(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn get_previous_sibling(
+    _cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn get_next_sibling(
+    _cx: &mut Cx<'_, '_, '_>,
+    _this: NodeKey,
+) -> Result<Option<NodeKey>, Thrown> {
+    Ok(None)
+}
+
+pub fn has_child_nodes(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<bool, Thrown> {
+    Ok(false)
+}
+
+pub fn clone_node(
+    cx: &mut Cx<'_, '_, '_>,
+    this: NodeKey,
+    _subtree: bool,
+) -> Result<Platform, Thrown> {
+    let mut data = data(cx, this)?;
+    data.value = value_of(cx, &data);
+    data.element = None;
+    let key = cx
+        .world_mut()
+        .platform_objects
+        .insert(crate::platform::Object::Attr(data));
+    Ok(Platform {
+        interface: Interface::Attr,
+        key,
+    })
+}
+
 /// What the `Attr` at `this` stands for.
 fn data(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<AttrData, Thrown> {
     cx.world()

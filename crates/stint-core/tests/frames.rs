@@ -699,3 +699,78 @@ for (const id of ['f', 'g']) {{
         ]
     );
 }
+
+#[test]
+fn a_frame_goes_on_to_other_documents_and_leaves_with_its_iframe() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/page",
+            Route::html(&format!(
+                r#"<body><pre id="out"></pre><iframe id="f" name="inner" src="/one"></iframe>
+<script>
+{SAY}
+const f = document.getElementById('f');
+let step = 0;
+f.onload = () => {{
+  say([f.contentWindow.location.pathname, frames.length].join('|'));
+  if (++step === 2) f.src = '/three';
+  if (step === 3) {{ f.remove(); say([f.contentWindow, frames.length].join('|')); }}
+}};
+</script></body>"#
+            )),
+        ),
+        (
+            "/one",
+            Route::html(
+                "<script>setTimeout(() => location.href = '/two', 5); \
+                 setTimeout(() => parent.say('late'), 60)</script>",
+            ),
+        ),
+        (
+            "/two",
+            Route::html(
+                "<script>document.cookie = 'seen=yes'; localStorage.kept = 'here'; \
+                 parent.say([document.referrer.split('/').pop(), name].join('|'))</script>",
+            ),
+        ),
+        (
+            "/three",
+            Route::html(
+                "<script>parent.say([document.cookie, localStorage.kept, name].join('|'))</script>",
+            ),
+        ),
+    ]);
+    let outcome = pages.load(&server.url("/page"), 200);
+    assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
+    assert!(outcome.console.is_empty(), "{:?}", outcome.console);
+    assert_eq!(
+        lines(&outcome),
+        [
+            "/one|1",
+            "one|inner",
+            "/two|1",
+            "seen=yes|here|inner",
+            "/three|1",
+            "|0",
+        ]
+    );
+    // The frame has gone, and so has what it showed.
+    assert!(outcome.frames.is_empty(), "{:?}", outcome.frames);
+}
+
+#[test]
+fn a_frame_that_never_stops_moving_is_stopped() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        ("/page", Route::html(r#"<iframe src="/again"></iframe>"#)),
+        ("/again", Route::html("<script>location.reload()</script>")),
+    ]);
+    let outcome = pages.load(&server.url("/page"), 300);
+    assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
+    let said: Vec<&str> = outcome.console.iter().map(|e| &*e.text).collect();
+    assert_eq!(
+        said,
+        ["Not followed: the frame was left for another document 10 times"]
+    );
+}

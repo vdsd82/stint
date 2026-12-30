@@ -1,5 +1,5 @@
 //! CPU rasterizer for the live tab's display list.
-use crate::{query, tab::Tab};
+use crate::{query, render::Shot, tab::Tab};
 use fontdue::Font;
 use serde::Deserialize;
 use std::io::Write;
@@ -91,7 +91,124 @@ fn decode(bytes: Vec<u8>, budget: &mut u64) -> Option<image::RgbaImage> {
     Some(img.into_rgba8())
 }
 
-pub fn snapshot(tab: &Tab, format: &str, size: (u32, u32)) -> Result<Vec<u8>, String> {
+/// A part of a page, in its own pixels.
+type Part = [f64; 4];
+
+/// Draw what the shot is of. Without anything to choose, that is `size`.
+pub fn snapshot(
+    tab: &Tab,
+    shot: &Shot,
+    clip: Option<Vec<f64>>,
+    size: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let (picture, format) = (&shot.picture, shot.format.as_str());
+    if picture.transparent {
+        return Err("The built-in renderer draws nothing transparent. Set STINT_CSS_CHROME".into());
+    }
+    if format == "pdf" {
+        return print(tab, shot, size);
+    }
+    let clip = match (&picture.selector, &clip) {
+        (Some(selector), _) => {
+            let script = format!(
+                "(r=>r&&[r.x+scrollX,r.y+scrollY,r.width,r.height])(document.querySelector({})?.getBoundingClientRect())",
+                serde_json::json!(selector)
+            );
+            let part: Option<Part> =
+                serde_json::from_value(query::evaluate(tab, script)?).map_err(|e| e.to_string())?;
+            Some(part.ok_or("Nothing matches the selector")?)
+        }
+        (None, Some(clip)) => clip.as_slice().try_into().ok(),
+        _ => None,
+    };
+    let part = clip.unwrap_or([0.0, 0.0, f64::from(size.0), f64::from(size.1)]);
+    if part[2] < 1.0 || part[3] < 1.0 {
+        return Err("The part to picture is empty".into());
+    }
+    let quality = picture.quality.unwrap_or(92);
+    let (w, h, pixels) = draw(tab, part, picture.scale.unwrap_or(1.0) as f32)?;
+    if format == "jpeg" {
+        return jpeg(w, h, &pixels, quality);
+    }
+    let mut bytes = vec![];
+    let mut encoder = png::Encoder::new(&mut bytes, w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .map_err(|e| e.to_string())?
+        .write_image_data(&pixels)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn jpeg(w: usize, h: usize, pixels: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode(pixels, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// The most pages drawn for one PDF.
+const MOST_PAGES: usize = 200;
+
+/// A PDF of pictures: one as large as the page, or as many sheets as it
+/// takes.
+fn print(tab: &Tab, shot: &Shot, size: (u32, u32)) -> Result<Vec<u8>, String> {
+    let Some(paper) = shot.paper.told()? else {
+        let part = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
+        let (w, h, pixels) = draw(tab, part, 1.0)?;
+        let sheet = (w, h, jpeg(w, h, &pixels, 92)?);
+        let (pw, ph) = (w as f64 * 0.75, h as f64 * 0.75);
+        return Ok(pdf(&[sheet], (pw, ph), (0.0, 0.0), 0.75));
+    };
+    if shot.paper.header.is_some() || shot.paper.footer.is_some() || shot.paper.no_background {
+        return Err("Headers, footers and leaving out backgrounds take WebKit or Chrome. Set STINT_CSS_CHROME".into());
+    }
+    let number = |value: &serde_json::Value| value.as_f64().unwrap_or(0.0);
+    let (width, height) = (number(&paper["width"]), number(&paper["height"]));
+    let [top, right, bottom, left] = [0, 1, 2, 3].map(|side| number(&paper["margin"][side]));
+    let unit = 0.75 * number(&paper["scale"]);
+    let (wide, tall) = (
+        ((width - left - right) / unit).floor(),
+        ((height - top - bottom) / unit).floor(),
+    );
+    // Laid out for the paper, and then for the screen again.
+    tab.run(move |page| page.resize((wide as u32, tall as u32)))?;
+    let sheets = (|| {
+        let whole = query::evaluate(tab, "document.documentElement.scrollHeight".into())?;
+        let count = (number(&whole) / tall).ceil().max(1.0) as usize;
+        let wanted: Vec<usize> = (1..=count.min(MOST_PAGES))
+            .filter(|page| {
+                let ranges = paper["pages"].as_array().into_iter().flatten();
+                let mut ranges = ranges.peekable();
+                ranges.peek().is_none()
+                    || ranges.any(|range| {
+                        *page as f64 >= number(&range[0])
+                            && range[1].as_f64().is_none_or(|last| *page as f64 <= last)
+                    })
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Err(format!("It has {count} pages, and none of those"));
+        }
+        wanted
+            .into_iter()
+            .map(|page| {
+                let part = [0.0, (page - 1) as f64 * tall, wide, tall];
+                let (w, h, pixels) = draw(tab, part, 2.0)?;
+                Ok((w, h, jpeg(w, h, &pixels, 90)?))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })();
+    tab.run(move |page| page.resize(size))?;
+    Ok(pdf(&sheets?, (width, height), (left, top), unit / 2.0))
+}
+
+/// Paint a part of the page, so many pixels to each of its own: how wide and
+/// high that is, and its colors.
+fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), String> {
     use stint_net::Destination;
     let (links, sources): (Vec<String>,Vec<String>) = serde_json::from_value(query::evaluate(tab,
         r#"(() => {
@@ -118,17 +235,30 @@ pub fn snapshot(tab: &Tab, format: &str, size: (u32, u32)) -> Result<Vec<u8>, St
         serde_json::json!(css),
         serde_json::json!(sizes)
     );
-    let blocks: Vec<Block> =
+    let mut blocks: Vec<Block> =
         serde_json::from_value(query::evaluate(tab, script)?).map_err(|e| e.to_string())?;
-    let (w, h) = (size.0 as usize, size.1 as usize);
+    let (dx, dy) = (part[0] as f32, part[1] as f32);
+    for b in &mut blocks {
+        let (x, y) = ((b.x - dx) * scale, (b.y - dy) * scale);
+        (b.w, b.h, b.size) = (b.w * scale, b.h * scale, b.size * scale);
+        (b.x, b.y) = (x, y);
+        for line in &mut b.lines {
+            (line.0, line.1) = ((line.0 - dx) * scale, (line.1 - dy) * scale);
+        }
+    }
+    let side = |n: f64| ((n as f32 * scale).round() as usize).clamp(1, 16384);
+    let (w, h) = (side(part[2]), side(part[3]));
+    if w * h > 100_000_000 {
+        return Err("The picture is too large".into());
+    }
     let mut pixels = vec![255; w * h * 3];
     let font = font()?;
     let mut budget = 150_000_000usize;
     for b in blocks {
-        let left = (b.x as usize).min(w);
-        let right = ((b.x + b.w) as usize).clamp(left, w);
-        let top = (b.y as usize).min(h);
-        let bottom = ((b.y + b.h) as usize).clamp(top, h);
+        let left = (b.x.max(0.0) as usize).min(w);
+        let right = ((b.x + b.w).max(0.0) as usize).clamp(left, w);
+        let top = (b.y.max(0.0) as usize).min(h);
+        let bottom = ((b.y + b.h).max(0.0) as usize).clamp(top, h);
         if let Some(bg) = rgb(&b.bg) {
             budget = budget
                 .checked_sub((right - left) * (bottom - top))
@@ -177,7 +307,7 @@ pub fn snapshot(tab: &Tab, format: &str, size: (u32, u32)) -> Result<Vec<u8>, St
             }
         }
         let ink = rgb(&b.color).unwrap_or([0; 3]);
-        let size = b.size.clamp(1., 180.);
+        let size = b.size.clamp(1., 180. * scale.max(1.));
         for (mut x, y, text) in b.lines {
             if y >= h as f32 || y < -2. * size {
                 continue;
@@ -214,53 +344,72 @@ pub fn snapshot(tab: &Tab, format: &str, size: (u32, u32)) -> Result<Vec<u8>, St
             }
         }
     }
-    let mut bytes = vec![];
-    if format == "png" {
-        let mut encoder = png::Encoder::new(&mut bytes, size.0, size.1);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .map_err(|e| e.to_string())?
-            .write_image_data(&pixels)
-            .map_err(|e| e.to_string())?;
-    } else {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
-            .encode(&pixels, w as u32, h as u32, image::ExtendedColorType::Rgb8)
-            .map_err(|e| e.to_string())?;
-        if format == "pdf" {
-            return Ok(pdf(w, h, &bytes));
-        }
-    }
-    Ok(bytes)
+    Ok((w, h, pixels))
 }
 
-// Single-page PDF with a JPEG image at 96 CSS pixels per inch.
-fn pdf(w: usize, h: usize, jpeg: &[u8]) -> Vec<u8> {
+/// A PDF with a JPEG on each sheet, its corner at `at` from the top left and
+/// so many points to each of its pixels.
+fn pdf(
+    sheets: &[(usize, usize, Vec<u8>)],
+    (width, height): (f64, f64),
+    at: (f64, f64),
+    unit: f64,
+) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![];
-    let (pw, ph) = (w as f64 * 0.75, h as f64 * 0.75);
-    let commands = format!("q {pw} 0 0 {ph} 0 0 cm /Img Do Q\n");
-    for (i,body) in [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] /Resources << /XObject << /Img 4 0 R >> >> /Contents 5 0 R >>"),
-        format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream",jpeg.len()),
-        format!("<< /Length {} >>\nstream\n{commands}endstream",commands.len()),
-    ].iter().enumerate(){
+    let mut object = |head: String, data: Option<&[u8]>| {
         offsets.push(out.len());
-        writeln!(out,"{} 0 obj\n{body}",i+1).unwrap();
-        if i==3{out.extend(jpeg);out.extend(b"\nendstream\n")}
+        write!(out, "{} 0 obj\n{head}\n", offsets.len()).unwrap();
+        if let Some(data) = data {
+            out.extend(b"stream\n");
+            out.extend(data);
+            out.extend(b"\nendstream\n");
+        }
         out.extend(b"endobj\n");
+    };
+    let kids: String = (0..sheets.len())
+        .map(|i| format!("{} 0 R ", 3 + i * 3))
+        .collect();
+    object("<< /Type /Catalog /Pages 2 0 R >>".into(), None);
+    object(
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", sheets.len()),
+        None,
+    );
+    for (i, (w, h, jpeg)) in sheets.iter().enumerate() {
+        let (image, content) = (4 + i * 3, 5 + i * 3);
+        object(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /XObject << /Img {image} 0 R >> >> /Contents {content} 0 R >>"
+            ),
+            None,
+        );
+        object(
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
+                jpeg.len()
+            ),
+            Some(jpeg),
+        );
+        let (pw, ph) = (*w as f64 * unit, *h as f64 * unit);
+        let commands = format!(
+            "q {pw} 0 0 {ph} {} {} cm /Img Do Q",
+            at.0,
+            height - at.1 - ph
+        );
+        object(
+            format!("<< /Length {} >>", commands.len()),
+            Some(commands.as_bytes()),
+        );
     }
     let start = out.len();
-    out.extend(b"xref\n0 6\n0000000000 65535 f \n");
+    let count = offsets.len() + 1;
+    write!(out, "xref\n0 {count}\n0000000000 65535 f \n").unwrap();
     for offset in offsets {
         writeln!(out, "{offset:010} 00000 n ").unwrap();
     }
     writeln!(
         out,
-        "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF"
+        "trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF"
     )
     .unwrap();
     out
@@ -280,7 +429,7 @@ mod tests {
             ctx.fillStyle='red';
             ctx.fillRect(0,0,1,1);
         })()"#.into()).unwrap();
-        let png = snapshot(&tab, "png", (4, 4)).unwrap();
+        let png = snapshot(&tab, &Shot::of("png"), None, (4, 4)).unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgb8();
         assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0]);
         assert_eq!(img.get_pixel(1, 0).0, [0, 0, 255]);
@@ -320,7 +469,7 @@ mod tests {
             .unwrap();
         let mut tab = Tab::new(rt.handle(), Default::default());
         tab.load(&server.url("/dir/")).unwrap();
-        let png = snapshot(&tab, "png", (40, 40)).unwrap();
+        let png = snapshot(&tab, &Shot::of("png"), None, (40, 40)).unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgb8();
         assert_eq!(img.get_pixel(19, 9).0, [127, 0, 128]);
         assert_eq!(img.get_pixel(19, 10).0, [255; 3]);
@@ -340,7 +489,7 @@ mod tests {
                 .into(),
         )
         .unwrap();
-        let png = snapshot(&tab, "png", (44, 24)).unwrap();
+        let png = snapshot(&tab, &Shot::of("png"), None, (44, 24)).unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgb8();
         for (x, y) in [(9, 9), (14, 9), (43, 9), (0, 14)] {
             assert_eq!(img.get_pixel(x, y).0, [18, 52, 86]);
@@ -356,7 +505,7 @@ mod tests {
         let mut tab = Tab::new(rt.handle(), Default::default());
         tab.load("about:blank").unwrap();
         query::evaluate(&tab,r##"document.body.innerHTML='<style>div{background:#ff0000;height:32px;width:100px}</style><div>Hello</div>'"##.into()).unwrap();
-        let data = snapshot(&tab, "png", (128, 64)).unwrap();
+        let data = snapshot(&tab, &Shot::of("png"), None, (128, 64)).unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(data))
             .read_info()
             .unwrap();

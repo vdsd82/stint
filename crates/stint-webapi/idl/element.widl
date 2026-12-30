@@ -28,7 +28,7 @@ interface Element : Node {
     [CEReactions] attribute DOMString className;
     // From the HTML Standard, which adds to `Element`.
     [CEReactions] attribute DOMString outerHTML;
-    [SameObject, PutForwards=tokenList] readonly attribute DOMTokenList classList;
+    [SameObject, PutForwards=value] readonly attribute DOMTokenList classList;
     [SameObject] readonly attribute NamedNodeMap attributes;
     [CEReactions] attribute DOMString? slot;
 
@@ -132,9 +132,9 @@ CharacterData includes NonDocumentTypeChildNode;
 CharacterData includes ChildNode;
 
 // An `Attr` is a node in a browser. Here its instances are platform
-// objects that stand for an element's attribute, so the members `Node`
-// has are inherited but refuse an `Attr`: there is no attribute node in
-// the arena.
+// objects that stand for an element's attribute: there is no attribute
+// node in the arena. The members of `Node` that say what an attribute is
+// are given again here, and the rest refuse an `Attr`.
 [Exposed=Window]
 interface Attr : Node {
     readonly attribute DOMString? namespaceURI;
@@ -146,6 +146,18 @@ interface Attr : Node {
     [LegacyNullToEmptyString] attribute DOMString textContent;
     readonly attribute boolean specified;
     readonly attribute Element? ownerElement;
+    readonly attribute unsigned short nodeType;
+    readonly attribute DOMString nodeName;
+    readonly attribute Document? ownerDocument;
+    readonly attribute boolean isConnected;
+    readonly attribute Node? parentNode;
+    readonly attribute Element? parentElement;
+    readonly attribute Node? firstChild;
+    readonly attribute Node? lastChild;
+    readonly attribute Node? previousSibling;
+    readonly attribute Node? nextSibling;
+    boolean hasChildNodes();
+    [NewObject] Attr cloneNode(optional boolean subtree = false);
 };
 
 [Exposed=Window]
@@ -221,6 +233,11 @@ interface HTMLElement : Element {
     [CEReactions] attribute boolean draggable;
     [CEReactions] attribute boolean hidden;
     [CEReactions] attribute boolean inert;
+    [CEReactions] attribute boolean autofocus;
+    [CEReactions] attribute DOMString autocapitalize;
+    [CEReactions] attribute DOMString autocomplete;
+    [CEReactions] attribute DOMString enterKeyHint;
+    [CEReactions] attribute DOMString nonce;
     [CEReactions] attribute boolean spellcheck;
     [CEReactions] attribute long tabIndex;
     [CEReactions] attribute DOMString outerText;

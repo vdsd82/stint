@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,11 +18,15 @@ use crate::cache::{Cache, MAX_ENTRY};
 use crate::cookies::{Jar, NoCookies};
 use crate::error::{ErrorKind, NetError};
 use crate::flights::{Flights, Joined, Leading, MAX_BYTES};
+use crate::har::{Recording, Replay};
 use crate::identity::Identity;
 use crate::limiter::Limiter;
+use crate::lists::Blocklist;
+use crate::private::{self, PublicOnly};
 use crate::request::{Credentials, Request};
 use crate::response::{Head, Keeping, Kept, Reads, Response};
 use crate::robots::Rules;
+use crate::watch::{Ending, Verdict, Watch, Watched, Watcher};
 
 /// Where requests go on their way out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,10 +62,64 @@ pub struct ClientOptions {
     /// Obey each host's `robots.txt`: do not ask for what it refuses a
     /// crawler, and wait between asks as it asks (RFC 9309).
     pub robots: bool,
+    /// Addresses not to ask for, each a whole one in which `*` stands for
+    /// anything, in either case.
+    pub blocked: Vec<String>,
     /// The least time between two requests to one host.
     pub rate_limit: Option<Duration>,
     /// Requests on their way together that are the same share one download.
     pub single_flight: bool,
+    /// Reach the public internet only: not this machine, nor the networks it
+    /// is on, whatever name they go by. The proxies of the system are left
+    /// out then, since what they reach is theirs to say.
+    pub public_only: bool,
+    /// Lists of what not to load, as ad blockers keep them.
+    pub blocklist: Blocklist,
+    /// Where answers any visitor may have are kept from one run to the next.
+    pub cache_dir: Option<PathBuf>,
+    /// Certificates to trust beside the usual ones, as PEM.
+    pub authorities: Option<Arc<str>>,
+    /// Trust any certificate, so that anybody on the way may read along.
+    pub insecure: bool,
+    /// Where each request and its answer are written down.
+    pub record: Option<Recording>,
+    /// What to answer every request from, in place of the network.
+    pub replay: Option<Replay>,
+}
+
+impl ClientOptions {
+    /// Which of the blocked addresses this one is like, if any.
+    pub fn blocks(&self, url: &str) -> Option<&str> {
+        let blocked = self.blocked.iter().map(String::as_str);
+        blocked.into_iter().find(|pattern| like(pattern, url))
+    }
+}
+
+/// Whether `text` is as `pattern` says, `*` standing for anything.
+pub fn like(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let (mut p, mut t) = (0, 0);
+    // The last `*`, and how much of the text it stands for so far.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if pattern.get(p) == Some(&b'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if pattern
+            .get(p)
+            .is_some_and(|c| c.eq_ignore_ascii_case(&text[t]))
+        {
+            p += 1;
+            t += 1;
+        } else if let Some((at, taken)) = star {
+            star = Some((at, taken + 1));
+            p = at + 1;
+            t = taken + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == b'*')
 }
 
 impl Default for ClientOptions {
@@ -74,8 +135,16 @@ impl Default for ClientOptions {
             cookies: true,
             cache: true,
             robots: false,
+            blocked: Vec::new(),
             rate_limit: None,
             single_flight: true,
+            public_only: false,
+            blocklist: Blocklist::default(),
+            cache_dir: None,
+            authorities: None,
+            insecure: false,
+            record: None,
+            replay: None,
         }
     }
 }
@@ -94,6 +163,7 @@ pub struct Client {
     cache: Cache,
     limiter: Limiter,
     flights: Flights,
+    watch: Watcher,
     /// What each host's `robots.txt` says, asked once a session.
     rules: Arc<Mutex<HashMap<String, Arc<Rules>>>>,
 }
@@ -119,7 +189,7 @@ impl Client {
         shared: Option<&Client>,
     ) -> Result<Self, NetError> {
         let mut builder = wreq::Client::builder()
-            .redirect(Policy::limited(options.max_redirects))
+            .redirect(following(options))
             .pool_idle_timeout(options.pool_idle_timeout)
             .pool_max_idle_per_host(options.pool_max_idle_per_host);
         if options.cookies {
@@ -137,7 +207,21 @@ impl Client {
         if let Some(timeout) = options.timeout {
             builder = builder.timeout(timeout);
         }
+        if options.public_only {
+            let proxy = match &options.proxy {
+                ProxySetting::Url(url) => Url::parse(url).ok(),
+                _ => None,
+            };
+            let proxy = proxy.and_then(|url| url.host_str().map(str::to_owned));
+            builder = builder.dns_resolver(PublicOnly { proxy });
+        }
+        if options.insecure {
+            builder = builder.tls_cert_verification(false);
+        } else if let Some(pem) = &options.authorities {
+            builder = builder.tls_cert_store(trusting(pem)?);
+        }
         match &options.proxy {
+            ProxySetting::System if options.public_only => builder = builder.no_proxy(),
             ProxySetting::System => {}
             ProxySetting::None => builder = builder.no_proxy(),
             ProxySetting::Url(url) => {
@@ -157,9 +241,13 @@ impl Client {
             identity,
             options: options.clone(),
             jar,
-            cache: shared.map_or_else(Cache::default, |client| client.cache.clone()),
+            cache: shared.map_or_else(
+                || Cache::at(options.cache_dir.clone()),
+                |client| client.cache.clone(),
+            ),
             limiter: shared.map_or_else(Limiter::default, |client| client.limiter.clone()),
             flights: Flights::default(),
+            watch: shared.map_or_else(Watcher::default, |client| client.watch.clone()),
             rules: shared.map_or_else(
                 || Arc::new(Mutex::new(HashMap::new())),
                 |client| Arc::clone(&client.rules),
@@ -182,6 +270,38 @@ impl Client {
             self.jar.clone(),
             Some(self),
         )
+    }
+
+    /// The same session, its cookies and what it keeps of hosts, asking as
+    /// another identity or with other options, and watched by `watch`.
+    pub fn variant(
+        &self,
+        identity: &Identity,
+        options: &ClientOptions,
+        watch: Option<Arc<dyn Watch>>,
+    ) -> Result<Self, NetError> {
+        // What the transport has no part in takes no new one.
+        let transport = ClientOptions {
+            cache: options.cache,
+            robots: options.robots,
+            blocked: options.blocked.clone(),
+            rate_limit: options.rate_limit,
+            single_flight: options.single_flight,
+            blocklist: options.blocklist.clone(),
+            record: options.record.clone(),
+            replay: options.replay.clone(),
+            ..self.options.clone()
+        };
+        let mut client = if *identity == self.identity && *options == transport {
+            Self {
+                options: options.clone(),
+                ..self.clone()
+            }
+        } else {
+            Self::with_jar(identity.clone(), options, self.jar.clone(), Some(self))?
+        };
+        client.watch = Watcher(watch);
+        Ok(client)
     }
 
     /// The session's cookies, unless it keeps none.
@@ -209,8 +329,106 @@ impl Client {
     /// its turn at the host, after `robots.txt` was asked whether it may
     /// come at all, and what was kept and stale is asked about rather than
     /// asked for again.
+    ///
+    /// A session that is watched asks its watcher first, who may change the
+    /// request or answer it.
     pub async fn send(&self, request: &Request) -> Result<Response, NetError> {
+        match (&self.watch.0, &self.options.record) {
+            (None, None) => self.ask(request).await,
+            (None, Some(record)) => {
+                let record: Arc<dyn Watch> = Arc::new(record.clone());
+                self.watched(&record, request, None).await
+            }
+            (Some(watch), record) => self.watched(watch, request, record.as_ref()).await,
+        }
+    }
+
+    /// Send a request that `watch` hears of, and then a recording.
+    fn watched<'a>(
+        &'a self,
+        watch: &'a Arc<dyn Watch>,
+        request: &'a Request,
+        record: Option<&'a Recording>,
+    ) -> Pin<Box<dyn Future<Output = Result<Response, NetError>> + Send + 'a>> {
+        Box::pin(async move {
+            let sent = self.sent_headers(request)?;
+            let (id, verdict) = watch.before(request, &sent).await;
+            let mut watched = Watched {
+                watch: watch.clone(),
+                id,
+                request: request.clone(),
+                over: false,
+            };
+            let answer = match verdict {
+                Verdict::Continue(changes) => {
+                    watched.request = request.clone().changed(changes);
+                    match record {
+                        None => self.ask(&watched.request).await,
+                        Some(record) => {
+                            let record: Arc<dyn Watch> = Arc::new(record.clone());
+                            self.watched(&record, &watched.request, None).await
+                        }
+                    }
+                }
+                Verdict::Fail(why) => Err(NetError::new(ErrorKind::Blocked, why)),
+                Verdict::Fulfil {
+                    status,
+                    headers,
+                    body,
+                } => {
+                    let head = Head {
+                        status,
+                        headers,
+                        url: request.url().to_owned(),
+                        http_version: "1.1",
+                    };
+                    Ok(Response::from_kept(head, body))
+                }
+            };
+            match answer {
+                Ok(response) => {
+                    let lasting = response.mime() == Some("text/event-stream");
+                    watched.tell(Ending::Answered {
+                        url: response.url(),
+                        status: response.status(),
+                        headers: response.headers(),
+                        lasting,
+                    });
+                    Ok(if lasting {
+                        response
+                    } else {
+                        response.watched(watched)
+                    })
+                }
+                Err(error) => {
+                    watched.tell(Ending::Failed(&error));
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    async fn ask(&self, request: &Request) -> Result<Response, NetError> {
         check_url(request.url())?;
+        if let Some(pattern) = self.options.blocks(request.url()) {
+            return Err(NetError::new(
+                ErrorKind::Blocked,
+                format!("{} is blocked by {pattern:?}", request.url()),
+            ));
+        }
+        if let Some(rule) = self.options.blocklist.refuses(request) {
+            return Err(NetError::new(
+                ErrorKind::Blocked,
+                format!("{} is on a blocklist: {rule}", request.url()),
+            ));
+        }
+        if let Some(replay) = &self.options.replay {
+            let (head, body) = replay.answer(request)?;
+            return Ok(Response::from_kept(head, body));
+        }
+        if self.options.public_only {
+            check_public(request.url())?;
+        }
         let sent = self.sent_headers(request)?;
         let get = request.method() == "GET" && request.body().is_none();
         if get && let Some(fresh) = self.cache.fresh(request, &sent, Instant::now()) {
@@ -494,9 +712,10 @@ fn kept_for_cache(
     let (client, request, sent) = (client.clone(), request.clone(), sent.to_vec());
     Box::new(move |kept| {
         if let Kept::Whole(body) = kept {
+            let known = request.credentials() != Credentials::None && client.jar.has(request.url());
             client
                 .cache
-                .keep(&request, head, body, &sent, SystemTime::now());
+                .keep(&request, head, body, &sent, known, SystemTime::now());
         }
     })
 }
@@ -520,6 +739,40 @@ fn host_of(url: &str) -> String {
     Url::parse(url)
         .map(|url| url[Position::BeforeHost..Position::AfterPort].to_owned())
         .unwrap_or_default()
+}
+
+/// How many redirects are followed, and where to.
+fn following(options: &ClientOptions) -> Policy {
+    let limited = Policy::limited(options.max_redirects);
+    if !options.public_only {
+        return limited;
+    }
+    Policy::custom(
+        move |attempt| match check_public(&attempt.uri.to_string()) {
+            Ok(()) => limited.redirect(attempt),
+            Err(error) => attempt.error(error),
+        },
+    )
+}
+
+/// Refuse an address that says it is of this machine or its networks.
+fn check_public(url: &str) -> Result<(), NetError> {
+    match Url::parse(url) {
+        Ok(url) if !private::names_private(&url) => Ok(()),
+        _ => Err(NetError::new(
+            ErrorKind::Blocked,
+            format!("{url} is not on the public internet"),
+        )),
+    }
+}
+
+/// The usual certificates, and these.
+fn trusting(pem: &str) -> Result<wreq::tls::trust::CertStore, NetError> {
+    wreq::tls::trust::CertStore::builder()
+        .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
+        .add_stack_pem_certs(pem)
+        .build()
+        .map_err(|error| NetError::new(ErrorKind::Tls, error.to_string()))
 }
 
 /// Refuse what the transport would only fail at less conveniently.

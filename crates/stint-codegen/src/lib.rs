@@ -12,7 +12,7 @@
 //! use stint_codegen::{Config, Wrapper, bindings};
 //!
 //! let idl = "interface ProcessingInstruction : CharacterData { readonly attribute DOMString target; };";
-//! let config = Config { known: &[] };
+//! let config = Config { known: &[], kept: &[] };
 //! let rust = bindings(&[("pi.widl", idl)], &config);
 //! // CharacterData is not described, so the generator cannot tell what wraps it.
 //! assert!(rust.is_err());
@@ -58,6 +58,9 @@ pub struct Config<'a> {
     /// Interfaces the IDL refers to but does not describe, with how
     /// their instances are held.
     pub known: &'a [(&'a str, Wrapper)],
+    /// Members that are made but not put on the prototype: an interface
+    /// and a name. Another takes the name there, and calls these.
+    pub kept: &'a [(&'a str, &'a str)],
 }
 
 /// Read the IDL in `sources`, as one description.

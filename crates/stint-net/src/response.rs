@@ -8,6 +8,14 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::error::{ErrorKind, NetError};
+use crate::watch::{Ending, Watched};
+
+/// The most of a watched body that is kept for its watch.
+const MAX_WATCHED: usize = 64 << 20;
+
+/// How much is read for the watch alone, and for how long.
+const MAX_UNREAD: usize = 1 << 20;
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What became of a body that was read on someone's behalf.
 #[derive(Clone, Debug)]
@@ -117,6 +125,56 @@ impl Body {
                     Kept::TooLarge
                 });
             }
+        });
+        Self { chunks }
+    }
+
+    /// The same body, with its watch told of its end before the reader is.
+    fn watched(mut self, mut watched: Watched) -> Self {
+        let (sender, chunks) = mpsc::channel(Self::QUEUE);
+        tokio::spawn(async move {
+            let (mut kept, mut whole) = (Vec::new(), true);
+            // A reader who has seen enough, of an error page say, does not
+            // keep the watch from the rest, if that is short.
+            let mut left = None;
+            loop {
+                let next = match left {
+                    None => tokio::select! {
+                        next = self.chunk() => next,
+                        () = sender.closed() => {
+                            left = Some(tokio::time::Instant::now() + PATIENCE);
+                            continue;
+                        }
+                    },
+                    Some(until) => match tokio::time::timeout_at(until, self.chunk()).await {
+                        Ok(next) => next,
+                        Err(_) => return,
+                    },
+                };
+                let chunk = match next {
+                    None => break,
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(error)) => {
+                        watched.tell(Ending::Failed(&error));
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                };
+                if whole && kept.len() + chunk.len() <= MAX_WATCHED {
+                    kept.extend_from_slice(&chunk);
+                } else {
+                    whole = false;
+                    kept = Vec::new();
+                }
+                if left.is_none() && sender.send(Ok(chunk)).await.is_err() {
+                    left = Some(tokio::time::Instant::now() + PATIENCE);
+                }
+                if left.is_some() && (!whole || kept.len() > MAX_UNREAD) {
+                    return;
+                }
+            }
+            let kept = Bytes::from(kept);
+            watched.tell(Ending::Finished(whole.then_some(&kept)));
         });
         Self { chunks }
     }
@@ -231,6 +289,14 @@ impl Response {
         Self {
             head,
             body: Body::whole(body),
+        }
+    }
+
+    /// The same response, whose watch hears how its body ends.
+    pub(crate) fn watched(self, watched: Watched) -> Self {
+        Self {
+            head: self.head,
+            body: self.body.watched(watched),
         }
     }
 

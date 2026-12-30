@@ -108,7 +108,10 @@ fn an_includes_needs_its_interface() {
             ("a.widl", "interface Node {}; interface mixin Parent {};"),
             ("b.widl", "Fragment includes Parent;"),
         ],
-        &Config { known: &[] },
+        &Config {
+            known: &[],
+            kept: &[],
+        },
     )
     .unwrap_err();
     assert_eq!(
@@ -410,7 +413,10 @@ fn overloads_are_numbered_in_the_order_they_come() {
 #[test]
 fn an_undocumented_parent_says_so() {
     let idl = "interface ProcessingInstruction : CharacterData {};";
-    let config = Config { known: &[] };
+    let config = Config {
+        known: &[],
+        kept: &[],
+    };
     let error = bindings(&[("pi.widl", idl)], &config).unwrap_err();
     assert_eq!(
         error.0,
@@ -418,6 +424,7 @@ fn an_undocumented_parent_says_so() {
     );
     let config = Config {
         known: &[("CharacterData", Wrapper::Node)],
+        kept: &[],
     };
     let rust = bindings(&[("pi.widl", idl)], &config).expect("binds");
     assert!(rust.contains("pub mod processing_instruction {"), "{rust}");
@@ -431,6 +438,7 @@ fn an_undocumented_parent_says_so() {
 fn files_are_read_in_the_order_given() {
     let config = Config {
         known: &[("Node", Wrapper::Node)],
+        kept: &[],
     };
     let rust = bindings(
         &[

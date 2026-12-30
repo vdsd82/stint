@@ -634,6 +634,11 @@ fn publish(scope: &mut PinScope<'_, '_>, templates: &Templates<'_>, worker: bool
     let form = Global::new(scope, crate::builder::form_template(scope, templates));
     crate::interop::world_mut(scope)
         .install_interfaces(Interfaces::new(prototypes, constructors, instances).with_form(form));
+    for kept in templates.kept() {
+        crate::interop::world_mut(scope)
+            .kept
+            .insert(kept.name, (kept.get, kept.set));
+    }
     crate::bindings::publish(scope, templates);
     crate::dom_exception::publish(scope);
     if worker {

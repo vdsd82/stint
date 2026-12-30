@@ -16,6 +16,16 @@ use v8::PinScope;
 
 const LIMIT: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(4);
+/// What a direct connection has to know of the session's own rules.
+#[derive(Clone, Debug, Default)]
+pub struct SocketRules {
+    /// Which addresses it may not be made to.
+    pub refused: Option<fn(std::net::IpAddr) -> bool>,
+    /// Certificates to trust beside the usual ones, as PEM.
+    pub authorities: Option<std::sync::Arc<str>>,
+    pub insecure: bool,
+}
+
 pub(crate) struct Socket {
     send: SyncSender<Message>,
     events: Receiver<String>,
@@ -25,6 +35,7 @@ fn connect(
     url: url::Url,
     origin: String,
     protocols: String,
+    trust: &SocketRules,
     input: Receiver<Message>,
     output: &SyncSender<String>,
 ) -> Option<()> {
@@ -44,6 +55,7 @@ fn connect(
                 .is_ok()
                 && resolved.set_ip_host(addr.ip()).is_ok()
                 && crate::resources::refused(&base, &resolved).is_none()
+                && !trust.refused.is_some_and(|refused| refused(addr.ip()))
         })
         .take(3)
         .find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())?;
@@ -53,8 +65,16 @@ fn connect(
     trait Transport: Read + Write {}
     impl<T: Read + Write> Transport for T {}
     let io: Box<dyn Transport> = if url.scheme() == "wss" {
-        use btls::ssl::{SslConnector, SslMethod};
-        let connector = SslConnector::builder(SslMethod::tls()).ok()?.build();
+        use btls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        let mut connector = SslConnector::builder(SslMethod::tls()).ok()?;
+        if trust.insecure {
+            connector.set_verify(SslVerifyMode::NONE);
+        } else if let Some(pem) = &trust.authorities {
+            for certificate in btls::x509::X509::stack_from_pem(pem.as_bytes()).ok()? {
+                connector.cert_store_mut().add_cert(&certificate).ok()?;
+            }
+        }
+        let connector = connector.build();
         Box::new(connector.connect(host, stream).ok()?)
     } else {
         Box::new(stream)
@@ -136,13 +156,14 @@ pub(crate) fn bridge<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: R
                 return Ok(interop::undefined(scope));
             };
             let origin = world.origin();
+            let rules = world.socket_rules.clone();
             drop(world);
             let (send, input) = mpsc::sync_channel(8);
             let (output, events) = mpsc::sync_channel(8);
             std::thread::Builder::new()
                 .name("stint-ws".into())
                 .spawn(move || {
-                    if connect(url, origin, value, input, &output).is_none() {
+                    if connect(url, origin, value, &rules, input, &output).is_none() {
                         let _ = output.send(json!(["error"]).to_string());
                     }
                 })

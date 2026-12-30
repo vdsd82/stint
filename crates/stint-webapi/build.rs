@@ -29,6 +29,13 @@ fn cache_scripts() {
         "container.js",
         "service.js",
         "caches.js",
+        "ranges.js",
+        "timing.js",
+        "geometry.js",
+        "xpath.js",
+        "extras.js",
+        "lists.js",
+        "rules.js",
     ] {
         println!("cargo:rerun-if-changed=src/{name}");
         let data = if native {
@@ -38,11 +45,19 @@ fn cache_scripts() {
             let scope = &mut v8::ContextScope::new(scope, context);
             let js = std::fs::read_to_string(format!("src/{name}")).unwrap();
             let code = v8::String::new(scope, &js).unwrap();
+            // Only what is run at once is compiled: the rest is as a page asks
+            // for it, which few do, and would be read back for nothing. Most
+            // pages fetch something, which is what these two are for.
+            let options = if matches!(name, "web.js" | "platform.js") {
+                compiler::CompileOptions::EagerCompile
+            } else {
+                compiler::CompileOptions::NoCompileOptions
+            };
             let mut source = compiler::Source::new(code, None);
             let script = compiler::compile_unbound_script(
                 scope,
                 &mut source,
-                compiler::CompileOptions::EagerCompile,
+                options,
                 compiler::NoCacheReason::NoReason,
             )
             .unwrap();
@@ -100,6 +115,20 @@ fn main() {
             // An `Attr` stands for an attribute the element holds, so it is
             // a platform object although the IDL has it descend from `Node`.
             ("Attr", stint_codegen::Wrapper::Object),
+        ],
+        // `members.rs` has these do more on the elements of some tags.
+        kept: &[
+            ("HTMLElement", "value"),
+            ("HTMLElement", "checked"),
+            ("HTMLElement", "selected"),
+            ("HTMLElement", "max"),
+            ("HTMLElement", "min"),
+            ("HTMLElement", "method"),
+            ("HTMLElement", "width"),
+            ("HTMLElement", "height"),
+            ("HTMLElement", "focus"),
+            ("HTMLElement", "blur"),
+            ("HTMLElement", "click"),
         ],
     };
     let rust = stint_codegen::bindings(&sources, &config)

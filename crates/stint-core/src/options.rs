@@ -35,6 +35,9 @@ pub struct Options {
     pub scripts: bool,
     /// Automation settings applied before the first document script.
     pub init_scripts: Vec<String>,
+    /// Whether every frame's documents run them too, and not the page's
+    /// alone.
+    pub init_frames: bool,
     /// The viewport, as `(width, height)`, or [`DEFAULT_VIEWPORT`].
     pub viewport: Option<(u32, u32)>,
     pub trace_api: bool,
@@ -46,6 +49,10 @@ pub struct Options {
     /// waiting for what they do. Zero runs only what is due the moment the
     /// page has loaded.
     pub settle: Duration,
+    /// An expression to wait for once the page has loaded: its timers and
+    /// requests go on until it is true, the page has nothing left to do or
+    /// the budget is spent.
+    pub wait_for: Option<String>,
     /// Whether scripts may make dedicated workers. Without it, a page sees
     /// no `Worker` at all, as a browser without them.
     pub workers: bool,
@@ -59,6 +66,9 @@ pub struct Options {
     /// frame of its own on the page's isolate, under the same budget.
     /// Without it, an `iframe` shows nothing and fires no `load`.
     pub frames: bool,
+    /// The time zone the page is in, by its IANA name. The process's own
+    /// otherwise.
+    pub timezone: Option<String>,
     /// Which stylesheets are read for the page's text.
     pub stylesheets: Stylesheets,
 }
@@ -71,14 +81,17 @@ impl Default for Options {
             budget: Budget::default(),
             scripts: true,
             init_scripts: Vec::new(),
+            init_frames: false,
             viewport: None,
             trace_api: false,
             storage: None,
             timers: true,
             settle: Duration::ZERO,
+            wait_for: None,
             workers: true,
             service_workers: Some(Default::default()),
             frames: false,
+            timezone: None,
             stylesheets: Stylesheets::All,
         }
     }

@@ -7,6 +7,7 @@ fn emit(idl: &str) -> String {
         &[("test.widl", idl)],
         &Config {
             known: &[("Node", Wrapper::Node)],
+            kept: &[],
         },
     )
     .expect("binds")
@@ -17,6 +18,7 @@ fn refuses(idl: &str) -> String {
         &[("test.widl", idl)],
         &Config {
             known: &[("Node", Wrapper::Node)],
+            kept: &[],
         },
     )
     .unwrap_err()
@@ -157,7 +159,10 @@ fn where_an_interface_is_exposed_is_kept() {
              [Exposed=(DedicatedWorker,Worklet)] interface Deep {}\n\
              [Exposed=*] interface Every {};",
         )],
-        &Config { known: &[] },
+        &Config {
+            known: &[],
+            kept: &[],
+        },
     )
     .expect("binds");
     has(
@@ -186,6 +191,7 @@ fn a_static_takes_what_the_native_function_reads_itself() {
         )],
         &Config {
             known: &[("Blob", Wrapper::Kept)],
+            kept: &[],
         },
     )
     .expect("binds");
@@ -261,6 +267,7 @@ fn an_iterable_interface_has_arrays_methods() {
         )],
         &Config {
             known: &[("Node", Wrapper::Node)],
+            kept: &[],
         },
     )
     .expect("binds");
@@ -318,6 +325,7 @@ fn an_enumeration_is_one_of_its_values() {
                 ("Navigator", Wrapper::Kept),
                 ("Event", Wrapper::Event),
             ],
+            kept: &[],
         },
     )
     .expect("binds");
@@ -364,6 +372,7 @@ const EVENTS_IDL: &str = r#"interface EventTarget {
 fn events_and_event_targets_bind() {
     let config = Config {
         known: &[("EventTarget", Wrapper::Target), ("Event", Wrapper::Event)],
+        kept: &[],
     };
     let rust = bindings(&[("test.widl", EVENTS_IDL)], &config).expect("binds");
     has(
@@ -541,7 +550,10 @@ fn what_cannot_be_bound_says_why() {
 fn an_interface_with_nothing_behind_its_name_is_refused() {
     let error = bindings(
         &[("a.widl", "interface Thing : Mystery {};")],
-        &Config { known: &[] },
+        &Config {
+            known: &[],
+            kept: &[],
+        },
     )
     .unwrap_err();
     assert_eq!(
@@ -553,13 +565,22 @@ fn an_interface_with_nothing_behind_its_name_is_refused() {
             ("a.widl", "interface Thing : Other {}"),
             ("b.widl", "interface Other : Thing {}"),
         ],
-        &Config { known: &[] },
+        &Config {
+            known: &[],
+            kept: &[],
+        },
     )
     .unwrap_err();
     assert!(error.0.contains("is its own ancestor"), "{error}");
     // An interface with no parent is a platform object unless told otherwise.
-    let rust =
-        bindings(&[("a.widl", "interface Thing {};")], &Config { known: &[] }).expect("binds");
+    let rust = bindings(
+        &[("a.widl", "interface Thing {};")],
+        &Config {
+            known: &[],
+            kept: &[],
+        },
+    )
+    .expect("binds");
     assert!(
         rust.contains("pub const PARENT: Option<&str> = None;"),
         "{rust}"

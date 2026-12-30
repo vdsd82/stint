@@ -56,6 +56,10 @@
   delete globalThis.__stintLayout;
   const version = globalThis.__stintVersion;
   delete globalThis.__stintVersion;
+  const turn=globalThis.__stintTurn;
+  delete globalThis.__stintTurn;
+  // The paddings and margins the boxes were made with.
+  let around=new WeakMap();
   let computedStyles=new WeakMap();
   let sheets = new Map(), sizes = new Map();
   // Boxes and rules are kept until the document or the viewport changes.
@@ -96,6 +100,7 @@
     const now = `${version()} ${innerWidth} ${innerHeight} ${document.__stintCSSVersion} ${adopted}`;
     if (now !== state) {
       computedStyles=new WeakMap();
+      around=new WeakMap();
       boxes = compute(adopted);
       byElement = new Map(boxes.map(box => [box.el, box]));
       state = now;
@@ -204,6 +209,7 @@
       const size = Math.min(180,Math.max(1,px(s['font-size'],({h1:32,h2:24,h3:20})[tag]||inherit.size,inherit.size)));
       const [mt,mr,mb,ml]=edges(s,'margin',tag==='body'?8:/^(p|h[1-6])$/.test(tag)?10:0,width);
       const [pt,pr,pb,pl]=edges(s,'padding',control?5:0,width);
+      around.set(el,{padding:[pt,pr,pb,pl],margin:[mt,mr,mb,ml]});
       const sizing=s['box-sizing']==='border-box'||control;
       const color = s.color || (tag==='a'?'blue':inherit.color);
       const absolute = ['fixed','absolute'].includes(s.position);
@@ -211,16 +217,19 @@
       y = (absolute?0:y)+mt+px(s.top,0,innerHeight);
       const image = tag==='img' ? el.getAttribute('src') : null;
       const canvas=tag==='canvas';
-      const [iw,ih] = canvas ? [el.width,el.height] : sizes.get(image)||[0,0];
-      const height=s.height || (image && el.getAttribute('height')) || '';
-      const autoWidth=image||canvas ? (ih ? iw*px(height,ih,innerHeight)/ih : 0) : width-ml-mr;
-      const preferred=s.width || (image && el.getAttribute('width')) || '';
+      const framed=tag==='iframe';
+      const [iw,ih] = framed ? [300,150] : canvas ? [el.width,el.height] : sizes.get(image)||[0,0];
+      const height=s.height || ((image||framed) && el.getAttribute('height')) || '';
+      const autoWidth=framed ? 300 : image||canvas ? (ih ? iw*px(height,ih,innerHeight)/ih : 0) : width-ml-mr;
+      const preferred=s.width || ((image||framed) && el.getAttribute('width')) || '';
       const extra=sizing?0:pl+pr;
       const w=forced?.[2]??Math.max(0,px(s['min-width'],0,width)+extra,Math.min(px(s['max-width'],Infinity,width)+extra,
         px(preferred,control?Math.min(width,180):autoWidth-extra,width)+extra));
       if(s.margin?.endsWith(' auto')||s.margin==='auto'||(s['margin-left']==='auto'&&s['margin-right']==='auto'))x+=Math.max(0,(width-w)/2);
       const inside=Math.max(0,w-pl-pr);
-      const box = {el,image,x,y,w,h:0,size,color,bg:s['background-color']||s.background||(control?'#e5e7eb':''),lines:[]};
+      const box = {el,image,x,y,w,h:0,fixed:s.position==='fixed'||!!inherit.fixed,
+        scrolls:/auto|scroll|hidden|clip/.test(`${s.overflow} ${s['overflow-y']}`),
+        clipped:!!(inherit.clipped||inherit.scrolls),size,color,bg:s['background-color']||s.background||(control?'#e5e7eb':''),lines:[]};
       boxes.push(box);
       let cursor=y+pt;
       const text = t => {
@@ -234,7 +243,7 @@
         }
         if(line){box.lines.push([x+pl,cursor,line]);cursor+=size*1.3;}
       };
-      if(canvas) { /* The bitmap replaces fallback content. */ }
+      if(canvas||framed) { /* What it shows replaces fallback content. */ }
       else if(control && tag!=='button') text(el.value??el.getAttribute('value')??el.getAttribute('placeholder')??'');
       else {
         const flex=s.display==='flex' && s['flex-direction']!=='column';
@@ -285,7 +294,7 @@
         }
       }
       const vertical=sizing?0:pt+pb;
-      const natural=(image||canvas)&&iw?ih*w/iw:Math.max(cursor-y+pb,control?30:tag==='br'?size:0);
+      const natural=framed?ih:(image||canvas)&&iw?ih*w/iw:Math.max(cursor-y+pb,control?30:tag==='br'?size:0);
       box.h=forced?.[3]??Math.max(0,px(s['min-height'],0,innerHeight)+vertical,Math.min(px(s['max-height'],Infinity,innerHeight)+vertical,px(height,natural-vertical,innerHeight)+vertical));
       return absolute?0:box.h+mt+mb;
     }
@@ -297,14 +306,116 @@
   // measured, which stand in for the estimates while a picture is prepared.
   const told=new Map();
   let measured=null;
+  // How far the window is scrolled, and the elements that scroll within.
+  let left=0, top=0;
+  const inner=new Map();
+  // How far scrolling has moved a box from where the page has it.
+  const moved=(el,box)=>{
+    let x=box?.fixed?0:left, y=box?.fixed?0:top;
+    if(inner.size) for(let at=el.parentElement; at; at=at.parentElement) {
+      const by=inner.get(at);
+      if(by) { x+=by[0]; y+=by[1]; }
+    }
+    return [x,y];
+  };
   const rect=el=>{
-    const real=measured?.get(el);
-    if(real) return new DOMRect(...real);
+    layout();
+    const box=byElement.get(el), real=measured?.get(el), [dx,dy]=moved(el,box);
+    if(real) return new DOMRect(real[0]-dx,real[1]-dy,real[2],real[3]);
+    if(!measured) told.set(el,box?[box.w,box.h]:[0,0]);
+    return box?new DOMRect(box.x-dx,box.y-dy,box.w,box.h):new DOMRect(0,0,0,0);
+  };
+  // All there is of the page from its top, whatever part is in view.
+  let tall=0, tallOf;
+  const height=()=>{
+    layout();
+    if(tallOf!==boxes) {
+      tallOf=boxes;
+      tall=0;
+      for(const box of boxes) if(!box.fixed&&!box.clipped) tall=Math.max(tall,box.y+box.h+(box.el===document.body?8:0));
+    }
+    return Math.max(innerHeight,Math.ceil(tall));
+  };
+  const isRoot=el=>el===document.documentElement||el===document.body;
+  const within=el=>{
+    if(isRoot(el)) return height();
+    layout();
+    const own=byElement.get(el);
+    if(!own) return 0;
+    let end=own.y+own.h;
+    for(const child of el.querySelectorAll('*')) {
+      const box=byElement.get(child);
+      if(box) end=Math.max(end,box.y+box.h);
+    }
+    return Math.round(end-own.y);
+  };
+  const scrolls=el=>{
     layout();
     const box=byElement.get(el);
-    if(!measured) told.set(el,box?[box.w,box.h]:[0,0]);
-    return box?new DOMRect(box.x,box.y,box.w,box.h):new DOMRect(0,0,0,0);
+    return !!box?.scrolls&&within(el)>Math.round(box.h);
   };
+  const waiting=new Set();
+  // Scroll the window, for the root, or an element. Its events come later,
+  // as in a browser.
+  function scroll(el,x,y) {
+    const root=el===document.documentElement;
+    if(!root&&!scrolls(el)) return;
+    const [wasX,wasY]=root?[left,top]:inner.get(el)??[0,0];
+    const most=root?height()-innerHeight:within(el)-Math.round(byElement.get(el).h);
+    const number=(n,was)=>{ n=Number(n); return n===undefined||Number.isNaN(n)?was:n; };
+    const nextY=Math.max(0,Math.min(number(y,wasY),most)), nextX=root?0:Math.max(0,number(x,wasX));
+    if(nextX===wasX&&nextY===wasY) return;
+    if(root) [left,top]=[nextX,nextY];
+    else if(nextX||nextY) inner.set(el,[nextX,nextY]);
+    else inner.delete(el);
+    const target=root?document:el;
+    if(waiting.has(target)) return;
+    waiting.add(target);
+    requestAnimationFrame(()=>{
+      waiting.delete(target);
+      target.dispatchEvent(new Event('scroll',{bubbles:root}));
+      target.dispatchEvent(new Event('scrollend',{bubbles:root}));
+    });
+  }
+  const placed=(args,by=[0,0])=>{
+    const at=typeof args[0]==='object'&&args[0]!==null?[args[0].left,args[0].top]:args;
+    return [0,1].map(i=>at[i]===undefined?undefined:Number(at[i])+by[i]);
+  };
+  const root=()=>document.documentElement;
+  for(const name of ['scroll','scrollTo']) {
+    define(globalThis,name,(...args)=>scroll(root(),...placed(args)));
+    define(Element.prototype,name,function(...args){scroll(this,...placed(args))});
+  }
+  define(globalThis,'scrollBy',(...args)=>scroll(root(),...placed(args,[left,top])));
+  define(Element.prototype,'scrollBy',function(...args){scroll(this,...placed(args,[this.scrollLeft,this.scrollTop]))});
+  for(const name of ['scrollX','pageXOffset']) Object.defineProperty(globalThis,name,{configurable:true,get:()=>left});
+  for(const name of ['scrollY','pageYOffset']) Object.defineProperty(globalThis,name,{configurable:true,get:()=>top});
+  for(const [i,name] of ['scrollLeft','scrollTop'].entries())
+    Object.defineProperty(Element.prototype,name,{configurable:true,enumerable:true,
+      get(){return this===root()?[left,top][i]:inner.get(this)?.[i]??0},
+      set(n){n=Number(n)||0;i?scroll(this,undefined,n):scroll(this,n,undefined)}});
+  Object.defineProperty(Element.prototype,'scrollHeight',{configurable:true,enumerable:true,get(){return within(this)}});
+  Object.defineProperty(Element.prototype,'scrollWidth',{configurable:true,enumerable:true,get(){return this.clientWidth}});
+  // Bring an element into view: what scrolls around it first.
+  function show(el,block) {
+    const place=(box,from,to)=>{
+      const over=box.y-from, under=box.y+box.height-to;
+      if(block==='nearest'||block==='needed') {
+        if(over>=0&&under<=0) return 0;
+        return block==='needed'?over-(to-from-box.height)/2:over<0?over:Math.min(over,under);
+      }
+      return block==='end'?under:block==='center'?(over+under)/2:over;
+    };
+    for(let at=el.parentElement; at&&!isRoot(at); at=at.parentElement) if(scrolls(at)) {
+      const around=rect(at);
+      scroll(at,undefined,at.scrollTop+place(rect(el),around.y,around.y+around.height));
+    }
+    if(byElement.get(el)&&!byElement.get(el).fixed) scroll(root(),undefined,top+place(rect(el),0,innerHeight));
+  }
+  define(Element.prototype,'scrollIntoView',function scrollIntoView(how){
+    show(this,how===false?'end':typeof how==='object'&&how?.block||'start');
+  });
+  define(Element.prototype,'scrollIntoViewIfNeeded',function scrollIntoViewIfNeeded(){show(this,'needed')});
   define(globalThis,'__stintTold',()=>told.size>0);
   // Take the measured boxes and tell the page to fit itself to them, if it
   // was told anything else. Without boxes, go back to the estimates.
@@ -323,8 +434,13 @@
     dispatchEvent(new Event('resize'));
     return true;
   });
-  const hit=(x,y)=>layout().toReversed().filter(b=>x>=b.x && y>=b.y && x<b.x+b.w && y<b.y+b.h).map(b=>b.el);
+  const hit=(x,y)=>layout().toReversed().filter(b=>{
+    const [dx,dy]=moved(b.el,b), bx=b.x-dx, by=b.y-dy;
+    return x>=bx && y>=by && x<bx+b.w && y<by+b.h;
+  }).map(b=>b.el);
   const calls=[], bindings=new Map();
+  // Pages to open beside this one, and files its scripts made to save.
+  const opened=[], made=[];
   define(globalThis,'__stintBind',(name,add)=>{
     if(!add){
       if(bindings.has(name) && globalThis[name]===bindings.get(name)) delete globalThis[name];
@@ -341,7 +457,8 @@
     define(globalThis,name,binding);
     bindings.set(name,binding);
   });
-  define(globalThis,'__stintDrain',()=>calls.splice(0));
+  // With an entry that calls nothing, when there is something to see to.
+  define(globalThis,'__stintDrain',()=>[...calls.splice(0),...opened.length||made.length?[[]]:[]]);
   if (!globalThis.SVGElement) define(globalThis,"SVGElement",class SVGElement extends Element {});
   if (!globalThis.ShadowRoot) define(globalThis,"ShadowRoot",class ShadowRoot extends DocumentFragment {});
   if (!Element.prototype.checkVisibility) define(Element.prototype,"checkVisibility",function(){return rect(this).height>0});
@@ -364,26 +481,34 @@
     layout();
     const resolved=computedStyles.get(el);
     if(!resolved) return defaults;
-    const {s,vars,important}=resolved, box=byElement.get(el);
+    const {s,vars}=resolved, box=byElement.get(el);
     const camel=key=>key.replace(/-([a-z])/g,(_,ch)=>ch.toUpperCase());
-    const result=Object.assign(Object.create(null),defaults);
-    for(const [key,value] of Object.entries(s)) {
-      if(!key.startsWith('--')) result[camel(key)]=value;
-    }
+    // What the realm says, with the sizes there are here. Only the tab has
+    // the stylesheets that were fetched, so with those its styles count.
+    const known=Object.create(null);
+    if(sheets.size) for(const [key,value] of Object.entries(s)) if(!key.startsWith('--')) known[camel(key)]=value;
     if(box) {
-      result.width=box.w+'px';
-      result.height=box.h+'px';
-      result.fontSize=box.size+'px';
-      if(!s.color && box.color!=='black') result.color=box.color;
+      known.width=box.w+'px';
+      known.height=box.h+'px';
+      known.fontSize=box.size+'px';
+      for(const [name,sides] of Object.entries(around.get(el)))
+        ['Top','Right','Bottom','Left'].forEach((side,i)=>{known[name+side]=sides[i]+'px'});
+      for(const side of ['Top','Right','Bottom','Left']) known[`border${side}Width`]=defaults[`border${side}Width`]||'0px';
+      if(sheets.size && !s.color && box.color!=='black') known.color=box.color;
     }
-    result.getPropertyValue=name=>{
+    known.getPropertyValue=name=>{
       const key=String(name);
-      if(key.startsWith('--')) return vars[key]??'';
-      const value=result[camel(key.toLowerCase())];
-      return typeof value==='string'?value:'';
+      if(key.startsWith('--') && sheets.size) return vars[key]??'';
+      return known[camel(key.toLowerCase())]??defaults.getPropertyValue(key);
     };
-    result.getPropertyPriority=name=>Object.hasOwn(important,name)?'important':'';
-    return result;
+    return new Proxy(defaults,{get(target,key){
+      if(typeof key==='string') {
+        const value=known[key]??known[camel(key)];
+        if(value!==undefined) return value;
+      }
+      const value=target[key];
+      return typeof value==='function'?value.bind(target):value;
+    }});
   });
   define(Element.prototype,'getBoundingClientRect',function(){return rect(this)});
   define(Element.prototype,'getClientRects',function(){return [rect(this)]});
@@ -446,7 +571,11 @@
     for(const [k,v] of Object.entries(props)) Object.defineProperty(ev,k,{value:v});
     return el.dispatchEvent(ev);
   }
+  // When it last got the focus, by which the frame that has it is told.
+  let focused=0;
+  define(globalThis,'__stintFocused',()=>focused);
   define(HTMLElement.prototype,'focus',function(){
+    focused=turn();
     if(active===this)return;
     if(active)emit(active,'blur');
     active=this;emit(this,'focus');
@@ -456,6 +585,56 @@
   // is left to send waits here for the tab, which opens the answer.
   let submitted=null;
   define(globalThis,'__stintSubmitted',()=>{const form=submitted; submitted=null; return form});
+  define(globalThis,'__stintOpened',()=>[opened.splice(0),made.splice(0)]);
+  // Each goes by a number, under which its page may be another later.
+  let window=Math.floor(Math.random()*2**40);
+  const beside=(address,number=++window)=>{
+    let url;
+    try { url=new URL(address,document.baseURI||document.URL); } catch { throw new DOMException('Invalid URL','SyntaxError'); }
+    if((/^https?:$/.test(url.protocol)&&!url.username&&!url.password||url.href==='about:blank')&&opened.length<20) opened.push([number,url.href]);
+  };
+  // Where a target is, if it is not a window of its own: here, in a frame
+  // over this one, or in one that goes by the name.
+  const placeOf=target=>{
+    const name=String(target??'');
+    if(!name||/^_self$/i.test(name)) return {};
+    if(/^_(top|parent)$/i.test(name)) return globalThis===globalThis.top?{}:{up:name.slice(1).toLowerCase()};
+    for(const el of document.querySelectorAll('iframe[name]')) if(el.getAttribute('name')===name&&el.contentWindow) return {into:name};
+    return null;
+  };
+  // A window whose page is a tab of its own, out of this one's reach.
+  define(globalThis,'open',function open(address='',target='_blank'){
+    let url=address===''?'about:blank':String(address);
+    const where=placeOf(target);
+    if(where) { if(address!=='') { if(where.up||where.into) submitted={url:new URL(url,document.baseURI||document.URL).href,link:true,...where}; else location.href=url; } return globalThis; }
+    const number=++window, go=to=>beside(url=String(to),number);
+    go(url);
+    let closed=false;
+    const place={toString:()=>url,assign:go,replace:go,reload(){},get href(){return url},set href(to){go(to)}};
+    const nothing=()=>{};
+    return {
+      get closed(){return closed}, close(){closed=true}, focus:nothing, blur:nothing, postMessage:nothing,
+      moveTo:nothing, resizeTo:nothing, addEventListener:nothing, removeEventListener:nothing, opener:globalThis,
+      name:String(target), document:document.implementation.createHTMLDocument(''),
+      get location(){return place}, set location(to){go(to)},
+    };
+  });
+  // Save what a link leads to. Only the page can read what its scripts made.
+  function save(link,url) {
+    const name=link.getAttribute('download')||'';
+    if(/^https?:$/.test(url.protocol)) { submitted={url:url.href,link:true,save:name}; return; }
+    if(!/^(blob|data):$/.test(url.protocol)) return;
+    fetch(url.href).then(async answer=>{
+      const file=new File([await answer.blob()],name,{type:answer.headers.get('content-type')||''});
+      if(made.length<20) made.push({name,mime:file.type,...(await contents(file))});
+    }).catch(error=>console.error(`The file was not saved: ${error}`));
+  }
+  const contents=async file=>{
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    let text='';
+    for(let at=0; at<bytes.length; at+=32768) text+=String.fromCharCode(...bytes.subarray(at,at+32768));
+    return {base64:btoa(text)};
+  };
   const formOf=el=>{
     const id=el.getAttribute('form');
     const form=id===null?el.closest('form'):document.getElementById(id);
@@ -506,16 +685,16 @@
     const method=ask('method').toLowerCase();
     if(method==='dialog') { form.closest('dialog')?.close(submitter?.getAttribute('value')??undefined); return; }
     const url=new URL(ask('action')||document.URL,document.baseURI||document.URL);
-    const list=entries(form,submitter);
+    const list=entries(form,submitter), where=placeOf(ask('target'));
     const encoded=()=>new URLSearchParams(list.map(([k,v])=>[k,v instanceof File?v.name:v])).toString();
     if(method!=='post') {
       url.search=encoded();
-      submitted={url:url.href};
+      submitted={url:url.href,...where};
     } else if(ask('enctype').toLowerCase()==='multipart/form-data') {
       const data=new FormData();
       for (const [name,value] of list) data.append(name,value);
-      submitted={url:url.href,...data.__stintMultipart()};
-    } else submitted={url:url.href,mime:'application/x-www-form-urlencoded',body:encoded()};
+      submitted={url:url.href,...where,...data.__stintMultipart()};
+    } else submitted={url:url.href,...where,mime:'application/x-www-form-urlencoded',body:encoded()};
   }
   function request(form,submitter) {
     if(!form.isConnected) return;
@@ -560,18 +739,27 @@
     }
     const link=el.closest('a[href],area[href]');
     if(link) {
-      if(!link.isConnected || link.hasAttribute('download') || props.button || props.metaKey || props.ctrlKey || props.shiftKey || props.altKey) return;
+      if(props.button || props.altKey) return;
       const target=link.getAttribute('target') ?? document.querySelector('base[target]')?.getAttribute('target');
-      if(target && target.toLowerCase()!=='_self') return;
       let url;
       try { url=new URL(link.getAttribute('href'), document.baseURI||document.URL); } catch { return; }
+      // One a script made to click on need not be in the document.
+      if(link.hasAttribute('download')) return save(link,url);
+      const where=placeOf(target);
+      if(!where || props.metaKey || props.ctrlKey || props.shiftKey) return beside(url.href);
+      if(!link.isConnected) return;
       if(!/^https?:$/.test(url.protocol)||url.username||url.password) return;
-      if(url.href.includes('#') && url.href.split('#')[0]===document.URL.split('#')[0]) {
+      if(where.up||where.into) submitted={url:url.href,link:true,...where};
+      else if(url.href.includes('#') && url.href.split('#')[0]===document.URL.split('#')[0]) {
         const oldURL=document.URL;
         if(oldURL!==url.href) {
           history.pushState(null,'',url.href);
           dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:url.href}));
         }
+        let name=url.hash.slice(1);
+        try { name=decodeURIComponent(name); } catch {}
+        if(!name||name==='top') scroll(root(),0,0);
+        else document.getElementById(name)?.scrollIntoView();
       } else submitted={url:url.href,link:true};
       return;
     }
@@ -625,7 +813,15 @@
     if(p.type?.startsWith('mouse')){
       const el=document.elementFromPoint(p.x,p.y);
       if(!el)return;
-      const props={clientX:p.x,clientY:p.y,button:0};
+      const mods=p.modifiers||0;
+      const props={clientX:p.x,clientY:p.y,button:0,altKey:!!(mods&1),ctrlKey:!!(mods&2),metaKey:!!(mods&4),shiftKey:!!(mods&8)};
+      if(p.type==='mouseWheel'){
+        if(!emit(el,'wheel',{...props,deltaX:p.deltaX??0,deltaY:p.deltaY??0,deltaMode:0})) return;
+        let at=el;
+        while(at&&!isRoot(at)&&!scrolls(at)) at=at.parentElement;
+        (at&&!isRoot(at)?at:globalThis).scrollBy(p.deltaX??0,p.deltaY??0);
+        return;
+      }
       if(p.type==='mousePressed'){pressed=el; if(emit(el,'mousedown',props)) el.focus?.();}
       else if(p.type==='mouseReleased'){
         emit(el,'mouseup',props);

@@ -441,7 +441,7 @@ fn constructors_and_constants_are_published() {
         page.string(
             "JSON.stringify([Object.getOwnPropertyNames(document.createElement('div')), Object.keys(document.body), 'nodeType' in Node.prototype, Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').enumerable, Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').configurable, Object.keys(Node.prototype).length])"
         ),
-        "[[],[],true,false,true,0]"
+        "[[],[],true,true,true,47]"
     );
     // Read on the prototype itself, where there is no wrapper to answer
     // for, the accessor is refused, as a browser refuses it.
@@ -1251,8 +1251,8 @@ fn object_helpers_convert_and_report() {
         "function,function,function,function,function,function"
     );
     assert_eq!(
-        page.string("String(window.getComputedStyle(document.body).length)"),
-        "0"
+        page.string("const s = getComputedStyle(document.body); [s.display, s.color, s.length > 100].join('|')"),
+        "block|rgb(0, 0, 0)|true"
     );
     assert_eq!(page.string("window.origin"), "http://example.test");
     assert_eq!(

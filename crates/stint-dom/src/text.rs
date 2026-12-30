@@ -71,22 +71,23 @@ const HIDDEN: &[&str] = &[
 /// Elements that keep their whitespace, as `white-space: pre` does.
 const PREFORMATTED: &[&str] = &["listing", "plaintext", "pre"];
 
-/// The text below `root`, or of the whole document, one line per block.
+/// The text below `root`, or of the whole document, one line per block and
+/// a blank one around each paragraph.
 ///
 /// Of the page's styles it reads the inline ones alone, which keeps it cheap
 /// enough for `innerText`. [`to_visible_text`] goes by all of them.
 pub fn to_text(document: &Document, root: Option<NodeKey>) -> String {
     let root = root.unwrap_or_else(|| document.document_node());
-    lines(document, root, &Styles::default())
+    lines(document, root, &Styles::default(), true)
 }
 
 /// The text a visitor sees of the document, one line per block: what
 /// [`to_text`] gives, without what these styles hide.
 pub fn to_visible_text(document: &Document, styles: &Styles) -> String {
-    lines(document, document.document_node(), styles)
+    lines(document, document.document_node(), styles, false)
 }
 
-fn lines(document: &Document, root: NodeKey, styles: &Styles) -> String {
+fn lines(document: &Document, root: NodeKey, styles: &Styles, spread: bool) -> String {
     // `visibility` is inherited from what is above the root as well.
     let above = std::iter::successors(document.parent(root), |key| document.parent(*key))
         .find_map(|key| styles.shown(document, key).visible);
@@ -94,6 +95,8 @@ fn lines(document: &Document, root: NodeKey, styles: &Styles) -> String {
         lines: Vec::new(),
         line: String::new(),
         space: false,
+        spread,
+        blank: false,
         styles,
         visible: vec![above.unwrap_or(true)],
     };
@@ -113,6 +116,11 @@ struct Lines<'a> {
     line: String,
     /// A space is due before the next character, unless the line ends first.
     space: bool,
+    /// Whether a paragraph has a blank line around it, as `innerText` puts
+    /// for its margins.
+    spread: bool,
+    /// A blank line is due before the next line.
+    blank: bool,
     styles: &'a Styles,
     /// Whether each element still open shows its text, innermost last,
     /// after what the root inherits.
@@ -173,6 +181,7 @@ impl Lines<'_> {
         let name = document.local_name(key).map_or("", |name| &**name);
         if BLOCKS.contains(&name) {
             self.end_line();
+            self.blank |= self.spread && name == "p";
         } else if CELLS.contains(&name) && !self.line.is_empty() {
             self.line.push('\t');
         }
@@ -204,7 +213,7 @@ impl Lines<'_> {
                     let text = text.strip_prefix('\n').unwrap_or(&text);
                     let text = text.strip_suffix('\n').unwrap_or(text);
                     if !text.is_empty() {
-                        self.lines.push(text.to_owned());
+                        self.push(text.to_owned());
                     }
                     return false;
                 }
@@ -214,6 +223,7 @@ impl Lines<'_> {
                 }
                 if BLOCKS.contains(&name) {
                     self.end_line();
+                    self.blank |= self.spread && name == "p";
                 }
                 // A hidden element still takes its place in the layout, so
                 // its blocks keep their lines; only its text is left out.
@@ -246,9 +256,17 @@ impl Lines<'_> {
         self.space = false;
         let line = self.line.trim_end().to_owned();
         if !line.is_empty() {
-            self.lines.push(line);
+            self.push(line);
         }
         self.line.clear();
+    }
+
+    /// Take a line, after the blank one that is due.
+    fn push(&mut self, line: String) {
+        if std::mem::take(&mut self.blank) && !self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.lines.push(line);
     }
 }
 

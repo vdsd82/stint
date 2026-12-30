@@ -1,6 +1,6 @@
 // Platform classes many applications need and simple pages do not. Compiled
 // the first time a page reads one of these names. See `lazy` in web.js.
-((retarget, engine) => {
+((retarget, shared, engine) => {
   'use strict';
   const bytesOf = data => {
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -357,6 +357,9 @@
     AnimationEvent: [Event, {animationName: '', elapsedTime: 0, pseudoElement: ''}],
     TransitionEvent: [Event, {propertyName: '', elapsedTime: 0, pseudoElement: ''}],
     ClipboardEvent: [Event, {clipboardData: null}],
+    ToggleEvent: [Event, {oldState: '', newState: '', source: null}],
+    FormDataEvent: [Event, {formData: null}],
+    MediaQueryListEvent: [Event, {media: '', matches: false}],
   };
   // Those of a window's user interface descend from its `UIEvent` and
   // `MouseEvent`, which a worker's global scope does not have.
@@ -369,8 +372,13 @@
     WheelEvent: [MouseEvent, {deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0}],
     DragEvent: [MouseEvent, {dataTransfer: null}],
   });
-  const eventClasses = Object.fromEntries(Object.entries(events)
-    .map(([name, [base, fields]]) => [name, eventClass(name, base, fields)]));
+  // Each is made the first time it is used: a page uses few of them.
+  const later = (target, name, make) => {
+    let made;
+    Object.defineProperty(target, name, {enumerable: true, get: () => made ??= make()});
+  };
+  const eventClasses = {};
+  for (const name in events) later(eventClasses, name, () => eventClass(name, ...events[name]));
 
   // Targets a script makes are plain objects. The shared methods learn
   // about them when the first one is made, and nodes keep the native ones.
@@ -716,11 +724,22 @@
       };
     }
   }
+  const building = new WeakSet();
   class FormData {
     #entries = [];
     constructor(form, submitter) {
-      if (form) for (const el of form.elements) {
+      if (!form) return;
+      if (building.has(form)) throw new DOMException('The form is constructing its entry list', 'InvalidStateError');
+      building.add(form);
+      for (const el of form.elements) {
         const name = el.getAttribute('name');
+        const own = shared.associated.get(el);
+        if (own) {
+          // What a custom element gave for itself.
+          if (own.value instanceof FormData) for (const [key, value] of own.value) this.append(key, value);
+          else if (name && own.value != null && !el.hasAttribute('disabled')) this.append(name, own.value);
+          continue;
+        }
         if (!name || el.disabled || el.closest('fieldset[disabled]') || el.closest('datalist')) continue;
         if (el === submitter) this.append(name, el.value);
         else if (el.localName === 'select') {
@@ -732,6 +751,8 @@
           if (el.checked) this.append(name, el.getAttribute('value') ?? 'on');
         } else if (/^(input|textarea)$/.test(el.localName) && !/^(submit|button|reset|image)$/.test(el.type)) this.append(name, el.value);
       }
+      try { form.dispatchEvent(new eventClasses.FormDataEvent('formdata', {bubbles: true, formData: this})); }
+      finally { building.delete(form); }
     }
     append(name, value, filename) {
       if (value instanceof Blob) {
@@ -781,6 +802,14 @@
     return [blobBytes(new Blob(parts)), 'multipart/form-data; boundary=' + line];
   }
 
+  class BeforeUnloadEvent extends Event {
+    returnValue = '';
+    constructor() { super('beforeunload', {cancelable: true}); }
+  }
+  // How a stream counts what waits in it.
+  class CountQueuingStrategy { constructor({highWaterMark}) { this.highWaterMark = highWaterMark; } size() { return 1; } }
+  class ByteLengthQueuingStrategy { constructor({highWaterMark}) { this.highWaterMark = highWaterMark; } size(chunk) { return chunk.byteLength; } }
+
   // Reports each target once, with the size the layout has then.
   class ResizeObserver {
     #targets = new Set();
@@ -815,7 +844,6 @@
     if (height !== undefined) image.setAttribute('height', height);
     return image;
   }
-  if (typeof HTMLElement !== 'undefined') Image.prototype = HTMLImageElement.prototype;
   function Option(text = '', value, selected = false) {
     const option = document.createElement('option');
     option.textContent = text;
@@ -823,11 +851,14 @@
     if (selected) option.setAttribute('selected', '');
     return option;
   }
-  if (typeof HTMLElement !== 'undefined') Option.prototype = HTMLOptionElement.prototype;
 
-  return {
+  const all = {
     bodyOf, blobOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
-    AbortController, AbortSignal, MessageChannel, MessagePort, BroadcastChannel, structuredClone, reportError,
-    Blob, File, FileReader, FileList, DataTransfer, FormData, ResizeObserver, WebSocket, Worker, Image, Option, ...eventClasses,
+    AbortController, AbortSignal, MessageChannel, MessagePort, BroadcastChannel, structuredClone, reportError, CountQueuingStrategy, ByteLengthQueuingStrategy, BeforeUnloadEvent,
+    Blob, File, FileReader, FileList, DataTransfer, FormData, ResizeObserver, WebSocket, Worker,
   };
+  for (const name in events) later(all, name, () => eventClasses[name]);
+  for (const [make, base] of [[Image, 'HTMLImageElement'], [Option, 'HTMLOptionElement']])
+    later(all, make.name, () => { make.prototype = globalThis[base].prototype; return make; });
+  return all;
 })

@@ -323,6 +323,152 @@ fn a_runaway_script_is_cut_off_and_reported() {
 }
 
 #[test]
+fn waits_for_what_a_page_adds_and_says_when_it_never_comes() {
+    let (_pages, server) = changing();
+    let url = server.url("/timed");
+    for wait in [
+        ["--wait-selector", "body[data-done]"],
+        ["--wait-script", "document.body.dataset.done === 'yes'"],
+    ] {
+        let output = stint(&["fetch", "--dump", "html", wait[0], wait[1], &url]);
+        assert_eq!(code(&output), 0, "{}", err(&output));
+        assert!(text(&output).contains("data-done"), "{}", text(&output));
+    }
+    let output = stint(&["fetch", "--wait-selector", "#never", &url]);
+    assert_eq!(code(&output), 1);
+    assert!(err(&output).contains("waited in vain"), "{}", err(&output));
+}
+
+#[test]
+fn a_selector_narrows_what_is_printed() {
+    let (_pages, server) = changing();
+    let url = server.url("/page");
+    let output = stint(&["fetch", "--selector", "p", &url]);
+    assert_eq!(text(&output), "kept\ninserted\n", "{}", err(&output));
+    let output = stint(&["fetch", "--selector", "h1", "--dump", "html", &url]);
+    assert_eq!(text(&output), "<h1 id=\"title\">After</h1>\n");
+    assert_eq!(code(&stint(&["fetch", "--selector", "#none", &url])), 1);
+    assert_eq!(code(&stint(&["fetch", "--selector", "<<", &url])), 2);
+}
+
+#[test]
+fn selected_text_keeps_words_apart_and_the_lines_of_code() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/",
+        Route::html(
+            "<main><p>a<b>b</b></p><p>c<br>d</p><ul><li>e<li>f</ul></main><pre>x\ty\n  z\n</pre>",
+        ),
+    )]);
+    let read = |css: &str| text(&stint(&["fetch", "--selector", css, &server.url("/")]));
+    assert_eq!(read("main"), "ab c d e f\n");
+    assert_eq!(read("pre"), "x\ty\n  z\n");
+}
+
+#[test]
+fn injected_scripts_run_before_the_page() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/",
+        Route::html("<body><script>console.log(window.first, window.second)</script>"),
+    )]);
+    let kept = tempfile::tempdir().unwrap();
+    let file = kept.path().join("first.js");
+    std::fs::write(&file, "window.first = 1").unwrap();
+    let output = stint(&[
+        "fetch",
+        "--dump",
+        "none",
+        "--console",
+        "--inject-script-file",
+        file.to_str().unwrap(),
+        "--inject-script",
+        "window.second = first + 1",
+        &server.url("/"),
+    ]);
+    assert_eq!(err(&output), "[log] 1 2\n");
+}
+
+#[test]
+fn cookies_are_kept_from_one_run_to_the_next() {
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/set",
+            Route::html("<body><script>document.cookie = 'seen=1; Max-Age=600'</script>"),
+        ),
+        (ECHO, Route::EchoHeaders),
+    ]);
+    let kept = tempfile::tempdir().unwrap();
+    let jar = kept.path().join("jar.json");
+    let jar = jar.to_str().unwrap();
+    let output = stint(&["fetch", "--cookie-jar", jar, &server.url("/set")]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(jar).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let output = stint(&["fetch", "--cookie", jar, &server.url(ECHO)]);
+    assert!(
+        text(&output).contains("cookie:seen=1\n"),
+        "{}",
+        text(&output)
+    );
+    let output = stint(&["fetch", "--cookie", "/no/such/file", &server.url(ECHO)]);
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn blocked_addresses_are_not_asked_for() {
+    let (_pages, server) = changing();
+    let url = server.url("/page");
+    let output = stint(&["fetch", "--block-urls", "*/late.js", &url]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert_eq!(text(&output), "After\nkept\n");
+    let output = stint(&["fetch", "--block-urls", "*/page", &url]);
+    assert_eq!(code(&output), 1);
+    assert!(err(&output).contains("blocked"), "{}", err(&output));
+}
+
+#[test]
+fn an_http_error_can_fail_the_command() {
+    let (_pages, server) = changing();
+    let missing = format!("{}/missing", server.base());
+    assert_eq!(code(&stint(&["fetch", &missing])), 0);
+    let flag = "--fail-on-http-error";
+    assert_eq!(code(&stint(&["fetch", flag, &missing])), 22);
+    assert_eq!(code(&stint(&["fetch", flag, &server.url("/page")])), 0);
+}
+
+#[test]
+fn dumps_markdown_and_data() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/",
+        Route::html(
+            "<title>T</title><meta name=description content=D><h1>Head</h1>\
+             <p>one <b>two</b> <a href=/x>x</a></p><ul><li>a<ul><li>b</ul></ul>\
+             <table><tr><th>c<th>d<tr><td>1<td>2</table>",
+        ),
+    )]);
+    let url = server.url("/");
+    let read = |dump: &str| text(&stint(&["fetch", "--dump", dump, &url]));
+    assert_eq!(
+        read("markdown"),
+        format!(
+            "# Head\n\none **two** [x]({}/x)\n\n- a\n  - b\n\n| c | d |\n| --- | --- |\n| 1 | 2 |\n",
+            server.base()
+        )
+    );
+    let data = |dump: &str| -> Value { serde_json::from_str(&read(dump)).expect("JSON") };
+    assert_eq!(data("structured")["meta"]["description"], "D");
+    assert_eq!(data("links")[0]["text"], "x");
+    assert_eq!(data("tables")[0][1][1], "2");
+}
+
+#[test]
 fn bad_arguments_are_refused() {
     let output = stint(&[]);
     assert_eq!(code(&output), 2);
@@ -336,7 +482,7 @@ fn bad_arguments_are_refused() {
         err(&output)
     );
 
-    let output = stint(&["fetch", "--dump", "markdown", "http://127.0.0.1:1/"]);
+    let output = stint(&["fetch", "--dump", "postscript", "http://127.0.0.1:1/"]);
     assert_eq!(code(&output), 2);
 }
 

@@ -4,7 +4,7 @@
 // prototype, with what the native side has under those names.
 ((proto, helpers) => {
   'use strict';
-  const {define, is, over, isElement, emit, property, method, attribute, flag, count, URL} = helpers;
+  const {define, is, over, isElement, emit, property, method, attribute, flag, count, URL, contexts} = helpers;
 
   const isForm = is('form'), isInput = is('input'), isText = is('input textarea'), isSelect = is('select');
   const isControl = is('button fieldset input object output select textarea');
@@ -15,6 +15,54 @@
     && (el.hasAttribute('disabled') || !!el.parentElement?.closest('fieldset[disabled]'));
   const group = el => [...el.getRootNode().querySelectorAll('input[type=radio]')]
     .filter(other => other.getAttribute('name') === el.getAttribute('name') && other.form === el.form);
+
+  // ---- Fields and forms ----
+  const named = (el, name) => el.id === name || el.getAttribute('name') === name;
+  // The fields that share a name, which radio buttons answer as one.
+  const sharing = fields => Object.defineProperties(fields, {
+    item: {value: i => fields[i] ?? null},
+    value: {
+      get: () => fields.find(el => el.type === 'radio' && el.checked)?.value ?? '',
+      set(value) { const el = fields.find(el => el.type === 'radio' && el.value === String(value)); if (el) el.checked = true; },
+    },
+    [Symbol.toStringTag]: {value: 'RadioNodeList'},
+  });
+  const formOf = el => {
+    const id = el.getAttribute('form');
+    const form = id === null ? el.parentElement?.closest('form') : document.getElementById(id);
+    return form && isForm(form) ? form : null;
+  };
+  property('form', isControl, formOf, () => {});
+  property('elements', isForm, form => {
+    const list = [...form.getRootNode().querySelectorAll('*')]
+      .filter(el => (isControl(el) && el.type !== 'image' || helpers.associated.has(el)) && formOf(el) === form);
+    list.item = i => list[i] ?? null;
+    list.namedItem = name => {
+      const found = list.filter(el => named(el, String(name)));
+      return found.length > 1 ? sharing(found) : found[0] ?? null;
+    };
+    for (const el of list) for (const name of [el.id, el.getAttribute('name')])
+      if (name && !(name in list)) Object.defineProperty(list, name, {get: () => list.namedItem(name), configurable: true});
+    return Object.defineProperty(list, Symbol.toStringTag, {value: 'HTMLFormControlsCollection'});
+  }, () => {});
+  const selectedFiles = new WeakMap();
+  property('files', isInput, el => {
+    if (el.type !== 'file') return null;
+    if (!selectedFiles.has(el)) selectedFiles.set(el, new DataTransfer().files);
+    return selectedFiles.get(el);
+  }, (el, files) => {
+    if (files == null || el.type !== 'file') return;
+    if (!(files instanceof FileList)) throw new TypeError('Expected a FileList');
+    selectedFiles.set(el, files);
+  });
+  const optionsIn = el => [...el.querySelectorAll('option')];
+  property('selectedOptions', isSelect, el => optionsIn(el).filter(option => option.selected), () => {});
+  property('selectedIndex', isSelect, el => optionsIn(el).findIndex(option => option.selected),
+    (el, at) => { optionsIn(el).forEach((option, i) => { option.selected = i === +at; }); });
+  property('index', is('option'), el => Math.max(0, optionsIn(el.closest('select') ?? el).indexOf(el)), () => {});
+  property('text', is('a option script title'),
+    el => el.localName === 'option' ? el.textContent.trim().replace(/\s+/g, ' ') : el.textContent,
+    (el, text) => { el.textContent = text; });
 
   // ---- Names and positions ----
   const field = (form, name) => isForm(form) ? form.elements.namedItem(name)
@@ -210,6 +258,7 @@
   method('setCustomValidity', isControl, (el, text) => { custom.set(el, String(text)); });
   const check = el => {
     if (isForm(el)) return el.elements.filter(one => !check(one)).length === 0;
+    if (helpers.associated.has(el)) return helpers.associated.get(el).internals.checkValidity();
     return !checks(el) || validity(el).valid || (emit(el, 'invalid', {cancelable: true}), false);
   };
   method('checkValidity', el => isForm(el) || isControl(el), check);
@@ -285,18 +334,19 @@
     el.dispatchEvent(new FocusEvent(type === 'focus' ? 'focusin' : 'focusout', {bubbles: true, relatedTarget, composed: true}));
   };
   const current = () => active?.isConnected ? active : active = null;
+  const focused = el => { if (active) helpers.mark(active, 'focus', false); active = el; if (el) helpers.mark(el, 'focus', true); };
   define(proto, 'focus', over(proto.focus, (el, _, was) => {
     const before = current();
     if (!isElement(el)) return was();
     if (before === el || !el.isConnected || !focusable(el)) return;
-    active = null;
+    focused(null);
     if (before) focusEvent(before, 'blur', el);
-    active = el;
+    focused(el);
     focusEvent(el, 'focus', before);
   }));
   define(proto, 'blur', over(proto.blur, (el, _, was) => {
     if (!isElement(el)) return was();
-    if (current() === el) { active = null; focusEvent(el, 'blur', null); }
+    if (current() === el) { focused(null); focusEvent(el, 'blur', null); }
   }));
   const submit = (form, submitter) => {
     if (!form.isConnected) return;
@@ -332,7 +382,9 @@
     }
     const control = el.closest('button,input,select,textarea');
     if (control) {
-      if (off(control) || !control.form) return;
+      if (off(control)) return;
+      if (control.hasAttribute('popovertarget') && /^(button|reset|submit|image)$/.test(control.type) && (!control.form || control.type === 'button') && helpers.makers.extras('invoke')(control)) return;
+      if (!control.form) return;
       if (submits(control)) submit(control.form, control);
       else if (control.type === 'reset') control.form.reset();
       return;
@@ -353,15 +405,52 @@
       toggling.delete(el);
       const now = el.hasAttribute('open');
       if (now === was) return;
-      const event = new Event('toggle');
-      define(event, 'oldState', was ? 'open' : 'closed');
-      define(event, 'newState', now ? 'open' : 'closed');
-      el.dispatchEvent(event);
+      el.dispatchEvent(new ToggleEvent('toggle', {oldState: was ? 'open' : 'closed', newState: now ? 'open' : 'closed'}));
     });
   };
-  property('open', is('details'), el => el.hasAttribute('open'), (el, on) => {
-    toggled(el, el.hasAttribute('open'));
+  property('open', is('details dialog'), el => el.hasAttribute('open'), (el, on) => {
+    if (el.localName === 'details') toggled(el, el.hasAttribute('open'));
     el.toggleAttribute('open', !!on);
+  });
+
+  // ---- Dialogs ----
+  const isDialog = is('dialog');
+  const returned = new WeakMap(), before = new WeakMap();
+  property('returnValue', isDialog, el => returned.get(el) ?? '', (el, value) => { returned.set(el, String(value)); });
+  const show = modal => el => {
+    if (el.hasAttribute('open')) {
+      if (modal) throw new DOMException('The dialog is already open', 'InvalidStateError');
+      return;
+    }
+    if (modal && !el.isConnected) throw new DOMException('The dialog is not in a document', 'InvalidStateError');
+    if (!el.dispatchEvent(new ToggleEvent('beforetoggle', {cancelable: true, oldState: 'closed', newState: 'open'})) || el.hasAttribute('open')) return;
+    before.set(el, current());
+    el.setAttribute('open', '');
+    if (modal) helpers.mark(el, 'modal', true);
+    helpers.makers.extras('toggled')(el, 'closed', 'open');
+    // What asks for the focus has it, or else the first that can.
+    const inside = [...el.querySelectorAll('*')].filter(focusable);
+    const first = el.hasAttribute('autofocus') ? el : inside.find(one => one.hasAttribute('autofocus')) ?? inside[0] ?? el;
+    first.focus();
+    if (current() !== first) { active?.blur(); focused(el); }
+  };
+  method('show', isDialog, show(false));
+  method('showModal', isDialog, show(true));
+  const close = (el, result) => {
+    if (!el.hasAttribute('open')) return;
+    el.dispatchEvent(new ToggleEvent('beforetoggle', {oldState: 'open', newState: 'closed'}));
+    el.removeAttribute('open');
+    helpers.mark(el, 'modal', false);
+    helpers.makers.extras('toggled')(el, 'open', 'closed');
+    if (result !== undefined) returned.set(el, String(result));
+    const last = before.get(el);
+    before.delete(el);
+    if (last?.isConnected) last.focus(); else if (el.contains(current())) focused(null);
+    setTimeout(() => el.dispatchEvent(new Event('close')));
+  };
+  method('close', isDialog, close);
+  method('requestClose', isDialog, (el, result) => {
+    if (el.hasAttribute('open') && emit(el, 'cancel', {cancelable: true})) close(el, result);
   });
 
   // ---- Tables ----
@@ -438,33 +527,55 @@
   flag('noModule', is('script'));
   flag('default', is('track'));
   // Media and images measure in numbers.
+  for (const [name, most] of [['width', 300], ['height', 150]]) property(name, is('canvas'), el => {
+    const raw = el.getAttribute(name);
+    return raw !== null && /^\d+$/.test(raw) ? Number(raw) : most;
+  }, (el, value) => {
+    el.setAttribute(name, String(Number(value) >>> 0));
+    contexts.get(el)?.reset();
+  });
   property('width height', is('img video iframe embed'), (el, name) => {
     const raw = el.getAttribute(name);
     return el.localName === 'iframe' ? raw ?? '' : parseInt(raw ?? '', 10) || 0;
   }, (el, value, name) => el.setAttribute(name, value));
-  const tokens = (el, name, supported) => {
-    const read = () => [...new Set((el.getAttribute(name) ?? '').split(/\s+/).filter(Boolean))];
-    const write = list => el.setAttribute(name, list.join(' '));
-    return {
-      get length() { return read().length; },
-      get value() { return el.getAttribute(name) ?? ''; },
-      set value(to) { el.setAttribute(name, to); },
-      item: i => read()[i] ?? null,
-      contains: token => read().includes(token),
-      add: (...more) => write([...new Set([...read(), ...more])]),
-      remove: (...less) => write(read().filter(token => !less.includes(token))),
-      toggle(token, force) { const on = force ?? !read().includes(token); on ? this.add(token) : this.remove(token); return on; },
-      supports: token => supported.includes(String(token).toLowerCase()),
-      forEach: (fn, receiver) => read().forEach(fn, receiver),
-      toString: () => el.getAttribute(name) ?? '',
-      [Symbol.iterator]: () => read()[Symbol.iterator](),
-    };
-  };
+  const {tokens} = helpers;
   property('relList', is('a area link form'), el => tokens(el, 'rel', el.localName === 'link'
     ? ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate', 'canonical', 'prefetch', 'preconnect', 'dns-prefetch', 'manifest'] : ['noopener', 'noreferrer', 'opener']),
     (el, value) => el.setAttribute('rel', value));
   property('sandbox', is('iframe'), el => tokens(el, 'sandbox', ['allow-scripts', 'allow-same-origin', 'allow-forms', 'allow-popups', 'allow-modals']),
     (el, value) => el.setAttribute('sandbox', value));
+  property('naturalWidth naturalHeight', is('img'), () => 0);
+  flag('isMap', is('img'));
+  property('sheet', is('style link'), el => el.localName === 'style' ? helpers.sheets.of(el) : null, () => {});
+  // What HTML had before style sheets, which mail and old pages still use.
+  attribute('align', is('caption col colgroup div embed h1 h2 h3 h4 h5 h6 hr iframe img input legend object p table tbody td tfoot th thead tr'));
+  attribute('border', is('table img object'));
+  attribute('cellPadding cellSpacing frame rules summary', is('table'));
+  attribute('bgColor', is('body table td th tr'));
+  attribute('vAlign', is('col colgroup tbody td tfoot th thead tr'));
+  flag('noWrap', is('td th'));
+  attribute('axis', is('td th'));
+  attribute('link vLink aLink background', is('body'));
+  attribute('text', is('body'));
+  attribute('face', is('font'));
+  attribute('color', is('font hr'));
+  attribute('size', is('font hr'));
+  flag('noShade', is('hr'));
+  attribute('clear', is('br'));
+  flag('compact', is('dir dl menu ol ul'));
+  attribute('hreflang', is('a link'));
+  attribute('ping', is('a area'));
+  attribute('coords shape', is('a area'));
+  attribute('charset', is('a link script meta'));
+  attribute('rev', is('a link'));
+  attribute('frameBorder scrolling marginWidth marginHeight', is('iframe frame'));
+  attribute('longDesc', is('iframe frame img'));
+  flag('allowFullscreen', is('iframe'));
+  attribute('fetchPriority', is('iframe img link script'));
+  attribute('data', is('object'));
+  attribute('dirName', is('input textarea'));
+  attribute('capture', isInput);
+  attribute('imageSrcset imageSizes', is('link'));
   property('complete', is('img'), () => true);
   property('currentSrc', is('img audio video'), el => el.src);
   method('decode', is('img'), async () => {});
@@ -486,6 +597,21 @@
   property('textTracks', isMedia, el => {
     const list = [...el.querySelectorAll('track')].map(textTrack);
     return Object.assign(list, {getTrackById: id => list.find(track => track.id === id) ?? null, addEventListener() {}, removeEventListener() {}});
+  });
+  const HAVE = ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTURE_DATA', 'HAVE_ENOUGH_DATA'];
+  HAVE.forEach((name, i) => property(name, isMedia, () => i));
+  ['NETWORK_EMPTY', 'NETWORK_IDLE', 'NETWORK_LOADING', 'NETWORK_NO_SOURCE'].forEach((name, i) => property(name, isMedia, () => i));
+  property('buffered played seekable', isMedia, () => helpers.makers.extras('ranges')());
+  property('defaultMuted', isMedia, el => el.hasAttribute('muted'), (el, on) => { el.toggleAttribute('muted', !!on); });
+  property('videoWidth videoHeight', is('video'), () => 0);
+  flag('disablePictureInPicture', is('video'));
+  method('requestPictureInPicture', is('video'), async () => { throw new DOMException('Metadata for the video element are not loaded yet', 'InvalidStateError'); });
+  method('addTextTrack', isMedia, (el, kind, label = '', language = '') => {
+    const track = document.createElement('track');
+    track.setAttribute('kind', kind);
+    track.setAttribute('label', label);
+    track.setAttribute('srclang', language);
+    return textTrack(track);
   });
   method('canPlayType', isMedia, () => '');
   method('play', isMedia, async () => { throw new DOMException('Nothing here plays media', 'NotSupportedError'); });

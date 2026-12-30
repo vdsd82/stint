@@ -1,7 +1,7 @@
 //! The frames of a page: how many it may show and how deep, and where
 //! what they show goes in the document the page hands back.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use stint_dom::{Document, NodeKey, Styles, import_subtree_as};
 
@@ -20,7 +20,7 @@ pub const MAX_DEPTH: u8 = 4;
 /// With which node of the copy is which node of the original.
 pub(crate) fn copy_of(document: &Document) -> (Document, HashMap<NodeKey, NodeKey>) {
     let mut copy = Document::new();
-    let mut keys = HashMap::new();
+    let mut keys = HashMap::default();
     for child in document
         .children(document.document_node())
         .collect::<Vec<_>>()
@@ -62,7 +62,7 @@ pub(crate) fn inline(document: &mut Document, styles: &mut Styles, shown: &mut [
                 from.document_element()
                     .unwrap_or_else(|| from.document_node())
             });
-        let mut keys = HashMap::new();
+        let mut keys = HashMap::default();
         for child in from.children(root).collect::<Vec<_>>() {
             if let Some(copy) = import_subtree_as(into, from, child, &mut keys) {
                 into.append_child(element, copy);

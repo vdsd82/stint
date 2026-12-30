@@ -36,6 +36,9 @@ pub enum ErrorKind {
     /// The host's `robots.txt` does not allow the request.
     #[error("not allowed by robots.txt")]
     Robots,
+    /// The caller asked for addresses like it not to be loaded.
+    #[error("blocked")]
+    Blocked,
     /// Anything else.
     #[error("network error")]
     Other,
@@ -89,6 +92,16 @@ impl NetError {
         } else {
             Other
         };
-        Self::new(kind, error.to_string())
+        // What lies deepest says why, such as what is wrong with a certificate.
+        let mut text = error.to_string();
+        let mut cause = std::error::Error::source(error);
+        while let Some(deeper) = cause.and_then(std::error::Error::source) {
+            cause = Some(deeper);
+        }
+        let why = cause.map(ToString::to_string).unwrap_or_default();
+        if !why.is_empty() && !text.contains(&why) {
+            text = format!("{text}: {why}");
+        }
+        Self::new(kind, text)
     }
 }

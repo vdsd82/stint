@@ -246,7 +246,7 @@ mod tests {
         );
         assert_eq!(count(&document, "div"), many);
         assert_eq!(count(&document, "body > #after"), 1);
-        assert_eq!(to_text(&document, None), "in\nout\n");
+        assert_eq!(to_text(&document, None), "in\n\nout\n");
         let inner = fragment(html_name("div"), &html);
         assert!(deepest(&inner) <= MAX_DEPTH + 3);
         assert_eq!(count(&inner, "div"), many);

@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustc-hash.workspace = true
 tempfile = "3"
 fontdue = { version = "0.9", default-features = false, features = ["std"] }
 base64 = "0.22"

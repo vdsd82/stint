@@ -347,6 +347,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1808,6 +1817,7 @@ version = "0.1.1"
 dependencies = [
  "base64",
  "clap",
+ "clap_complete",
  "fontdue",
  "httparse",
  "image",
@@ -1835,6 +1845,7 @@ name = "stint-core"
 version = "0.1.1"
 dependencies = [
  "bytes",
+ "rustc-hash",
  "serde_json",
  "stint-dom",
  "stint-js",
@@ -1855,6 +1866,7 @@ dependencies = [
  "html5ever",
  "markup5ever",
  "precomputed-hash",
+ "rustc-hash",
  "selectors",
 ]
 
@@ -1862,6 +1874,7 @@ dependencies = [
 name = "stint-js"
 version = "0.1.1"
 dependencies = [
+ "rustc-hash",
  "v8",
 ]
 
@@ -1869,13 +1882,17 @@ dependencies = [
 name = "stint-net"
 version = "0.1.1"
 dependencies = [
+ "base64",
  "bytes",
  "cookie",
+ "serde",
+ "serde_json",
  "stint-testing",
  "thiserror 2.0.24",
  "tokio",
  "tokio-stream",
  "url",
+ "webpki-root-certs",
  "wreq",
  "wreq-util",
 ]
@@ -1899,6 +1916,7 @@ dependencies = [
  "html5ever",
  "png",
  "ring",
+ "rustc-hash",
  "serde_json",
  "stint-codegen",
  "stint-dom",

@@ -8,12 +8,16 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 bytes.workspace = true
 cookie.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 url.workspace = true
+webpki-root-certs = "1"
 wreq.workspace = true
 wreq-util.workspace = true
 

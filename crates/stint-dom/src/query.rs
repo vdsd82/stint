@@ -20,10 +20,12 @@ use selectors::context::{
     QuirksMode as SelectorQuirks, SelectorCaches,
 };
 use selectors::matching::ElementSelectorFlags;
-use selectors::parser::{Component, ParseRelative, SelectorImpl, SelectorParseErrorKind};
+use selectors::parser::{
+    Combinator, Component, ParseRelative, SelectorImpl, SelectorParseErrorKind,
+};
 
 use crate::arena::NodeKey;
-use crate::document::Document;
+use crate::document::{Document, Mark};
 
 /// A selector that does not parse.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -163,6 +165,33 @@ impl SelectorList {
 
     /// What an element must have for a list of one selector to match it, in
     /// lower case, as quirks mode takes ids and classes in either case.
+    /// What elements around one must have for it to match, as far as that is
+    /// told by an id, a class or a tag.
+    pub(crate) fn around(&self) -> Vec<RuleKey> {
+        let [selector] = self.selectors.slice() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        let mut around = false;
+        for component in selector.iter_raw_match_order() {
+            match component {
+                Component::Combinator(Combinator::Descendant | Combinator::Child) => around = true,
+                Component::Combinator(_) => around = false,
+                Component::ID(id) if around => {
+                    keys.push(RuleKey::Id(id.0.to_ascii_lowercase().to_string()));
+                }
+                Component::Class(class) if around => {
+                    keys.push(RuleKey::Class(class.0.to_ascii_lowercase().to_string()));
+                }
+                Component::LocalName(tag) if around => {
+                    keys.push(RuleKey::Tag(tag.name.0.to_ascii_lowercase().to_string()));
+                }
+                _ => {}
+            }
+        }
+        keys
+    }
+
     pub(crate) fn key(&self) -> RuleKey {
         let [selector] = self.selectors.slice() else {
             return RuleKey::Any;
@@ -404,19 +433,19 @@ impl selectors::Element for Elem<'_> {
             .any(|name| document.is_html_element(key, name));
         let has = |name: &str| document.has_attribute(key, name);
         match pseudo_class {
-            // No interaction state yet: never hovered, active, focused or
-            // visited.
+            // Never hovered, active or visited, with no fragment to target
+            // and no full screen.
             NonTSPseudoClass::Hover
             | NonTSPseudoClass::Active
-            | NonTSPseudoClass::Focus
             | NonTSPseudoClass::Visited
-            // Nor a fragment to target, a top layer or a full screen.
             | NonTSPseudoClass::Target
-            | NonTSPseudoClass::FocusVisible
-            | NonTSPseudoClass::FocusWithin
-            | NonTSPseudoClass::PopoverOpen
-            | NonTSPseudoClass::Modal
             | NonTSPseudoClass::Fullscreen => false,
+            NonTSPseudoClass::Focus | NonTSPseudoClass::FocusVisible => {
+                document.is_marked(key, Mark::Focus)
+            }
+            NonTSPseudoClass::FocusWithin => document.has_focus_within(key),
+            NonTSPseudoClass::PopoverOpen => document.is_marked(key, Mark::Popover),
+            NonTSPseudoClass::Modal => document.is_marked(key, Mark::Modal),
             NonTSPseudoClass::Defined => document.is_defined(key),
             NonTSPseudoClass::Link | NonTSPseudoClass::AnyLink => self.is_link(),
             NonTSPseudoClass::Checked => {

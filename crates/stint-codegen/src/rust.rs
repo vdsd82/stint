@@ -282,6 +282,7 @@ impl Emitter<'_> {
             ancestor = parent.parent.as_deref();
         }
 
+        let kept = |name: &str| self.config.kept.contains(&(interface.name.as_str(), name));
         let out = &mut *self.out;
         out.push_str(&head);
         out.push_str(&callbacks);
@@ -298,9 +299,14 @@ impl Emitter<'_> {
             length,
         } in &methods
         {
+            let how = if kept(name) {
+                "kept_method(scope, templates, interface"
+            } else {
+                "method(scope, interface"
+            };
             writeln!(
                 out,
-                "        glue::method(scope, interface, \"{name}\", {length}, {callback});"
+                "        glue::{how}, \"{name}\", {length}, {callback});"
             )
             .unwrap();
         }
@@ -313,9 +319,14 @@ impl Emitter<'_> {
                 )
                 .unwrap();
             } else {
+                let how = if kept(name) {
+                    "kept_attribute(scope, templates, interface"
+                } else {
+                    "attribute(scope, interface"
+                };
                 writeln!(
                     out,
-                    "        glue::attribute(scope, interface, \"{name}\", {callback}_get, {callback}_set);"
+                    "        glue::{how}, \"{name}\", {callback}_get, {callback}_set);"
                 )
                 .unwrap();
             }
@@ -1018,7 +1029,12 @@ impl Emitter<'_> {
                     }
                     Member::Attribute(attribute) => (
                         attribute.name.clone(),
-                        format!("Kind::Attribute {{ readonly: {} }}", attribute.readonly),
+                        // Writing one that forwards writes to what it holds.
+                        format!(
+                            "Kind::Attribute {{ readonly: {} }}",
+                            attribute.readonly
+                                && !attribute.ext.iter().any(|ext| ext.name == "PutForwards")
+                        ),
                         0,
                     ),
                     Member::Constant(constant) => {

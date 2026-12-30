@@ -112,6 +112,21 @@ impl Engine {
         self.isolate.is_execution_terminating()
     }
 
+    /// Have dates in this time zone from now on, by its IANA name, or with
+    /// `None` in the process's own. `false` if there is none of that name.
+    ///
+    /// `Date` is then in it here and nowhere else. `Intl` asks the process
+    /// each time, and so is in the zone any engine was last told.
+    pub fn set_timezone(&mut self, zone: Option<&str>) -> bool {
+        let (known, changed) = crate::platform::enter_timezone(zone);
+        if changed {
+            self.with(|scope| {
+                scope.date_time_configuration_change_notification(v8::TimeZoneDetection::Skip);
+            });
+        }
+        known
+    }
+
     /// The isolate, for installing slots and other one-off setup.
     pub fn isolate_mut(&mut self) -> &mut v8::Isolate {
         &mut self.isolate
