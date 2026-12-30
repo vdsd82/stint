@@ -14,6 +14,8 @@ use std::sync::Arc;
 use crate::style::{Around, Index, Sources, split};
 use crate::{Document, NodeKey};
 
+/// How deep sums of sizes may go, one in another.
+const MAX_SUMS: usize = 32;
 /// How deep `var()` may go before a value is taken to refer to itself, and
 /// how long one may grow by it.
 const MAX_VARIABLES: usize = 32;
@@ -672,6 +674,11 @@ impl Computed {
 
     /// The size of an element's text, in pixels.
     fn font_size(&self, setting: &Setting<'_>, key: NodeKey) -> f64 {
+        self.font_size_in(setting, key, 0)
+    }
+
+    /// The same, for `depth` elements inside it whose sizes are sums of it.
+    fn font_size_in(&self, setting: &Setting<'_>, key: NodeKey, depth: usize) -> f64 {
         let mut times = 1.0;
         let mut at = Some((self, key));
         while let Some((styles, from, value)) =
@@ -702,8 +709,27 @@ impl Computed {
                         continue;
                     }
                     let Some((amount, unit)) = dimension(&value) else {
-                        // What needs working out is as the size around it.
-                        continue;
+                        let around = || match at {
+                            Some((styles, key)) if depth < MAX_SUMS => {
+                                Some(styles.font_size_in(setting, key, depth + 1))
+                            }
+                            Some(_) => None,
+                            None => Some(16.0),
+                        };
+                        let length = |amount: f64, unit: &str| match unit {
+                            "" => Some(amount),
+                            "%" => Some(amount / 100.0 * around()?),
+                            "em" => Some(amount * around()?),
+                            "ex" | "ch" => Some(amount / 2.0 * around()?),
+                            "rem" if at.is_none() => Some(amount * 16.0),
+                            "rem" => Some(amount * styles.root(setting)),
+                            _ => self.pixels(amount, unit),
+                        };
+                        match worked_out(&value, &length) {
+                            Some(pixels) => return pixels.max(0.0) * times,
+                            // One this cannot tell is as the size around it.
+                            None => continue,
+                        }
                     };
                     match unit {
                         "em" => {
@@ -1072,6 +1098,106 @@ fn dimension(text: &str) -> Option<(f64, &str)> {
     (start < text.len())
         .then(|| Some((number(&text[..start])?, &text[start..])))
         .flatten()
+}
+
+/// What a `calc()`, `min()`, `max()` or `clamp()` comes to, given what a
+/// number with a unit does. `None` for what is none of these.
+fn worked_out(text: &str, length: &dyn Fn(f64, &str) -> Option<f64>) -> Option<f64> {
+    let mut sum = Sum {
+        rest: text,
+        length,
+        depth: 0,
+    };
+    let value = sum.one()?;
+    (sum.rest.trim().is_empty() && value.is_finite()).then_some(value)
+}
+
+/// A sum being read.
+struct Sum<'a> {
+    rest: &'a str,
+    length: &'a dyn Fn(f64, &str) -> Option<f64>,
+    depth: usize,
+}
+
+impl Sum<'_> {
+    fn take(&mut self, wanted: char) -> bool {
+        let rest = self.rest.trim_start().strip_prefix(wanted);
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+
+    /// Terms with `+` and `-` between them, each with space around it.
+    fn added(&mut self) -> Option<f64> {
+        let mut value = self.multiplied()?;
+        loop {
+            if self.take('+') {
+                value += self.multiplied()?;
+            } else if self.take('-') {
+                value -= self.multiplied()?;
+            } else {
+                return Some(value);
+            }
+        }
+    }
+
+    fn multiplied(&mut self) -> Option<f64> {
+        let mut value = self.one()?;
+        loop {
+            if self.take('*') {
+                value *= self.one()?;
+            } else if self.take('/') {
+                value /= self.one()?;
+            } else {
+                return Some(value);
+            }
+        }
+    }
+
+    fn one(&mut self) -> Option<f64> {
+        self.rest = self.rest.trim_start();
+        let named = self
+            .rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(self.rest.len());
+        let (name, after) = self.rest.split_at(named);
+        if let Some(inside) = after.strip_prefix('(') {
+            if self.depth >= MAX_SUMS {
+                return None;
+            }
+            self.depth += 1;
+            self.rest = inside;
+            let mut values = vec![self.added()?];
+            while self.take(',') {
+                values.push(self.added()?);
+            }
+            if !self.take(')') {
+                return None;
+            }
+            self.depth -= 1;
+            return match (name, values.as_slice()) {
+                ("" | "calc", [value]) => Some(*value),
+                ("min", values) => values.iter().copied().reduce(f64::min),
+                ("max", values) => values.iter().copied().reduce(f64::max),
+                ("clamp", [low, value, high]) => Some(value.min(*high).max(*low)),
+                _ => None,
+            };
+        }
+        let digits = self
+            .rest
+            .char_indices()
+            .find(|(at, c)| {
+                !(c.is_ascii_digit() || *c == '.' || *at == 0 && matches!(c, '-' | '+'))
+            })
+            .map_or(self.rest.len(), |(at, _)| at);
+        let (amount, after) = self.rest.split_at(digits);
+        let amount = number(amount)?;
+        let unit = after
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '%'))
+            .unwrap_or(after.len());
+        let (unit, rest) = after.split_at(unit);
+        self.rest = rest;
+        (self.length)(amount, unit)
+    }
 }
 
 fn written(number: f64) -> String {
@@ -2141,6 +2267,35 @@ mod tests {
                 "?"
             ]
         );
+    }
+
+    #[test]
+    fn a_font_size_may_be_a_sum() {
+        for (size, wanted) in [
+            ("calc(4px * 10)", "40px"),
+            ("calc(1rem + 2vw)", "40px"),
+            ("clamp(2rem, 1rem + 1vw, 5rem)", "40px"),
+            ("max(10px, min(3em, 80%, 7px * (1 + 1)))", "14px"),
+            ("calc(1em / 2 - -3px)", "13px"),
+            // These come to nothing, and leave the size around them.
+            ("calc(1px / 0)", "20px"),
+            ("calc(2px", "20px"),
+            ("calc(1cqw * 2)", "20px"),
+            ("round(up, 3px, 2px)", "20px"),
+        ] {
+            let html = format!(
+                "<style>:root{{font-size:20px}}#a{{font-size:{size}}}</style><p><b id=a>x</b></p>"
+            );
+            assert_eq!(ask(&html, "a", &["font-size"]), [wanted], "{size}");
+        }
+        // However deep they go.
+        let html = format!(
+            "<style>b{{font-size:calc(1em + 0px)}}#a{{font-size:{}1px{}}}</style>{}<i id=a>x",
+            "calc(".repeat(5000),
+            ")".repeat(5000),
+            "<b>".repeat(400)
+        );
+        assert_eq!(ask(&html, "a", &["font-size"]), ["16px"]);
     }
 
     #[test]

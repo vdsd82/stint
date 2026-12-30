@@ -185,6 +185,7 @@ pub fn document() -> Value {
                 "A file: the one at an address, or what the actions on a page give. Raw for Accept: application/octet-stream"
             }
             "audit" => "What is amiss with a page: search, accessibility, performance and security",
+            "brand" => "A site's brand: logos, colors, fonts, profiles and company details",
             "screenshot" => "A picture of the page, raw for Accept: image/png or image/jpeg",
             _ => "The page as a PDF, raw for Accept: application/pdf",
         };

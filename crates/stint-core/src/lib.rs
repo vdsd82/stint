@@ -46,6 +46,7 @@ pub use loader::load;
 pub use options::{DEFAULT_VIEWPORT, Options, Stylesheets};
 pub use outcome::{LoadOutcome, LoadState, Timings};
 pub use service::ServiceWorkers;
+pub use styles::Cascade;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

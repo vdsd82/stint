@@ -14,6 +14,7 @@ mod agent;
 mod api;
 mod audit;
 mod bidi;
+mod brand;
 mod browsing;
 mod cdp;
 mod chunks;
@@ -136,6 +137,14 @@ enum Command {
     Audit {
         #[command(flatten)]
         audit: Box<audit::Audit>,
+        #[command(flatten)]
+        browsing: Box<Browsing>,
+    },
+    /// Print a site's brand as JSON: name, logos, colors, fonts, profiles
+    /// elsewhere, and what it says of the company.
+    Brand {
+        #[command(flatten)]
+        brand: Box<brand::Brand>,
         #[command(flatten)]
         browsing: Box<Browsing>,
     },
@@ -265,6 +274,7 @@ fn main() -> ExitCode {
         } => browsing.with(|| mcp::serve(download_dir)),
         Command::Download { download, browsing } => browsing.with(|| download.run()),
         Command::Audit { audit, browsing } => browsing.with(|| audit.run()),
+        Command::Brand { brand, browsing } => browsing.with(|| brand.run()),
         Command::Watch { watch, browsing } => browsing.with(|| watch.run()),
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();

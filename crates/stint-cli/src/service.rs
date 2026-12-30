@@ -45,6 +45,7 @@ pub const FORMATS: &[&str] = &[
     "downloads",
     "har",
     "audit",
+    "brand",
 ];
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = 20;
@@ -310,6 +311,7 @@ impl Request {
                             | "downloads"
                             | "har"
                             | "audit"
+                            | "brand"
                     )
                 })
             {
@@ -432,6 +434,7 @@ impl Request {
             "map" => Some("map"),
             "download" => Some("downloads"),
             "audit" => Some("audit"),
+            "brand" => Some("brand"),
             "markdown" => Some("markdown"),
             "links" => Some("links"),
             _ => None,
@@ -748,6 +751,7 @@ impl Request {
                     .collect(),
                 "har" => record.map(stint_net::Recording::har).unwrap_or_default(),
                 "audit" => crate::audit::look(tab.io(), tab, record, self.audit)?,
+                "brand" => crate::brand::look(tab)?,
                 "console" => actions::console(tab)?,
                 "cookies" => actions::cookies(tab)?,
                 "text" | "html" | "markdown" => Value::String(query::read(tab, key, None)?),
@@ -1093,6 +1097,7 @@ pub const PAGES: &[&str] = &[
     "pdf",
     "download",
     "audit",
+    "brand",
 ];
 
 /// What a client is told of a session. One at work says no more than that.
