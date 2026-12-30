@@ -26,7 +26,9 @@ pub mod text;
 
 pub use arena::{Arena, NULL, NodeKey};
 pub use builder::{HtmlBuilder, HtmlParser, ParsedDocument, parse_html};
-pub use computed::{Computed, Read as ReadStyles, Setting, names as style_names};
+pub use computed::{
+    Computed, Read as ReadStyles, Setting, color as css_color, names as style_names,
+};
 pub use copy::{import_subtree, import_subtree_as};
 pub use document::{
     AttributeChange, Doctype, Document, ElementData, HTML_NAMESPACE, MATHML_NAMESPACE, Mark,

@@ -1526,23 +1526,28 @@ impl World {
         id
     }
 
-    /// What is registered for `kind` on `target`, as id, capture flag and
-    /// what the script gave as the listener. Ids are what
-    /// [`World::remove_listeners`] takes.
-    pub fn listeners_with_ids(
+    /// The id of the listener `original` registered for `kind` on `target`
+    /// with this capture flag. A listener registers once, so there is one at
+    /// most; an `on*` handler is not one, though it may be the same function.
+    /// The id is what [`World::remove_listeners`] takes.
+    pub fn listener_id(
         &self,
         target: Target,
         kind: &str,
-    ) -> Vec<(u64, bool, Global<Value>)> {
+        capture: bool,
+        original: &Global<Value>,
+    ) -> Option<u64> {
+        // Compared where they are: a page may have thousands of listeners in
+        // one place, and a copy of each for every one added takes seconds.
         self.listeners
-            .get(&(target, kind.to_owned()))
-            .map(|listeners| {
-                listeners
-                    .iter()
-                    .map(|listener| (listener.id, listener.how.capture, listener.original.clone()))
-                    .collect()
+            .get(&(target, kind.to_owned()))?
+            .iter()
+            .find(|listener| {
+                !listener.how.handler
+                    && listener.how.capture == capture
+                    && listener.original == *original
             })
-            .unwrap_or_default()
+            .map(|listener| listener.id)
     }
 
     /// Have the listener `id` removed when the signal it was registered

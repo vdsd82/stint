@@ -21,22 +21,38 @@
       return /^not\s/.test(part)?!matches:matches;
     });
   }
+  // The lists a script listens to, and what each last said. The window has
+  // one listener for all of them, and none while there are none: pages ask
+  // `matchMedia` thousands of times and keep few of the answers.
+  const watched=new Map();
+  const changed=()=>{
+    for(const [list,before] of [...watched]) {
+      const {matches,media}=list;
+      if(matches===before || !watched.has(list)) continue;
+      watched.set(list,matches);
+      list.dispatchEvent(Object.assign(new Event('change'),{matches,media}));
+    }
+  };
   class MediaQueryList extends EventTarget {
+    #told=new Set();
     constructor(query) {
       super();
       this.media=String(query);
-      let previous=this.matches;
-      const weak=new WeakRef(this);
-      const changed=()=>{
-        const target=weak.deref();
-        if(!target) return ['resize','__stintmedia'].forEach(type=>removeEventListener(type,changed));
-        if(previous===target.matches) return;
-        previous=target.matches;
-        target.dispatchEvent(Object.assign(new Event('change'),{matches:previous,media:target.media}));
-      };
-      for(const type of ['resize','__stintmedia']) addEventListener(type,changed);
     }
     get matches(){ return mediaTest(this.media); }
+    addEventListener(type,fn,options){
+      super.addEventListener(type,fn,options);
+      if(String(type)!=='change' || !fn) return;
+      this.#told.add(fn);
+      if(!watched.size) for(const kind of ['resize','__stintmedia']) globalThis.addEventListener(kind,changed);
+      if(!watched.has(this)) watched.set(this,this.matches);
+    }
+    removeEventListener(type,fn,options){
+      super.removeEventListener(type,fn,options);
+      if(String(type)!=='change' || !this.#told.delete(fn) || this.#told.size) return;
+      watched.delete(this);
+      if(!watched.size) for(const kind of ['resize','__stintmedia']) globalThis.removeEventListener(kind,changed);
+    }
     addListener(fn){this.addEventListener('change',fn);}
     removeListener(fn){this.removeEventListener('change',fn);}
   }

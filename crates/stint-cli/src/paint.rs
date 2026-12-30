@@ -18,37 +18,21 @@ struct Block {
     lines: Vec<(f32, f32, String)>,
 }
 
-fn color(value: &str) -> Option<[u8; 3]> {
-    let s = value.trim().to_ascii_lowercase();
-    if let Some(rgb) = s.strip_prefix('#') {
-        let n = u32::from_str_radix(rgb, 16).ok()?;
-        return match rgb.len() {
-            6 => Some([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
-            3 => Some([
-                ((n >> 8) & 15) as u8 * 17,
-                ((n >> 4) & 15) as u8 * 17,
-                (n & 15) as u8 * 17,
-            ]),
-            _ => None,
-        };
-    }
-    if let Some(s) = s.strip_prefix("rgb(")?.strip_suffix(')') {
-        let mut channels = s.split(',').map(|c| c.trim().parse().ok());
-        return Some([channels.next()??, channels.next()??, channels.next()??]);
-    }
-    None
+/// A color of CSS and how much it covers what is behind it, from 0 to 255.
+fn rgba(value: &str) -> Option<([u8; 3], u8)> {
+    let color = stint_dom::css_color(value)?;
+    let inside = color.split_once('(')?.1.strip_suffix(')')?;
+    let mut parts = inside.split(',').map(str::trim);
+    let mut channel = || parts.next()?.parse().ok();
+    let rgb = [channel()?, channel()?, channel()?];
+    let alpha = parts.next().map_or(Some(1.0), |alpha| alpha.parse().ok())?;
+    Some((rgb, (alpha * 255.0f32).round() as u8))
 }
-fn rgb(value: &str) -> Option<[u8; 3]> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "white" => Some([255; 3]),
-        "black" => Some([0; 3]),
-        "red" => Some([255, 0, 0]),
-        "blue" => Some([0, 0, 255]),
-        "green" => Some([0, 128, 0]),
-        "gray" | "grey" => Some([128; 3]),
-        "yellow" => Some([255, 255, 0]),
-        "orange" => Some([255, 165, 0]),
-        _ => color(value),
+
+/// Lay a color over a pixel, which it covers by so much of 255.
+fn lay(pixel: &mut [u8], color: [u8; 3], alpha: u32) {
+    for (under, over) in pixel.iter_mut().zip(color) {
+        *under = ((u32::from(over) * alpha + u32::from(*under) * (255 - alpha)) / 255) as u8;
     }
 }
 
@@ -230,10 +214,19 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
         .iter()
         .map(|(src, img)| (src, img.dimensions()))
         .collect();
+    // From the space on: Latin, Greek and Cyrillic.
+    let font = font()?;
+    let widths: Vec<Option<f32>> = (' '..'\u{530}')
+        .map(|c| {
+            font.has_glyph(c)
+                .then(|| font.metrics(c, 100.0).advance_width / 100.0)
+        })
+        .collect();
     let script = format!(
-        "__stintPaint({},{})",
+        "__stintPaint({},{},{})",
         serde_json::json!(css),
-        serde_json::json!(sizes)
+        serde_json::json!(sizes),
+        serde_json::json!(widths)
     );
     let mut blocks: Vec<Block> =
         serde_json::from_value(query::evaluate(tab, script)?).map_err(|e| e.to_string())?;
@@ -252,14 +245,15 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
         return Err("The picture is too large".into());
     }
     let mut pixels = vec![255; w * h * 3];
-    let font = font()?;
     let mut budget = 150_000_000usize;
     for b in blocks {
         let left = (b.x.max(0.0) as usize).min(w);
         let right = ((b.x + b.w).max(0.0) as usize).clamp(left, w);
         let top = (b.y.max(0.0) as usize).min(h);
         let bottom = ((b.y + b.h).max(0.0) as usize).clamp(top, h);
-        if let Some(bg) = rgb(&b.bg) {
+        if let Some((bg, alpha)) = rgba(&b.bg)
+            && alpha > 0
+        {
             budget = budget
                 .checked_sub((right - left) * (bottom - top))
                 .ok_or("Paint limit exceeded")?;
@@ -268,7 +262,7 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
                     .as_chunks_mut::<3>()
                     .0
                 {
-                    pixel.copy_from_slice(&bg)
+                    lay(pixel, bg, u32::from(alpha));
                 }
             }
         }
@@ -306,7 +300,7 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
                 }
             }
         }
-        let ink = rgb(&b.color).unwrap_or([0; 3]);
+        let (ink, cover) = rgba(&b.color).unwrap_or(([0; 3], 255));
         let size = b.size.clamp(1., 180. * scale.max(1.));
         for (mut x, y, text) in b.lines {
             if y >= h as f32 || y < -2. * size {
@@ -333,11 +327,8 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
                             continue;
                         }
                         let pos = (row * w + col) * 3;
-                        for j in 0..3 {
-                            pixels[pos + j] = ((u32::from(ink[j]) * u32::from(a)
-                                + u32::from(pixels[pos + j]) * u32::from(255 - a))
-                                / 255) as u8;
-                        }
+                        let alpha = u32::from(a) * u32::from(cover) / 255;
+                        lay(&mut pixels[pos..pos + 3], ink, alpha);
                     }
                 }
                 x += m.advance_width;
@@ -497,6 +488,95 @@ mod tests {
         for (x, y) in [(10, 9), (0, 10), (14, 14)] {
             assert_eq!(img.get_pixel(x, y).0, [255; 3]);
         }
+    }
+
+    /// The rows and columns that hold something dark, first and last.
+    fn ink(image: &image::RgbImage) -> [u32; 4] {
+        let mut found = [u32::MAX, 0, u32::MAX, 0];
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if pixel.0.iter().all(|channel| *channel < 100) {
+                found = [
+                    found[0].min(x),
+                    found[1].max(x),
+                    found[2].min(y),
+                    found[3].max(y),
+                ];
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn text_is_as_wide_as_its_column_in_em_and_stands_in_the_middle() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut tab = Tab::new(rt.handle(), Default::default());
+        tab.load("about:blank").unwrap();
+        let picture = |style: &str| {
+            let body = format!(
+                "<style>html{{background:light-dark(#eee,#222)}}{style}</style><p>This text \
+                 takes some lines in a column that is as wide as this one here.</p>"
+            );
+            let set = format!("document.body.innerHTML={}", serde_json::json!(body));
+            query::evaluate(&tab, set).unwrap();
+            let png = snapshot(&tab, &Shot::of("png"), None, (1280, 720)).unwrap();
+            image::load_from_memory(&png).unwrap().to_rgb8()
+        };
+        let image = picture(
+            "body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;\
+             padding:25vh 2em 2em;text-align:center}",
+        );
+        assert_eq!(image.get_pixel(1279, 719).0, [0xee; 3]);
+        let [left, right, top, bottom] = ink(&image);
+        // Two lines within the 416 pixels in the middle.
+        assert!(
+            left >= 432 && right <= 848 && right - left > 208,
+            "{left} {right}"
+        );
+        assert!((left + right).abs_diff(1280) <= 6, "{left} {right}");
+        assert!(
+            top >= 180 && (26..60).contains(&(bottom - top)),
+            "{top} {bottom}"
+        );
+        // The sizes of what is inside go by those around it.
+        let image = picture("body{margin:0;font-size:2em}p{margin:0;font-size:.5em;width:10em}");
+        let [_, right, ..] = ink(&image);
+        assert!((80..=160).contains(&right), "{right}");
+        let image = picture("body{margin:0;text-align:right;color:rebeccapurple}p{margin:0}");
+        assert_eq!(ink(&image)[0], u32::MAX, "not black");
+    }
+
+    #[test]
+    fn rules_with_escaped_names_apply_and_only_to_what_has_them() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut tab = Tab::new(rt.handle(), Default::default());
+        tab.load("about:blank").unwrap();
+        let rules: String = (0..4000)
+            .map(|i| format!(".md\\:w-\\[{i}px\\,1\\]{{width:{i}px}}"))
+            .collect();
+        let css = format!(
+            "{rules}.\\32 xl{{height:7px}}.hover\\:h{{height:9px}}div.h{{height:8px}}\
+             [data-a='x,y']{{height:11px}}.n:not(.o,.p){{height:12px}}:root .q{{height:13px}}\
+             .r::before{{height:99px}}.r{{height:14px}}"
+        );
+        let body = format!(
+            "<style>{css}</style><div class='md:w-[321px,1]'></div><div class='2xl'></div>\
+             <div class='hover:h h'></div><div data-a='x,y'></div><div class=n></div>\
+             <div class='n o'></div><div class=q></div><div class=r></div>{}",
+            "<i class='md:w-[1px,1]'></i>".repeat(1000)
+        );
+        // `matches` is counted: each element is asked of a few rules alone.
+        let script = format!(
+            "(()=>{{let asked=0;const matches=Element.prototype.matches;\
+             Element.prototype.matches=function(s){{asked++;return matches.call(this,s)}};\
+             document.body.innerHTML={};const all=[...document.querySelectorAll('div')]\
+             .map(e=>e.getBoundingClientRect());\
+             return [all[0].width,...all.slice(1).map(r=>r.height),asked<30000]}})()",
+            serde_json::json!(body)
+        );
+        assert_eq!(
+            query::evaluate(&tab, script).unwrap(),
+            serde_json::json!([321, 7, 8, 11, 12, 0, 13, 14, true])
+        );
     }
 
     #[test]
