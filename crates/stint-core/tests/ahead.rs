@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stint_core::{LoadOutcome, Options, load};
 use stint_testing::{FixtureServer, Route};
@@ -44,6 +44,23 @@ impl Log {
         })
         .typed("text/javascript")
     }
+    /// A script that comes once this many are on their way at once, or after
+    /// ten seconds without.
+    fn meeting(&self, others: usize, body: &str) -> Route {
+        let (log, body) = (self.clone(), body.to_owned());
+        Route::answer(move |request, _, _| {
+            log.asked.lock().unwrap().push(request.to_owned());
+            let now = log.now.fetch_add(1, Ordering::SeqCst) + 1;
+            log.most.fetch_max(now, Ordering::SeqCst);
+            let started = Instant::now();
+            while log.most() < others && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            log.now.fetch_sub(1, Ordering::SeqCst);
+            (200, body.clone())
+        })
+        .typed("text/javascript")
+    }
     fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
@@ -69,14 +86,14 @@ fn scripts_come_side_by_side_and_run_in_order() {
                  <script src=/c.js></script><script src=/a.js></script>",
             ),
         ),
-        // The first to run is the last to come.
-        ("/a.js", log.script(300, 200, "console.log('a')")),
-        ("/b.js", log.script(100, 200, "console.log('b')")),
-        ("/c.js", log.script(50, 200, "console.log('c')")),
+        // None comes before all are asked for.
+        ("/a.js", log.meeting(3, "console.log('a')")),
+        ("/b.js", log.meeting(3, "console.log('b')")),
+        ("/c.js", log.meeting(3, "console.log('c')")),
     ]);
     let outcome = net.load(&server.url("/"), &Options::default());
     assert_eq!(said(&outcome), ["a", "b", "inline", "c", "a"]);
-    assert!(log.most() > 1, "{:?}", log.asked());
+    assert_eq!(log.most(), 3, "{:?}", log.asked());
 }
 
 #[test]
@@ -97,11 +114,11 @@ fn what_a_module_imports_comes_side_by_side_and_once() {
         ),
         (
             "/one.js",
-            log.script(150, 200, "import '/shared.js'; console.log('one')"),
+            log.meeting(2, "import '/shared.js'; console.log('one')"),
         ),
         (
             "/two.js",
-            log.script(150, 200, "import '/shared.js'; console.log('two')"),
+            log.meeting(2, "import '/shared.js'; console.log('two')"),
         ),
         ("/shared.js", log.script(0, 200, "console.log('shared')")),
     ]);

@@ -2368,8 +2368,10 @@ impl LivePage<'_> {
 
     /// What the workers have said since they were last asked: their
     /// console, what they posted, and the errors nothing caught.
-    fn hear_workers(&mut self) -> Result<(), Stop> {
-        for (id, said) in self.workers.heard() {
+    fn hear_workers(&mut self) -> Result<bool, Stop> {
+        let heard = self.workers.heard();
+        let any = !heard.is_empty();
+        for (id, said) in heard {
             match said {
                 Said::Console(entry) => self.page.world(|world| world.log(entry.level, entry.text)),
                 Said::Message(sent) => {
@@ -2402,7 +2404,7 @@ impl LivePage<'_> {
         if self.page.terminating() {
             return Err(Stop::Terminated);
         }
-        Ok(())
+        Ok(any)
     }
 
     /// What became of the service workers since this was last asked, for
@@ -2472,10 +2474,15 @@ impl LivePage<'_> {
                 asked = Instant::now();
             }
             self.start_workers();
-            if let Err(stop) = self.hear_workers() {
-                self.stopped = Some(stop);
-                break;
-            }
+            // What the page made of it, such as ending a worker, is seen to
+            // in the next round.
+            let answered = match self.hear_workers() {
+                Ok(any) => any,
+                Err(stop) => {
+                    self.stopped = Some(stop);
+                    break;
+                }
+            };
             if let Err(stop) = self.hear_services() {
                 self.stopped = Some(stop);
                 break;
@@ -2571,7 +2578,8 @@ impl LivePage<'_> {
             // page's own timers do.
             let time_up = Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r));
             let (asked, serving) = self.services.at_work();
-            if !downloads.active()
+            if !answered
+                && !downloads.active()
                 && !self.workers.waiting()
                 && !asked
                 && !((self.workers.active() || serving) && !time_up)
