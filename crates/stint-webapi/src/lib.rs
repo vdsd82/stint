@@ -34,6 +34,7 @@ pub mod native;
 mod platform;
 pub mod realm;
 pub mod resources;
+pub mod service;
 mod socket;
 pub mod storage;
 pub mod structured_clone;

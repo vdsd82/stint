@@ -119,6 +119,125 @@ fn a_query_waits_for_late_content_when_told_to() {
 }
 
 #[test]
+fn a_selector_reads_what_the_page_shows() {
+    let page = "<style>.gone { display: none }</style><p class=gone>secret</p>\
+        <p>open<b class=gone>secret</b></p><div class=gone><p>secret</p></div><p></p>";
+    assert_eq!(read(page, &[]), json!(["open", ""]));
+}
+
+#[test]
+fn a_snapshot_outlines_what_the_page_shows() {
+    let page = "<style>.gone { display: none } .veiled { visibility: hidden }\
+          .back { visibility: visible } @media print { .print { display: none } }</style>\
+        <h2 class=gone>secret</h2><button class=print>Buy<i class=gone>secret</i></button>\
+        <div class=gone><button>secret</button><label for=q>secret</label></div>\
+        <input id=q placeholder=Search>\
+        <nav class=veiled><a href=/a>secret</a><a href=/b class=back>Open</a></nav>\
+        <button aria-hidden=true>secret</button><button hidden>secret</button>";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let routes = vec![("/", Route::html(page))];
+    let server = runtime.block_on(FixtureServer::start(routes)).unwrap();
+    let outline = |selector: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_stint"))
+            .args(["query", &server.url("/"), "--format", "snapshot"])
+            .args(["--selector", selector])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let outline: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let nodes = outline["nodes"].as_array().unwrap().iter();
+        nodes
+            .map(|node| json!([node["role"], node["name"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outline("body"),
+        [
+            json!(["button", "Buy"]),
+            json!(["textbox", "Search"]),
+            json!(["link", "Open"])
+        ]
+    );
+    assert_eq!(outline("nav"), [json!(["link", "Open"])]);
+    assert!(outline(".gone button").is_empty());
+}
+
+#[test]
+fn external_stylesheets_count_in_every_text_format() {
+    let page = "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/gone.css>\
+        <h1 class=a>secret</h1><button class=a>secret</button><p>shown</p><script>1</script>";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let routes = vec![
+        ("/", Route::html(page)),
+        ("/a.css", Route::text("text/css", ".a { display: none }")),
+    ];
+    let server = runtime.block_on(FixtureServer::start(routes)).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_stint"))
+            .args(args)
+            .arg(server.url("/"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for format in ["text", "markdown", "snapshot"] {
+        let read = run(&["query", "--format", format]);
+        assert!(!read.contains("secret"), "{format}: {read}");
+    }
+    assert_eq!(run(&["query", "--selector", ".a, p"]), "[\"shown\"]\n");
+    assert_eq!(run(&["fetch"]), "shown\n");
+    assert_eq!(
+        run(&["fetch", "--no-stylesheets"]),
+        "secret\nsecret\nshown\n"
+    );
+    // Only what prints text asks for a stylesheet, as the missing one shows.
+    let asked = |args: &[&str]| run(args).contains("gone.css");
+    assert!(asked(&["fetch", "--json", "--dump", "text"]));
+    assert!(!asked(&["fetch", "--json", "--dump", "none"]));
+    assert!(!asked(&[
+        "fetch",
+        "--json",
+        "--dump",
+        "text",
+        "--no-stylesheets"
+    ]));
+}
+
+#[test]
+fn the_pages_of_one_fetch_share_their_service_workers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let routes = vec![
+        (
+            "/",
+            Route::html("one<script>navigator.serviceWorker.register('/sw.js')</script>"),
+        ),
+        (
+            "/next",
+            Route::html(
+                "<p>no</p><script>fetch('/x').then(r => r.text()).then(t => document.querySelector('p').textContent = t)</script>",
+            ),
+        ),
+        (
+            "/sw.js",
+            Route::script("onfetch = e => e.respondWith(new Response('served'))"),
+        ),
+    ];
+    let server = runtime.block_on(FixtureServer::start(routes)).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_stint"))
+            .arg("fetch")
+            .args(args)
+            .args([server.url("/"), server.url("/next")])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&[]).contains("served"));
+    assert!(!run(&["--no-workers"]).contains("served"));
+}
+
+#[test]
 fn an_mcp_screenshot_waits_for_late_content() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // Ten turns of a timer: they only pass while the page is kept running.

@@ -1,6 +1,8 @@
 // Compact DOM outline, not a computed accessibility tree. No input values,
 // page URLs, arbitrary attributes or persistent handles in the result.
+// `shown` is what hidden.js returns: what the page's styles hide is left out.
 (scope, interactive, limit) => {
+  const {gone, veiled, silent, isRemoved} = shown;
   const root = scope ? document.querySelector(scope) : document.body;
   if (!root) throw Error('No matching snapshot root');
   const controls = new Set(['button','link','checkbox','radio','textbox','searchbox',
@@ -12,17 +14,18 @@
     radio:'radio',range:'slider',number:'spinbutton',search:'searchbox'};
   const short = text => (text || '').replace(/\s+/g,' ').trim().slice(0,140);
   const attr = (el,key) => el.getAttribute(key) || '';
-  const hidden = el => el.hasAttribute('hidden') || attr(el,'aria-hidden')==='true' ||
-    /(?:^|;)\s*(display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:;|$)/i.test(attr(el,'style')) ||
+  // Leaves out all that is inside as well. An invisible element is not one of
+  // these, as what is inside it may be visible again.
+  const hidden = el => gone.has(el) || attr(el,'aria-hidden')==='true' ||
     (el.localName==='input' && attr(el,'type').toLowerCase()==='hidden');
   const content = el => {
     let text='';
-    const pending=el ? [el] : [];
+    const pending=el && !isRemoved(el) ? [el] : [];
     while(pending.length && text.length<200) {
       const node=pending.pop();
-      if (node.nodeType===3) text+=node.textContent.slice(0,200);
+      if (node.nodeType===3 && !(veiled.size && veiled.has(node.parentNode))) text+=node.textContent.slice(0,200);
       if (node.nodeType!==1 || hidden(node) ||
-          ['script','style','textarea','input','select','template','noscript'].includes(node.localName)) continue;
+          silent.has(node.localName) || ['textarea','input','select'].includes(node.localName)) continue;
       const children=node.childNodes;
       for(let i=children.length-1;i>=0;i--) pending.push(children[i]);
     }
@@ -61,9 +64,10 @@
     if(hidden(p)) return {nodes,truncated:false};
   while(stack.length) {
     const el=stack.pop(), tag=el.localName;
-    if(hidden(el) || ['script','style','template','noscript'].includes(tag)) continue;
+    if(hidden(el) || silent.has(tag)) continue;
     const children=el.children;
     for(let i=children.length-1;i>=0;i--) stack.push(children[i]);
+    if(veiled.has(el)) continue;
     const type=attr(el,'type').toLowerCase();
     const role=short(attr(el,'role')).split(' ')[0] || (tag==='input' ? inputs[type] || 'textbox' :
       /^h[1-6]$/.test(tag) ? 'heading' : tag==='a' && !el.hasAttribute('href') ? '' : implicit[tag]);

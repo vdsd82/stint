@@ -36,10 +36,11 @@ static FRAMES: AtomicBool = AtomicBool::new(false);
 static ROBOTS: AtomicBool = AtomicBool::new(false);
 
 /// What the tabs of one browser context share, and a login lives in: local
-/// storage, and the client with its cookies and connections.
+/// storage, the service workers, and the client with its cookies and connections.
 #[derive(Clone, Default)]
 pub struct Shared {
     storage: Storage,
+    service_workers: stint_core::ServiceWorkers,
     /// Made by the first load that needs it.
     client: Arc<OnceLock<Client>>,
 }
@@ -47,6 +48,7 @@ impl Shared {
     pub fn new_tab(&self) -> Self {
         Self {
             storage: self.storage.new_tab(),
+            service_workers: self.service_workers.clone(),
             client: self.client.clone(),
         }
     }
@@ -109,6 +111,7 @@ impl Tab {
         std::thread::spawn(move || {
             let mut options = Options {
                 storage: Some(session.storage.clone()),
+                service_workers: Some(session.service_workers.clone()),
                 ..Default::default()
             };
             let mut next = rx.recv();
@@ -256,5 +259,54 @@ impl Tab {
             })))
             .map_err(|_| "Tab closed")?;
         rx.recv().map_err(|_| "No active page".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stint_testing::{FixtureServer, Route};
+
+    #[test]
+    fn tabs_of_a_session_share_its_service_workers() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime
+            .block_on(FixtureServer::start(vec![
+                (
+                    "/",
+                    Route::html("<script>navigator.serviceWorker.register('/sw.js')</script>"),
+                ),
+                (
+                    "/sw.js",
+                    Route::script(
+                        "let count = 0;
+                         onfetch = e => e.respondWith(new Response(`answer ${++count}`));",
+                    ),
+                ),
+                ("/plain", Route::html("<p>plain")),
+            ]))
+            .unwrap();
+        let session = Shared::default();
+        let ask = |tab: &Tab| {
+            crate::query::evaluate(tab, "fetch('/count').then(r => r.text())".into()).unwrap()
+        };
+        let mut tab = Tab::new(runtime.handle(), session.clone());
+        tab.load(&server.url("/")).unwrap();
+        // The page that registered it is not served by it.
+        assert_eq!(ask(&tab), "not found");
+        // The worker's state outlasts the page, and serves scripts that a
+        // caller runs in a page whose load is over.
+        tab.load(&server.url("/plain")).unwrap();
+        assert_eq!(ask(&tab), "answer 1");
+        assert_eq!(ask(&tab), "answer 2");
+        let mut other = Tab::new(runtime.handle(), session.new_tab());
+        other.load(&server.url("/plain")).unwrap();
+        assert_eq!(ask(&other), "answer 3");
+        drop(tab);
+        assert_eq!(ask(&other), "answer 4");
+        // Another session has its own, or none.
+        let mut stranger = Tab::new(runtime.handle(), Shared::default());
+        stranger.load(&server.url("/plain")).unwrap();
+        assert_eq!(ask(&stranger), "not found");
     }
 }

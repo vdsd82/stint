@@ -20,6 +20,7 @@ pub mod node;
 pub mod query;
 pub mod script_boundary;
 pub mod serialize;
+mod style;
 pub mod text;
 
 pub use arena::{Arena, NULL, NodeKey};
@@ -33,7 +34,8 @@ pub use node::{Node, NodeKind};
 pub use query::SelectorList;
 pub use script_boundary::split as split_at_script_end;
 pub use serialize::{to_html, to_inner_html, to_marked_html};
-pub use text::to_text;
+pub use style::{External, Hidden, Sources, Styles, hidden_elements};
+pub use text::{to_text, to_visible_text};
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

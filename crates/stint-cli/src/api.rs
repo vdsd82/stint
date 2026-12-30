@@ -10,7 +10,7 @@ use clap::Args;
 use serde_json::{Value, json};
 use stint_core::resources::{ApiCall, Private};
 use stint_core::shape::{Kind, Shape, is_id};
-use stint_core::{LoadState, Options, loader::Batch};
+use stint_core::{LoadState, Options, Stylesheets, loader::Batch};
 use stint_net::{Client, ClientOptions, Destination, Identity, Request};
 
 use crate::sdk::Language;
@@ -268,6 +268,7 @@ fn observe(args: &Api) -> Result<bool, String> {
     identity.extra_headers = crate::fetch::headers(&args.headers)?;
     let mut options = Options::default().with_identity(identity);
     options.trace_api = true;
+    options.stylesheets = Stylesheets::Skip;
     options.storage = Some(Default::default());
     options.settle = Duration::from_millis(args.settle);
     options.budget.timeout = Duration::from_secs_f64(args.timeout);

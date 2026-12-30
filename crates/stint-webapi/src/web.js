@@ -167,22 +167,57 @@
       else [this.#data, type] = payload(this.body);
       if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
     }
-    clone() { return new Request(this); }
+    get destination() { return ''; }
+    get referrer() { return 'about:client'; }
+    get cache() { return 'default'; }
+    clone() {
+      if (this.#read) throw new TypeError('Body already consumed');
+      return new Request(this);
+    }
+    // The body is read as a response's is.
+    #read = false;
+    get bodyUsed() { return this.#read; }
+    #whole() {
+      if (this.#read) throw new TypeError('Body already consumed');
+      this.#read = this.#data != null;
+      return new Response(this.#data, {headers: this.headers});
+    }
+    async text() { return this.#whole().text(); }
+    async json() { return this.#whole().json(); }
+    async bytes() { return this.#whole().bytes(); }
+    async arrayBuffer() { return this.#whole().arrayBuffer(); }
+    async blob() { return this.#whole().blob(); }
   }
   expose('Request', Request);
 
   class Response {
+    static error() {
+      const response = new Response(null);
+      response.status = 0;
+      response.type = 'error';
+      return response;
+    }
+    static json(data, init = {}) {
+      const headers = new Headers(init.headers);
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+      return new Response(JSON.stringify(data), {...init, headers});
+    }
     #body;
     #used = false;
     constructor(body = '', init = {}) {
       this.redirected = !!init.redirected;
+      let type = '';
       if (body instanceof ReadableStream) this.#stream = body;
-      else this.#body = body == null ? null : body instanceof Uint8Array ? body : new TextEncoder().encode(String(body));
+      else if (body && typeof body === 'object' && !(body instanceof Uint8Array)) [this.#body, type] = payload(body);
+      else this.#body = body ?? null;
+      if (typeof this.#body === 'string') this.#body = new TextEncoder().encode(this.#body);
+      else if (this.#body !== null && !(this.#body instanceof Uint8Array)) this.#body = new TextEncoder().encode(String(this.#body));
       this.status = init.status ?? 200;
       this.statusText = init.statusText ?? '';
       this.type = init.type ?? 'default';
       this.url = init.url ?? '';
       this.headers = new Headers(init.headers);
+      if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     get bodyUsed() { return this.#used || !!this.#stream?.disturbed; }

@@ -35,13 +35,16 @@ pub mod outcome;
 mod page;
 pub mod resources;
 mod scripts;
+pub mod service;
 pub mod shape;
+mod styles;
 mod worker;
 
 pub use budget::Budget;
 pub use loader::load;
-pub use options::Options;
+pub use options::{DEFAULT_VIEWPORT, Options, Stylesheets};
 pub use outcome::{LoadOutcome, LoadState, Timings};
+pub use service::ServiceWorkers;
 
 /// The crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

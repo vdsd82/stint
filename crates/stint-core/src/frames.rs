@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use stint_dom::{Document, NodeKey, import_subtree, import_subtree_as};
+use stint_dom::{Document, NodeKey, Styles, import_subtree_as};
 
 use crate::page::Shown;
 
@@ -35,17 +35,19 @@ pub(crate) fn copy_of(document: &Document) -> (Document, HashMap<NodeKey, NodeKe
 /// Put what each frame shows inside the `iframe` that shows it, so that a
 /// reader of the page's document reads the frames where they are. A
 /// frame's own frames go into the frame first, so the deepest come first.
-/// An `iframe` that has left its document shows nothing.
-pub(crate) fn inline(document: &mut Document, shown: &mut [Shown]) {
+/// An `iframe` that has left its document shows nothing. Each document's
+/// styles are its own: they and those of what shows it do not mix.
+pub(crate) fn inline(document: &mut Document, styles: &mut Styles, shown: &mut [Shown]) {
     for at in (0..shown.len()).rev() {
         let Some((parent, element)) = shown[at].shown_by else {
             continue;
         };
         let (frames, over) = shown.split_at_mut(at);
-        let into: &mut Document = if parent == 0 {
-            document
+        let (into, into_styles): (&mut Document, &mut Styles) = if parent == 0 {
+            (document, styles)
         } else {
-            &mut frames[parent - 1].document
+            let over = &mut frames[parent - 1];
+            (&mut over.document, &mut over.styles)
         };
         let from = &over[0].document;
         if !into.contains(element) {
@@ -60,10 +62,17 @@ pub(crate) fn inline(document: &mut Document, shown: &mut [Shown]) {
                 from.document_element()
                     .unwrap_or_else(|| from.document_node())
             });
+        let mut keys = HashMap::new();
         for child in from.children(root).collect::<Vec<_>>() {
-            if let Some(copy) = import_subtree(into, from, child) {
+            if let Some(copy) = import_subtree_as(into, from, child, &mut keys) {
                 into.append_child(element, copy);
             }
+        }
+        into_styles.adopt(&over[0].styles, &keys);
+        // The frame's `html` and `body` are not copied, but may hide it.
+        let (displayed, visible) = over[0].styles.state(from, root);
+        if !displayed || !visible {
+            into_styles.hide(element, !displayed);
         }
     }
 }

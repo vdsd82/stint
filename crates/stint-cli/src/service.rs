@@ -195,7 +195,8 @@ impl Request {
         let mut data = if custom || !self.fields.is_empty() {
             let options = json!({"fields":self.fields.iter().collect::<Vec<_>>(),"rows":self.rows,
                 "limit":self.limit.unwrap_or(100),"formats":self.formats});
-            evaluate(format!("({})({})", include_str!("extract.js"), options))?
+            let script = include_str!("extract.js");
+            query::extract(tab, self.html.as_deref(), script, options.to_string())?
         } else {
             json!({})
         };
@@ -205,16 +206,23 @@ impl Request {
         for format in &self.formats {
             let key = format.as_str();
             data[key] = match key {
-                "text" if self.html.is_some() => Value::String(stint_dom::to_text(
-                    &stint_dom::parse_html(self.html.as_ref().unwrap().as_bytes()).document,
-                    None,
-                )),
+                "text" if self.html.is_some() => {
+                    let html = self.html.as_deref().unwrap_or_default();
+                    let document = stint_dom::parse_html(html.as_bytes()).document;
+                    let styles = stint_dom::Styles::in_document(&document, tab.size);
+                    Value::String(stint_dom::to_visible_text(&document, &styles))
+                }
                 "html" if self.html.is_some() => {
                     evaluate("document.documentElement.outerHTML".into())?
                 }
-                "links" | "tables" | "metadata" | "markdown" if self.html.is_some() => evaluate(
-                    format!("({})({}, null)", include_str!("query.js"), json!(key)),
-                )?,
+                "links" | "tables" | "metadata" | "markdown" if self.html.is_some() => {
+                    query::extract(
+                        tab,
+                        self.html.as_deref(),
+                        include_str!("query.js"),
+                        format!("{}, null", json!(key)),
+                    )?
+                }
                 "png" | "jpeg" | "pdf" => Value::String(
                     String::from_utf8(render::snapshot(tab, key, true, tab.size, self.settle > 0)?)
                         .map_err(|e| e.to_string())?,
@@ -330,5 +338,121 @@ pub fn dispatch(
             }
         }
         _ => missing(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stint_testing::{FixtureServer, Route};
+
+    const PAGE: &str = r##"<html><head><title>Shop</title><style>
+        .gone { display: none } .veiled { visibility: hidden } .back { visibility: visible }
+        @media (max-width: 600px) { .wide { display: none } }
+        </style><noscript><i>no scripts</i></noscript></head><body><noscript><p>turned off</p></noscript>
+        <h2 class="gone">secret heading</h2><h2>Tea</h2>
+        <article class="gone"><h1>secret article</h1></article>
+        <article><nav><h1>menu</h1></nav><h1 class="gone">secret title</h1><h1>Green tea</h1>
+          <p class="gone">secret paragraph</p><p class="veiled">secret veil <b class="back">fresh</b></p>
+          <p class="wide">wide only</p> <p hidden style="display: block">shown again</p>
+          <ul><li class="veiled">secret item</li><li>leaf</li></ul>
+          <pre>a  <i class="gone">secret code</i>b</pre></article>
+        <div class="offer"><s class="gone" data-id="7">secret price</s><s>9</s><script>let secret</script></div>
+        <table><tr class="gone"><td>secret row</td></tr><tr><td>x</td><td class="gone">secret cell</td></tr></table>
+        <a href="/secret-free"><span class="gone">secret link</span>more</a>
+        </body></html>"##;
+
+    fn ask() -> Value {
+        json!({"formats":["text","markdown","article","headings","tables","links"],"limit":2,
+            "rows":".offer","fields":{
+                "price":{"selector":"s"},"prices":{"selector":"s","all":true},
+                "id":{"selector":"s","attribute":"data-id"},"code":{"selector":"script"},
+                "none":{"selector":".gone"},"whole":{}}})
+    }
+
+    fn check(data: &Value) {
+        assert_eq!(
+            data["fields"],
+            json!([{"price":"9","prices":["9"],"id":"7","code":"let secret","none":null,"whole":"9"}])
+        );
+        assert_eq!(
+            data["headings"],
+            json!([{"level":2,"text":"Tea"},{"level":1,"text":"menu"}])
+        );
+        assert_eq!(data["tables"], json!([[["x"]]]));
+        assert_eq!(data["links"][0]["text"], "more");
+        assert_eq!(data["article"]["title"], "Green tea");
+        assert_eq!(
+            data["article"]["text"],
+            "Green tea fresh wide only shown again leaf a b"
+        );
+        let markdown = data["markdown"].as_str().unwrap();
+        for kept in [
+            "## Tea",
+            "# Green tea",
+            "**fresh**",
+            "wide only",
+            "- leaf",
+            "a  b",
+            "[more](",
+        ] {
+            assert!(markdown.contains(kept), "{kept}: {markdown}");
+        }
+        for format in ["text", "markdown", "article", "headings", "tables"] {
+            let read = data[format].to_string();
+            assert!(
+                !read.contains("secret ") && !read.contains("turned off"),
+                "{read}"
+            );
+        }
+        assert!(!markdown.contains("- \n"), "{markdown}");
+    }
+
+    #[test]
+    fn supplied_html_is_read_without_what_its_styles_hide() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut request = ask();
+        request["html"] = json!(PAGE);
+        let mut sessions = HashMap::new();
+        let (status, answer) = dispatch(rt.handle(), &mut sessions, "POST", "parse", request);
+        assert_eq!(status, 200, "{answer}");
+        check(&answer["data"]);
+    }
+
+    #[test]
+    fn a_loaded_page_is_read_as_it_stands_and_for_its_viewport() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // The script hides and adds elements after the page was parsed.
+        let page = PAGE
+            .replace(
+                "</body>",
+                "<h2 id=late>secret late</h2><script>late.className='gone';\
+             document.body.prepend(document.createElement('hr'))</script></body>",
+            )
+            .replace(
+                "late.className",
+                "document.getElementById('late').className",
+            );
+        let routes = vec![("/", Route::html(&page))];
+        let server = rt.block_on(FixtureServer::start(routes)).unwrap();
+        let mut sessions = HashMap::new();
+        let mut request = ask();
+        request["url"] = json!(server.url("/"));
+        let (status, answer) = dispatch(
+            rt.handle(),
+            &mut sessions,
+            "POST",
+            "scrape",
+            request.clone(),
+        );
+        assert_eq!(status, 200, "{answer}");
+        check(&answer["data"]);
+
+        request["viewport"] = json!([500, 800]);
+        let (_, answer) = dispatch(rt.handle(), &mut sessions, "POST", "scrape", request);
+        for format in ["text", "markdown", "article"] {
+            let read = answer["data"][format].to_string();
+            assert!(!read.contains("wide only"), "{read}");
+        }
     }
 }

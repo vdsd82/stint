@@ -20,7 +20,7 @@ use stint_webapi::cookies::Cookies;
 use stint_webapi::modules::Import;
 use stint_webapi::resources::Pending;
 use stint_webapi::structured_clone::Sent;
-use stint_webapi::{ConsoleEntry, Level, Realm, RealmOptions, TimerRun, World};
+use stint_webapi::{ConsoleEntry, Level, Realm, RealmError, RealmOptions, TimerRun, World};
 
 use crate::budget::Budget;
 use crate::resources::{Downloads, Reply};
@@ -263,20 +263,23 @@ fn run(
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
 ) {
-    let started = start.started;
-    let budget = start.budget;
-    let url = start.url;
-    let module = start.module;
-    let mut options = start.options;
-    options.url = url.clone();
-    options.worker = true;
-    options.module_worker = module;
-    let mut engine = Engine::new(&EngineOptions {
-        platform: stint_js::platform::headless_defaults(),
-        ..Default::default()
+    let (started, budget) = (start.started, start.budget);
+    let (url, module) = (start.url, start.module);
+    let made = Worker::new(Setup {
+        url: url.clone(),
+        module,
+        options: start.options,
+        budget,
+        started,
+        name: start.name,
+        cookies: start.cookies,
+        client: &start.client,
+        io: &start.io,
+        stop: Arc::clone(&stop),
+        said: &said,
     });
-    let realm = match Realm::create(&mut engine, &options) {
-        Ok(realm) => realm,
+    let mut worker = match made {
+        Ok(worker) => worker,
         Err(why) => {
             let _ = said.send(Said::Uncaught(Uncaught {
                 text: format!("Uncaught {why}"),
@@ -289,90 +292,22 @@ fn run(
             return;
         }
     };
-    let watched = Watched {
-        stop: Arc::clone(&stop),
-        ..Watched::default()
-    };
-    let mut watchdog = Watchdog::start(
-        engine.stopper(),
-        &watched,
-        budget.timeout,
-        budget.script_time,
-        started,
-    );
-    let client = start.client;
-    let io = start.io;
-    let origin = realm.with_world(&mut engine, |world| {
-        crate::loader::configure_network(world, &client, &io, budget, started);
-        world.window_name = start.name;
-        world.cookies = start.cookies;
-        world.origin()
-    });
-
-    // `importScripts` fetches in place, on this thread. What the fetch has
-    // to say is kept aside for the loop, as the world is borrowed meanwhile.
-    let aside = Arc::new(Mutex::new(Vec::new()));
-    {
-        let aside = Arc::clone(&aside);
-        let (client, io, referrer, origin) = (
-            client.clone(),
-            io.clone(),
-            options.referrer.clone(),
-            origin.clone(),
-        );
-        let stop = Arc::clone(&stop);
-        realm.with_world(&mut engine, |world| {
-            world.worker.import = Some(Box::new(move |target| {
-                let mut fetcher = Fetcher {
-                    client: &client,
-                    io: &io,
-                    budget,
-                    elapsed: &|| started.elapsed(),
-                    stopped: &|| stop.load(Ordering::Acquire),
-                    said: Vec::new(),
-                };
-                let site = Site {
-                    url: &referrer,
-                    origin: &origin,
-                };
-                let code = fetcher.script(target, false, site, None, None);
-                said_along(&aside, &mut fetcher.said);
-                // The reason has been said for the console.
-                code.map_err(|()| String::new())
-            }));
-        });
-    }
-
-    let mut worker = Worker {
-        engine,
-        realm,
-        watched,
-        said: &said,
-        pending: Vec::new(),
-        client: &client,
-        io: &io,
-        url: url.clone(),
-        referrer: options.referrer.clone(),
-        origin,
-        stop: Arc::clone(&stop),
-        started,
-        budget,
-    };
-    let mut downloads = Downloads::default();
-    let mut timers = 0;
-    let mut imports = 0;
-    let timers_run = start.timers;
     if module {
         worker.module(&url, start.code, None);
     } else {
         match start.code {
-            Some(code) => worker.classic(&code),
+            Some(code) => {
+                worker.classic(&code);
+            }
             None => match worker.fetch(&url, false) {
-                Ok(code) => worker.classic(&code),
+                Ok(code) => {
+                    worker.classic(&code);
+                }
                 Err(()) => worker.failed(),
             },
         }
     }
+    let mut work = Work::new(start.timers);
     // The page is told each time the worker has dealt with all it was
     // given, which is when what the page asked of it is answered, whatever
     // the worker still has pending of its own.
@@ -397,70 +332,28 @@ fn run(
         if worker.ended() {
             break;
         }
-        let mut went = false;
-        // An import a module asked for while running.
-        if let Some(request) = worker.world(|world| world.modules.pending.pop_front()) {
-            imports += 1;
-            if imports > budget.max_scripts {
-                break;
-            }
-            let url = request.url.clone();
-            worker.module(&url, None, Some(request));
-            went = true;
-        }
-        // What the script asked the network for.
-        let origin = worker.origin.clone();
-        // A worker is the one frame of its own page here.
-        let taking = || {
-            worker
-                .world(|world| world.requests.pop_front())
-                .map(|request| (0, request, url.clone(), origin.clone()))
-        };
-        if !downloads.launch(budget, &client, &io, taking) {
+        let turn = worker.turn(&mut work);
+        if matches!(turn, Turn::Spent | Turn::Stopped) {
             break;
         }
-        if let Some((_, request, reply)) = downloads.poll() {
-            worker.deliver(request, reply);
-            went = true;
-        }
-        // The timers that fell due.
-        if timers_run && timers < budget.max_timers {
-            match worker.timer() {
-                TimerRun::Ran => {
-                    timers += 1;
-                    went = true;
-                }
-                TimerRun::Stopped => break,
-                TimerRun::None => {}
-            }
-        }
-        worker.flush(&aside);
+        worker.flush();
         if worker.ended() || worker.world(|world| world.worker.closing) {
             break;
         }
-        let (next, asks, imports_left) = worker.world(|world| {
-            (
-                world.next_timer(),
-                world.requests.len(),
-                world.modules.pending.len(),
-            )
-        });
-        let work = went
-            || asks > 0
-            || imports_left > 0
-            || downloads.active()
-            || (timers_run && next.is_some() && timers < budget.max_timers);
-        busy.store(work, Ordering::Release);
+        // A timer to come is work of its own too.
+        busy.store(!matches!(turn, Turn::Quiet(None)), Ordering::Release);
         if !answered {
             answered = true;
             let _ = said.send(Said::Idle);
         }
-        if work {
-            if !went {
+        let next = match turn {
+            Turn::Quiet(next) => next,
+            Turn::Busy => {
                 std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
-            continue;
-        }
+            _ => continue,
+        };
         // Nothing to do until the page says something, a timer falls due,
         // or the load is over.
         let wake = match (next, deadline) {
@@ -476,10 +369,49 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    worker.flush(&aside);
-    // The watchdog ends before the isolate it watches does.
-    watchdog.stop();
+    worker.flush();
     let _ = said.send(Said::Exited);
+}
+
+/// What a worker's own script keeps it at.
+pub(crate) struct Work {
+    downloads: Downloads,
+    /// Whether timers run at all.
+    timers: bool,
+    ran: usize,
+    imports: usize,
+}
+
+impl Work {
+    pub fn new(timers: bool) -> Self {
+        Self {
+            downloads: Downloads::default(),
+            timers,
+            ran: 0,
+            imports: 0,
+        }
+    }
+
+    /// Count from nothing again, for another load.
+    pub fn renew(&mut self) {
+        self.downloads.renew();
+        self.ran = 0;
+        self.imports = 0;
+    }
+}
+
+/// What came of one look at a worker's own work.
+pub(crate) enum Turn {
+    /// Some of it was done.
+    Went,
+    /// It is on its way.
+    Busy,
+    /// There is none, until the next timer if there is one.
+    Quiet(Option<Instant>),
+    /// The worker has done all that its budget lets it.
+    Spent,
+    /// V8 stopped a script.
+    Stopped,
 }
 
 /// Keep what a fetch said for the loop to pass on.
@@ -492,7 +424,9 @@ fn said_along(aside: &Mutex<Vec<(Level, String)>>, said: &mut Vec<(Level, String
 
 /// One worker, on its own thread: its isolate and realm, and what it has
 /// to say to its page.
-struct Worker<'a> {
+pub(crate) struct Worker<'a> {
+    /// Ends before the isolate it watches does.
+    watchdog: Watchdog,
     engine: Engine,
     realm: Realm,
     watched: Watched,
@@ -509,10 +443,233 @@ struct Worker<'a> {
     stop: Arc<AtomicBool>,
     started: Instant,
     budget: Budget,
+    /// What `importScripts` had to say, which runs while the world is
+    /// borrowed.
+    aside: Arc<Mutex<Vec<(Level, String)>>>,
+    /// It has used up what one load may use.
+    spent: bool,
 }
 
-impl Worker<'_> {
-    fn world<R>(&mut self, f: impl FnOnce(&mut World) -> R) -> R {
+/// What a worker is made with, whichever kind it is.
+pub(crate) struct Setup<'a> {
+    pub url: String,
+    pub module: bool,
+    /// What the worker is to say of itself: what its page says.
+    pub options: RealmOptions,
+    pub budget: Budget,
+    pub started: Instant,
+    pub name: String,
+    pub cookies: Option<Arc<dyn Cookies>>,
+    pub client: &'a Client,
+    pub io: &'a tokio::runtime::Handle,
+    pub stop: Arc<AtomicBool>,
+    pub said: &'a Sender<Said>,
+}
+
+impl<'a> Worker<'a> {
+    /// An isolate with a worker's realm, ready for its script.
+    pub fn new(setup: Setup<'a>) -> Result<Self, RealmError> {
+        let mut options = setup.options;
+        options.url = setup.url.clone();
+        options.worker = true;
+        options.module_worker = setup.module;
+        let mut engine = Engine::new(&EngineOptions {
+            platform: stint_js::platform::headless_defaults(),
+            ..Default::default()
+        });
+        let realm = Realm::create(&mut engine, &options)?;
+        let watched = Watched {
+            stop: Arc::clone(&setup.stop),
+            ..Watched::default()
+        };
+        let (budget, started) = (setup.budget, setup.started);
+        let watchdog = Watchdog::start(
+            engine.stopper(),
+            &watched,
+            budget.timeout,
+            budget.script_time,
+            started,
+        );
+        let origin = realm.with_world(&mut engine, |world| {
+            world.window_name = setup.name;
+            world.cookies = setup.cookies;
+            world.origin()
+        });
+        let mut worker = Self {
+            watchdog,
+            engine,
+            realm,
+            watched,
+            said: setup.said,
+            pending: Vec::new(),
+            client: setup.client,
+            io: setup.io,
+            url: setup.url,
+            referrer: options.referrer,
+            origin,
+            stop: setup.stop,
+            started,
+            budget,
+            aside: Arc::default(),
+            spent: false,
+        };
+        worker.connect();
+        Ok(worker)
+    }
+
+    /// Let the worker's scripts reach the network, by the clock of the load
+    /// it is part of now.
+    fn connect(&mut self) {
+        let (client, io, budget, started) = (
+            self.client.clone(),
+            self.io.clone(),
+            self.budget,
+            self.started,
+        );
+        let (referrer, origin) = (self.referrer.clone(), self.origin.clone());
+        let (aside, stop) = (Arc::clone(&self.aside), Arc::clone(&self.stop));
+        self.world(|world| {
+            crate::loader::configure_network(world, &client, &io, budget, started, None);
+            // `importScripts` fetches in place, on this thread. What the
+            // fetch has to say is kept aside for the loop, as the world is
+            // borrowed meanwhile.
+            world.worker.import = Some(Box::new(move |target| {
+                let mut fetcher = Fetcher {
+                    client: &client,
+                    io: &io,
+                    budget,
+                    elapsed: &|| started.elapsed(),
+                    stopped: &|| stop.load(Ordering::Acquire),
+                    said: Vec::new(),
+                };
+                let site = Site {
+                    url: &referrer,
+                    origin: &origin,
+                };
+                let code = fetcher.script(target, false, site, None, None);
+                said_along(&aside, &mut fetcher.said);
+                // The reason has been said for the console.
+                code.map_err(|()| String::new())
+            }));
+        });
+    }
+
+    /// Make it a service worker, which `host` answers.
+    pub fn become_service(
+        &mut self,
+        storage: stint_webapi::storage::Storage,
+        host: Box<dyn stint_webapi::service::Scope>,
+    ) {
+        self.world(|world| world.storage = storage);
+        self.realm.serve_worker(&mut self.engine, host);
+    }
+
+    /// Dispatch one of a service worker's events.
+    pub fn serve(&mut self, id: u64, event: &stint_webapi::service::Event) {
+        self.script(|realm, engine| realm.serve(engine, id, event));
+    }
+
+    /// The worker is part of another load from here on, which began at
+    /// `started`, and may use as much again.
+    pub fn lease(&mut self, started: Instant) {
+        self.started = started;
+        self.spent = false;
+        self.connect();
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        self.watchdog.stop();
+        self.watchdog = Watchdog::start(
+            self.engine.stopper(),
+            &self.watched,
+            self.budget.timeout,
+            self.budget.script_time,
+            self.started,
+        );
+    }
+
+    /// Whether V8 stopped a script of the worker's.
+    pub fn interrupted(&self) -> bool {
+        self.watched.interrupted.load(Ordering::Acquire) || self.engine.out_of_memory()
+    }
+
+    /// Let scripts run again after V8 stopped one. `false` when the worker
+    /// has no memory left to run them in.
+    pub fn recover(&mut self) -> bool {
+        if self.engine.out_of_memory() {
+            return false;
+        }
+        // Not while the watchdog may still be about to stop one.
+        self.watchdog.stop();
+        self.engine.cancel_termination();
+        self.watched.interrupted.store(false, Ordering::Release);
+        self.watch();
+        true
+    }
+
+    /// Let nothing more run until the next load.
+    pub fn exhaust(&mut self) {
+        self.spent = true;
+    }
+
+    /// Do some of what the worker's script asked for: an import, a fetch, a
+    /// timer.
+    pub fn turn(&mut self, work: &mut Work) -> Turn {
+        let mut went = false;
+        // An import a module asked for while running.
+        if let Some(request) = self.world(|world| world.modules.pending.pop_front()) {
+            work.imports += 1;
+            if work.imports > self.budget.max_scripts {
+                return Turn::Spent;
+            }
+            let url = request.url.clone();
+            self.module(&url, None, Some(request));
+            went = true;
+        }
+        // What the script asked the network for. A worker is the one frame
+        // of its own page here.
+        let (url, origin) = (self.url.clone(), self.origin.clone());
+        let (budget, client, io) = (self.budget, self.client, self.io);
+        let taking = || {
+            self.world(|world| world.requests.pop_front())
+                .map(|request| (0, request, url.clone(), origin.clone()))
+        };
+        if !work.downloads.launch(budget, client, io, taking) {
+            return Turn::Spent;
+        }
+        if let Some((_, request, reply)) = work.downloads.poll() {
+            self.deliver(request, reply);
+            went = true;
+        }
+        // The timers that fell due.
+        if work.timers && work.ran < budget.max_timers {
+            match self.timer() {
+                TimerRun::Ran => {
+                    work.ran += 1;
+                    went = true;
+                }
+                TimerRun::Stopped => return Turn::Stopped,
+                TimerRun::None => {}
+            }
+        }
+        let (next, asks) = self.world(|world| {
+            (
+                world.next_timer(),
+                world.requests.len() + world.modules.pending.len(),
+            )
+        });
+        let next = next.filter(|_| work.timers && work.ran < budget.max_timers);
+        if went {
+            Turn::Went
+        } else if asks > 0 || work.downloads.active() {
+            Turn::Busy
+        } else {
+            Turn::Quiet(next)
+        }
+    }
+
+    pub fn world<R>(&mut self, f: impl FnOnce(&mut World) -> R) -> R {
         self.realm.with_world(&mut self.engine, f)
     }
 
@@ -552,8 +709,9 @@ impl Worker<'_> {
 
     /// Whether nothing more runs: the page is done with the worker, or
     /// the load is.
-    fn ended(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+    pub fn ended(&self) -> bool {
+        self.spent
+            || self.stop.load(Ordering::Acquire)
             || self.watched.interrupted.load(Ordering::Acquire)
             || self.started.elapsed() >= self.budget.timeout
     }
@@ -608,9 +766,11 @@ impl Worker<'_> {
     }
 
     /// The classic script, fetched or held.
-    fn classic(&mut self, code: &str) {
+    /// `false` when it threw.
+    pub fn classic(&mut self, code: &str) -> bool {
         let url = self.url.clone();
-        self.script(|realm, engine| realm.eval(engine, code, &url).map(|_| ()));
+        self.script(|realm, engine| realm.eval(engine, code, &url).map(|_| ()))
+            .is_some()
     }
 
     /// Build the graph with `root` in it and run it, as the loader does
@@ -618,7 +778,12 @@ impl Worker<'_> {
     /// `code` is the root's source when the page holds it, as for a blob
     /// URL. `request` is the dynamic import waiting for `root`, if that
     /// is what asked. `false` when some of the graph could not be had.
-    fn module(&mut self, root: &str, mut code: Option<String>, request: Option<Import>) -> bool {
+    pub fn module(
+        &mut self,
+        root: &str,
+        mut code: Option<String>,
+        request: Option<Import>,
+    ) -> bool {
         let document = self.realm.options().url.clone();
         let mut stack = vec![root.to_owned()];
         let mut seen = HashSet::new();
@@ -720,7 +885,7 @@ impl Worker<'_> {
     /// Hand the page what the worker has said and posted since last asked,
     /// in the order it happened: the console, then messages, then errors
     /// nothing caught.
-    fn flush(&mut self, aside: &Mutex<Vec<(Level, String)>>) {
+    pub fn flush(&mut self) {
         let (console, posted) = self.world(|world| {
             (
                 world.take_console(),
@@ -729,7 +894,7 @@ impl Worker<'_> {
         });
         let mut console = console;
         console.extend(
-            aside
+            self.aside
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .drain(..)

@@ -16,14 +16,8 @@ pub fn read(
     interactive: bool,
     limit: u64,
 ) -> Result<Value, String> {
-    query::evaluate(
-        tab,
-        format!(
-            "({})({}, {interactive}, {limit})",
-            include_str!("snapshot.js"),
-            json!(scope)
-        ),
-    )
+    let arguments = format!("{}, {interactive}, {limit}", json!(scope));
+    query::extract(tab, None, include_str!("snapshot.js"), arguments)
 }
 fn index(outline: &Value) -> BTreeMap<&str, &Value> {
     outline["nodes"]

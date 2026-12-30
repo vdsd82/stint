@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
-use stint_core::{Budget, LoadOutcome, LoadState, Options, loader::Batch};
+use stint_core::{Budget, LoadOutcome, LoadState, Options, Stylesheets, loader::Batch};
 use stint_net::{Browser, ClientOptions, Identity, Platform, ProxySetting};
 
 /// What to print for a page.
@@ -117,7 +117,8 @@ pub struct Fetch {
     #[arg(long)]
     pub no_timers: bool,
 
-    /// Don't let scripts make dedicated workers: a page then sees no `Worker`.
+    /// Don't let scripts make workers: a page then sees no `Worker` and no
+    /// `navigator.serviceWorker`.
     #[arg(long)]
     pub no_workers: bool,
 
@@ -126,6 +127,11 @@ pub struct Fetch {
     /// element whose window shows nothing.
     #[arg(long)]
     pub frames: bool,
+
+    /// Don't fetch external stylesheets. `--dump text` reads them to leave
+    /// out text they hide; no other dump fetches them.
+    #[arg(long)]
+    pub no_stylesheets: bool,
 
     /// Ask the server every time, keeping no answer from earlier in the
     /// session however its headers say it may be kept.
@@ -197,7 +203,14 @@ impl Fetch {
             timers: !self.no_timers,
             settle: Duration::from_millis(self.settle),
             workers: !self.no_workers,
+            // The pages of one run share theirs, as they do their storage.
+            service_workers: Some(Default::default()),
             frames: self.frames,
+            stylesheets: match self.dump {
+                Dump::Text if !self.no_stylesheets => Stylesheets::All,
+                Dump::Text => Stylesheets::Page,
+                Dump::Html | Dump::None => Stylesheets::Skip,
+            },
         })
     }
 }
@@ -362,6 +375,9 @@ struct Report<'a> {
     error: Option<&'a str>,
     scripts: usize,
     timers: usize,
+    /// Timers still pending when the load ended. Each may change the page
+    /// later, so a `loaded` page with pending timers may not be complete.
+    pending_timers: usize,
     /// The addresses of the frames the page showed, when it showed any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     frames: Vec<&'a str>,
@@ -405,6 +421,7 @@ impl<'a> Report<'a> {
             error: outcome.error.as_deref(),
             scripts: outcome.scripts,
             timers: outcome.timers,
+            pending_timers: outcome.pending_timers,
             frames: outcome.frames.iter().map(String::as_str).collect(),
             timings: Timings {
                 response_ms: outcome.timings.response.map(millis),
