@@ -119,6 +119,25 @@ fn send(stream: &mut TcpStream, status: u16, body: Value, session: Option<&str>)
     answer(stream, status, "application/json", data.as_bytes(), session)
 }
 
+/// Answer a request that was not read to its end. Closing with some of it
+/// unread may take the answer back before it is seen, so what is still to
+/// come is read, for a while.
+fn refuse(stream: &mut TcpStream, status: u16, body: Value) -> io::Result<()> {
+    send(stream, status, body, None)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let start = std::time::Instant::now();
+    let mut rest = [0u8; 16384];
+    while start.elapsed() < Duration::from_secs(2) {
+        // It has been answered, whatever becomes of the rest.
+        match stream.read(&mut rest) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn answer(
     stream: &mut TcpStream,
     status: u16,
@@ -247,9 +266,9 @@ impl Server {
             Ok(()) => {}
             Err(401) => {
                 let error = json!({"error":"Send the token this server was started with, as Authorization: Bearer","code":"unauthorized"});
-                return send(stream, 401, error, None);
+                return refuse(stream, 401, error);
             }
-            Err(status) => return send(stream, status, Value::Null, None),
+            Err(status) => return refuse(stream, status, Value::Null),
         }
         let size = header("content-length")
             .unwrap_or("0")
@@ -257,7 +276,7 @@ impl Server {
             .map_err(io::Error::other)?;
         if size > 2 * 1024 * 1024 {
             let error = json!({"error":"A request may hold 2 MiB","code":"too_large"});
-            return send(stream, 413, error, None);
+            return refuse(stream, 413, error);
         }
         let mut body = vec![0u8; size];
         let received = (used - end).min(size);

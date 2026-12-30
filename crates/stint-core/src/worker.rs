@@ -254,9 +254,12 @@ impl Pool {
 
     /// Whether an answer from a worker is pending. A load always waits
     /// for that: it is what the page asked of the worker. One that has not
-    /// begun gives none while the others only idle.
+    /// begun gives none while the others only idle, but does once one that
+    /// was ended makes room for it.
     pub fn waiting(&self) -> bool {
-        self.begun().any(|worker| !worker.ended && worker.waiting)
+        let queued = self.running.iter().any(|worker| worker.held.is_some());
+        self.begun()
+            .any(|worker| if worker.ended { queued } else { worker.waiting })
     }
 
     /// Whether a worker is at something it asked for itself, as a page's

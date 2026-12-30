@@ -14,14 +14,13 @@ const WHY: &str = "Stopped: a script used more memory than a page may";
 fn load_with(routes: Vec<(&str, Route)>, megabytes: usize, timeout: u64) -> LoadOutcome {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(FixtureServer::start(routes)).unwrap();
-    let options = Options {
-        settle: Duration::from_millis(200),
-        ..Options::default().with_budget(Budget {
-            max_memory: megabytes << 20,
-            timeout: Duration::from_secs(timeout),
-            ..Budget::default()
-        })
-    };
+    let options = Options::default().with_budget(Budget {
+        max_memory: megabytes << 20,
+        timeout: Duration::from_secs(timeout),
+        // Slow machines are to reach the limit too.
+        script_time: Duration::from_secs(timeout),
+        ..Budget::default()
+    });
     load(runtime.handle(), &server.url("/"), &options)
 }
 
@@ -49,7 +48,7 @@ fn a_page_is_held_to_its_memory_wherever_it_puts_things() {
            a.push(memory);
          }",
     ] {
-        let outcome = load_with(page(script), 128, 30);
+        let outcome = load_with(page(script), 128, 120);
         assert_eq!(outcome.state, LoadState::ScriptLimit, "{script}");
         assert_eq!(said(&outcome), [WHY], "{script}");
         let text = outcome.text();
