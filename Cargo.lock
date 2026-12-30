@@ -1835,6 +1835,7 @@ name = "stint-core"
 version = "0.1.1"
 dependencies = [
  "bytes",
+ "rustc-hash",
  "serde_json",
  "stint-dom",
  "stint-js",
@@ -1855,6 +1856,7 @@ dependencies = [
  "html5ever",
  "markup5ever",
  "precomputed-hash",
+ "rustc-hash",
  "selectors",
 ]
 
@@ -1862,6 +1864,7 @@ dependencies = [
 name = "stint-js"
 version = "0.1.1"
 dependencies = [
+ "rustc-hash",
  "v8",
 ]
 
@@ -1871,6 +1874,8 @@ version = "0.1.1"
 dependencies = [
  "bytes",
  "cookie",
+ "serde",
+ "serde_json",
  "stint-testing",
  "thiserror 2.0.24",
  "tokio",
@@ -1899,6 +1904,7 @@ dependencies = [
  "html5ever",
  "png",
  "ring",
+ "rustc-hash",
  "serde_json",
  "stint-codegen",
  "stint-dom",

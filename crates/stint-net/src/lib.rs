@@ -28,9 +28,10 @@ mod limiter;
 mod request;
 mod response;
 mod robots;
+mod watch;
 
 pub use bytes::Bytes;
-pub use client::{Client, ClientOptions, ProxySetting};
+pub use client::{Client, ClientOptions, ProxySetting, like};
 pub use cookies::Jar;
 pub use destination::Destination;
 pub use error::{ErrorKind, NetError};
@@ -38,3 +39,4 @@ pub use identity::{Browser, HONEST_USER_AGENT, Identity, Platform};
 pub use request::{Credentials, Request};
 pub use response::{Body, Response};
 pub use robots::Rules;
+pub use watch::{Changes, Ending, Verdict, Watch};

@@ -78,6 +78,10 @@ fn elements_are_globals_by_their_ids() {
             r#"[5,"box"]"#,
         ),
         (
+            "() => { const e = document.createElement('p'); e.style = 'color: red'; e.classList = 'a b'; return [e.style.color, e.className]; }",
+            r#"["red","a b"]"#,
+        ),
+        (
             "() => { const d = make('<b id=location></b>'); document.body.append(d); const is = typeof location.href; d.remove(); return is; }",
             r#""string""#,
         ),

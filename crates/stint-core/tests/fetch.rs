@@ -1659,3 +1659,138 @@ fn a_clone_of_a_long_response_is_read_to_its_end() {
         ["1000000 1000000", "1000000", "1000000 1000000 1000000"]
     );
 }
+
+#[test]
+fn a_loaded_page_that_is_written_anew_loads_again() {
+    // `setContent` of the browser automation tools is made of this. The
+    // answers are Chromium's.
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/page",
+            Route::html(
+                r##"<p id=old>old</p><script>
+setTimeout(() => {
+  const old = document.querySelector("#old");
+  addEventListener("load", () => console.log("load", document.readyState));
+  console.log(document.open() === document, document.documentElement, document.readyState);
+  document.write("<title>new</title><p>one</p><script>document.write('<i>in</i>');" +
+    "console.log(document.querySelectorAll('i,u').length)</scr" + "ipt><u>after</u>");
+  console.log(document.querySelector("p").textContent, old.isConnected, document.title);
+  document.write("<script src=/late.js></scr" + "ipt><b>two</b>");
+  document.close();
+}, 0);
+</script>"##,
+            ),
+        ),
+        (
+            "/late.js",
+            Route::script("console.log('late', document.readyState)"),
+        ),
+        // One that comes from a file cannot take the page's place.
+        (
+            "/kept",
+            Route::html("<p>kept</p><script defer src=/writes.js></script>"),
+        ),
+        ("/writes.js", Route::script("document.write('<p>lost</p>')")),
+    ]);
+    let outcome = pages.load(&server.url("/page"), Options::default());
+    assert_eq!(outcome.text(), "one\ninaftertwo\n");
+    assert_eq!(
+        said(&outcome),
+        [
+            "true null loading",
+            "1",
+            "one false new",
+            "late loading",
+            "load complete"
+        ]
+    );
+    let outcome = pages.load(&server.url("/kept"), Options::default());
+    assert_eq!(outcome.text(), "kept\n");
+}
+
+#[test]
+fn a_page_is_left_for_the_one_its_scripts_or_its_refresh_name() {
+    let pages = Pages::new();
+    let to = |script: &str| Route::html(&format!("<p>one</p><script>{script}</script><p>rest"));
+    let refresh = |content: &str| {
+        Route::html(&format!(
+            "<meta http-equiv=Refresh content=\"{content}\"><p>one"
+        ))
+    };
+    let ask = "<p>end</p><script>console.log(location.pathname + location.search, document.referrer.split('/').pop())</script>";
+    let server = pages.server(vec![
+        ("/end", Route::html(ask)),
+        ("/href", to("location.href = '/end'; console.log('lost')")),
+        ("/assign", to("location.assign('end')")),
+        ("/replace", to("location.replace('/end')")),
+        ("/window", to("window.location = '/end'")),
+        ("/document", to("document.location = '/end'")),
+        ("/part", to("location.pathname = '/end'")),
+        ("/last", to("location = '/no'; location = '/end'")),
+        ("/loaded", to("onload = () => location = '/end'")),
+        ("/late", to("setTimeout(() => location = '/end', 20)")),
+        ("/meta", refresh("0; url=/end")),
+        (
+            "/search",
+            to("if (!location.search) location.search = 'a=1'"),
+        ),
+        (
+            "/again",
+            to("if (!document.cookie) { document.cookie = 'been=1'; location.reload(); }"),
+        ),
+        ("/slow", refresh("30;url=/end")),
+        ("/itself", refresh("0")),
+        (
+            "/hash",
+            to("location = '#there'; console.log(location.hash)"),
+        ),
+        ("/loop", to("location.reload()")),
+        ("/file", to("location = 'file:///etc/hosts'")),
+        (
+            "/bad",
+            to("try { location = 'http://[' } catch (e) { console.log(e.name) }"),
+        ),
+    ]);
+    let load = |path: &str| {
+        let options = Options {
+            settle: Duration::from_millis(200),
+            ..Options::default()
+        };
+        pages.load(&server.url(path), options)
+    };
+    for path in [
+        "/href",
+        "/assign",
+        "/replace",
+        "/window",
+        "/document",
+        "/part",
+        "/last",
+        "/loaded",
+        "/late",
+        "/meta",
+    ] {
+        let outcome = load(path);
+        assert_eq!(outcome.text(), "end\n", "{path}");
+        assert_eq!(outcome.url, server.url("/end"), "{path}");
+        assert_eq!(said(&outcome), [format!("/end {}", &path[1..])], "{path}");
+    }
+    assert_eq!(load("/search").url, server.url("/search?a=1"));
+    for path in ["/again", "/slow", "/itself"] {
+        let outcome = load(path);
+        assert_eq!(outcome.url, server.url(path));
+        assert!(outcome.text().starts_with("one"), "{path}");
+        assert!(said(&outcome).is_empty(), "{path}: {:?}", said(&outcome));
+    }
+    assert_eq!(said(&load("/hash")), ["#there"]);
+    assert_eq!(said(&load("/bad")), ["SyntaxError"]);
+    // What a page may not have, and a page that never ends, are said.
+    let kept = load("/file");
+    assert_eq!(kept.text(), "one\nrest\n");
+    assert!(said(&kept)[0].starts_with("Not going to file:"));
+    let outcome = load("/loop");
+    assert_eq!(outcome.state, LoadState::Loaded);
+    assert!(said(&outcome)[0].starts_with("Not followed:"));
+}

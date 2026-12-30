@@ -49,7 +49,11 @@ fn fitted(tab: &Tab, boxes: &str) -> Option<String> {
     html
 }
 
-/// Picture the page. With `fit`, its scripts first learn the real sizes of
+/// The most of a page a picture of all of it shows, in pixels from its top.
+const TALLEST: u32 = 16384;
+
+/// Picture the page: what fits `size`, or with `full` all there is of that
+/// width. With `fit`, its scripts first learn the real sizes of
 /// what they measured, where the renderer can tell. That is a `resize` to
 /// the page, so clients that drive it themselves do without.
 pub fn snapshot(
@@ -58,6 +62,7 @@ pub fn snapshot(
     encode: bool,
     size: (u32, u32),
     fit: bool,
+    full: bool,
 ) -> Result<Vec<u8>, String> {
     if !matches!(format, "png" | "jpeg" | "pdf") {
         return Err("Unsupported snapshot format".into());
@@ -80,7 +85,8 @@ pub fn snapshot(
                 }
             })?;
             let input = serde_json::json!({"url":tab.url,"html":html,
-                "width":size.0,"height":size.1,"format":format,"measure":measure});
+                "width":size.0,"height":size.1,"format":format,"measure":measure,
+                "full":full.then_some(TALLEST)});
             let mut command = Command::new("node");
             command.args(["-e", include_str!("browser.cjs")]);
             #[cfg(native_webkit)]
@@ -92,6 +98,11 @@ pub fn snapshot(
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
+                .stderr(if chrome {
+                    Stdio::inherit()
+                } else {
+                    Stdio::piped()
+                })
                 .spawn()
                 .map_err(|e| e.to_string())?;
             let mut stdin = child.stdin.take().unwrap();
@@ -112,15 +123,25 @@ pub fn snapshot(
             let output = child.wait_with_output().map_err(|e| e.to_string())?;
             if !output.status.success() {
                 return Err(if chrome {
-                    "Chrome snapshot failed. Check STINT_CSS_CHROME and STINT_PLAYWRIGHT"
+                    "Chrome snapshot failed. Check STINT_CSS_CHROME and STINT_PLAYWRIGHT".into()
                 } else {
-                    "Native WebKit snapshot failed"
-                }
-                .into());
+                    let why = String::from_utf8_lossy(&output.stderr);
+                    let why = why.lines().rfind(|line| !line.trim().is_empty());
+                    format!(
+                        "Native WebKit snapshot failed: {}",
+                        why.map_or_else(|| output.status.to_string(), str::to_owned)
+                    )
+                });
             }
             write.map_err(|e| e.to_string())?;
             output.stdout
         } else {
+            let mut size = size;
+            if full {
+                let tall = "document.documentElement.scrollHeight".to_owned();
+                let tall = crate::query::evaluate(tab, tall)?;
+                size.1 = (tall.as_f64().unwrap_or(0.0) as u32).clamp(size.1, TALLEST);
+            }
             crate::paint::snapshot(tab, format, size)?
         };
         return Ok(if encode {
@@ -159,13 +180,13 @@ pub fn snapshot(
 /// How long an image keeps its page running first, unless told otherwise.
 pub const SETTLE_MS: u64 = 2000;
 
-pub fn run(url: String, path: PathBuf, kind: &str, settle: u64) -> ExitCode {
+pub fn run(url: String, path: PathBuf, kind: &str, settle: u64, full: bool) -> ExitCode {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut tab = Tab::new(rt.handle(), Default::default());
     tab.settle = std::time::Duration::from_millis(settle);
     let result = tab
         .load(&url)
-        .and_then(|()| snapshot(&tab, kind, false, (1280, 720), settle > 0))
+        .and_then(|()| snapshot(&tab, kind, false, (1280, 720), settle > 0, full))
         .and_then(|bytes| {
             std::fs::File::create_new(path)
                 .and_then(|mut f| f.write_all(&bytes))

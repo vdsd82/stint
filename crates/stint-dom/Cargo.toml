@@ -13,6 +13,7 @@ markup5ever.workspace = true
 selectors.workspace = true
 cssparser.workspace = true
 precomputed-hash.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

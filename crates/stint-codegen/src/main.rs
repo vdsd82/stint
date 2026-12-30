@@ -72,8 +72,14 @@ fn run() -> Result<ExitCode, String> {
         .iter()
         .map(|(file, text)| (file.as_str(), text.as_str()))
         .collect();
-    let rust = stint_codegen::bindings(&sources, &stint_codegen::Config { known: &wraps })
-        .map_err(|error| error.to_string())?;
+    let rust = stint_codegen::bindings(
+        &sources,
+        &stint_codegen::Config {
+            known: &wraps,
+            kept: &[],
+        },
+    )
+    .map_err(|error| error.to_string())?;
     let Some(out) = out else {
         print!("{rust}");
         return Ok(ExitCode::SUCCESS);

@@ -2,13 +2,12 @@
 // native side gives them. Every element shares one prototype here, so each
 // member asks which element it is on. A controlled tab replaces the clicks
 // and focus with its own, which can also open pages.
-((load, attached, native) => {
+((load, attached, native, shared, natives, mark) => {
   'use strict';
+  const {makers} = shared;
+  shared.mark = mark;
   const proto = HTMLElement.prototype;
-  const define = (object, key, value) => Object.defineProperty(object, key, {value, writable: true, configurable: true});
-  const lazy = (key, make) => Object.defineProperty(globalThis, key, {configurable: true,
-    get() { const value = make(); define(globalThis, key, value); return value; },
-    set(value) { define(globalThis, key, value); }});
+  const define = (object, key, value) => Object.defineProperty(object, key, {value, writable: true, configurable: true, enumerable: Object.getOwnPropertyDescriptor(object, key)?.enumerable ?? object !== globalThis});
   const is = tags => { const all = new Set(tags.split(' ')); return el => all.has(el.localName); };
   // Do something else where a native function was. A proxy still says it is
   // native, and what is not an element is still refused.
@@ -25,7 +24,7 @@
           get [name]() { return applies(this) ? get(this, name) : undefined; },
           set [name](value) { if (!applies(this)) own(this, value); else set?.(this, value, name); },
         }, name);
-        Object.defineProperty(proto, name, {configurable: true, enumerable: before?.enumerable ?? false,
+        Object.defineProperty(proto, name, {configurable: true, enumerable: true,
           get: before?.get ? over(before.get, (el, _, was) => applies(el) ? get(el, name) : was()) : made.get,
           set: before?.set ? over(before.set, (el, args, was) => applies(el) ? set?.(el, args[0], name) : was()) : made.set});
       }
@@ -59,56 +58,24 @@
   };
   // A page may put its own in place of this before `controls.js` is run.
   const {URL} = globalThis;
-  const any = () => true;
   const isElement = el => el instanceof HTMLElement;
-  const all = members(proto);
   const emit = (el, type, init = {bubbles: true}) => el.dispatchEvent(new Event(type, init));
 
   // ---- What the elements of some tags have ----
-  // Each line is a tag or more, then the members `controls.js` gives them
-  // beside those `members.rs` lists: these were there already, and it adds to
-  // them. A method ends in `()`, and what is only written differently in `=`.
-  // Few pages use any, so it is run when one first does.
-  const TABLE = `
-    form: method
-    input li meter output progress select textarea: value
-    input: checked=
-    option: selected=
-    datalist select: options
-    meter progress: max
-    meter: min
-    *: focus() blur() click()
-    details: open
-    embed iframe img video: width height`;
-  // What the prototype had, which `controls.js` then adds to. Made so, it is
-  // a dictionary to V8, which copies the layout of any other for each member.
+  // `members.rs` has the names, and `controls.js` what they do. Few pages use
+  // any, so it is run when one first does: it adds to this, which has the
+  // native members they stand before. Made so, it is a dictionary to V8,
+  // which copies the layout of any other for each member.
   const kept = Object.create(null);
   let made;
   const controls = () => {
     if (made) return made;
-    made = load('controls')(kept, {define, is, over, isElement, emit, URL, ...members(kept)});
-    // A name missing above would be one no page can reach.
-    if (native) for (const name of Object.getOwnPropertyNames(kept)) if (!listed.has(name)) throw new Error(`${name} is not in the table`);
+    for (const [name, member] of Object.entries(natives())) Object.defineProperty(kept, name, {...member, configurable: true, enumerable: true, ...'value' in member && {writable: true}});
+    made = load('controls')(kept, {...shared, define, is, over, isElement, emit, URL, ...members(kept)});
+    // A name missing there would be one no page can reach.
+    if (native) for (const name of Object.getOwnPropertyNames(kept)) if (!native.includes(name)) throw new Error(`${name} is not in the table`);
     return made;
   };
-  // Every name there is one for, when that is to be checked.
-  const listed = new Set(native);
-  for (const line of TABLE.trim().split('\n')) {
-    const [tags, names] = line.trim().split(': ');
-    const applies = tags === '*' ? any : is(tags);
-    for (const word of names.split(' ')) {
-      const called = word.endsWith('()'), written = word.endsWith('=');
-      const name = called ? word.slice(0, -2) : written ? word.slice(0, -1) : word;
-      listed.add(name);
-      const before = Object.getOwnPropertyDescriptor(proto, name);
-      if (before) Object.defineProperty(kept, name, before);
-      if (called) all.method(name, applies, (el, ...args) => { controls(); return Reflect.apply(Reflect.get(kept, name, el), el, args); });
-      else if (written) Object.defineProperty(proto, name, {...before,
-        set: over(before.set, (el, args, was) => { if (applies(el)) { controls(); Reflect.set(kept, name, args[0], el); } else was(); })});
-      else all.property(name, applies, el => { controls(); return Reflect.get(kept, name, el); },
-        (el, value) => { controls(); Reflect.set(kept, name, value, el); });
-    }
-  }
   Object.defineProperty(document, 'activeElement', {configurable: true, get: () => made?.current() ?? document.body ?? document.documentElement});
   // `select.remove(1)` drops an option; with no position it is any element's.
   define(proto, 'remove', function remove(at) {
@@ -118,14 +85,52 @@
   // ---- What any element has ----
   const link = is('a area'), string = proto.toString;
   define(proto, 'toString', function toString() { return link(this) ? this.href : string.call(this); });
+  // Writing one of these writes a part of the object it holds: the
+  // `PutForwards` of the IDL.
+  for (const [type, name, part] of [[Element, 'style', 'cssText'], [HTMLElement, 'style', 'cssText'], [Element, 'classList', 'value'], [Document, 'location', 'href']]) {
+    const before = Object.getOwnPropertyDescriptor(type.prototype, name);
+    if (!before) continue;
+    const {set} = Object.getOwnPropertyDescriptor({set [name](value) { this[name][part] = value; }}, name);
+    Object.defineProperty(type.prototype, name, {...before, set});
+  }
+  // The tokens of an attribute, as `classList` has those of `class`.
+  shared.tokens = (el, name, supported) => {
+    const read = () => [...new Set((el.getAttribute(name) ?? '').split(/\s+/).filter(Boolean))];
+    const write = list => el.setAttribute(name, list.join(' '));
+    return {
+      get length() { return read().length; },
+      get value() { return el.getAttribute(name) ?? ''; },
+      set value(to) { el.setAttribute(name, to); },
+      item: i => read()[i] ?? null,
+      contains: token => read().includes(token),
+      add: (...more) => write([...new Set([...read(), ...more])]),
+      remove: (...less) => write(read().filter(token => !less.includes(token))),
+      replace(old, token) { const list = read(), at = list.indexOf(old); if (at < 0) return false; list[at] = token; write([...new Set(list)]); return true; },
+      toggle(token, force) { const on = force ?? !read().includes(token); on ? this.add(token) : this.remove(token); return on; },
+      supports(token) {
+        if (!supported) throw new TypeError('This list has no supported tokens');
+        return supported.includes(String(token).toLowerCase());
+      },
+      forEach: (fn, receiver) => read().forEach(fn, receiver),
+      keys: () => read().keys(), values: () => read().values(), entries: () => read().entries(),
+      toString: () => el.getAttribute(name) ?? '',
+      [Symbol.iterator]: () => read()[Symbol.iterator](),
+      [Symbol.toStringTag]: 'DOMTokenList',
+    };
+  };
   // Seen unless it, or something it is in, is not drawn.
   define(Element.prototype, 'checkVisibility', function checkVisibility(options) {
     if (!this.isConnected) return false;
-    for (let el = this; el; el = el.parentElement) if (getComputedStyle(el).display === 'none') return false;
-    return !((options?.visibilityProperty || options?.checkVisibilityCSS) && /^(hidden|collapse)$/.test(getComputedStyle(this).visibility));
+    const {visibilityProperty, checkVisibilityCSS, opacityProperty, checkOpacity} = options ?? {};
+    for (let el = this, inside; el; inside = el, el = el.parentElement ?? el.getRootNode().host) {
+      const {display} = getComputedStyle(el);
+      if (display === 'none' || display === 'contents' && el === this) return false;
+      // A `details` that is closed shows its first `summary` alone.
+      if (inside && el.localName === 'details' && !el.hasAttribute('open') && inside !== el.querySelector(':scope > summary')) return false;
+      if ((opacityProperty || checkOpacity) && getComputedStyle(el).opacity === '0') return false;
+    }
+    return !((visibilityProperty || checkVisibilityCSS) && getComputedStyle(this).visibility !== 'visible');
   });
-  all.attribute('autocomplete nonce enterKeyHint autocapitalize', any);
-  all.flag('autofocus', any);
 
   // ---- Loading ----
   // Nothing is drawn, so stylesheets and images are not fetched for a
@@ -141,7 +146,10 @@
   };
   const src = Object.getOwnPropertyDescriptor(proto, 'src');
   Object.defineProperty(proto, 'src', {...src, set: over(src.set, (el, [to], was) => { was(); if (el.localName === 'img') settle(el, String(to)); })});
-  lazy('Audio', () => {
+  const page = {};
+  const pages = {};
+  makers.page = name => pages[name] ??= page[name]();
+  page.Audio = () => {
     const Audio = function Audio(url) {
       const el = document.createElement('audio');
       el.setAttribute('preload', 'auto');
@@ -150,10 +158,42 @@
     };
     Audio.prototype = HTMLAudioElement.prototype;
     return Audio;
-  });
+  };
 
   // ---- Shadow trees and custom elements ----
   const attach = Element.prototype.attachShadow;
+  page.ShadowRoot = () => {
+    const kept = new WeakMap();
+    class ShadowRoot extends DocumentFragment {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      static made(host, {mode, delegatesFocus = false, slotAssignment = 'named', clonable = false, serializable = false}) {
+        const root = document.createDocumentFragment();
+        kept.set(root, {host, mode, delegatesFocus: !!delegatesFocus, slotAssignment, clonable: !!clonable, serializable: !!serializable, sheets: []});
+        return Object.setPrototypeOf(root, ShadowRoot.prototype);
+      }
+      get innerHTML() { const box = document.createElement('div'); box.append(this.cloneNode(true)); return box.innerHTML; }
+      set innerHTML(html) { const box = document.createElement('div'); box.innerHTML = html; this.replaceChildren(...box.childNodes); }
+      get activeElement() { const el = document.activeElement; return el && this.contains(el) ? el : null; }
+      get adoptedStyleSheets() { return kept.get(this).sheets; }
+      set adoptedStyleSheets(sheets) { kept.get(this).sheets = Array.from(sheets); }
+      get styleSheets() { return [...this.querySelectorAll('style')].map(el => el.sheet); }
+      get fullscreenElement() { return null; }
+      get pointerLockElement() { return null; }
+      get pictureInPictureElement() { return null; }
+      elementFromPoint() { return null; }
+      elementsFromPoint() { return []; }
+      getAnimations() { return []; }
+      getHTML(options) { return makers.extras('getHTML').call(this, options); }
+      setHTMLUnsafe(html) { this.innerHTML = html; }
+    }
+    for (const name of ['host', 'mode', 'delegatesFocus', 'slotAssignment', 'clonable', 'serializable'])
+      Object.defineProperty(ShadowRoot.prototype, name, {configurable: true, enumerable: true, get() { return kept.get(this)[name]; }});
+    Object.defineProperty(ShadowRoot.prototype, Symbol.toStringTag, {value: 'ShadowRoot', configurable: true});
+    const {made} = ShadowRoot;
+    delete ShadowRoot.made;
+    shared.shadow = made;
+    return ShadowRoot;
+  };
   define(Element.prototype, 'attachShadow', function attachShadow(options) {
     if (!/^(open|closed)$/.test(options?.mode)) throw new TypeError('Expected a mode');
     const root = attach.call(this, options);
@@ -168,27 +208,6 @@
   };
   for (const target of [Element.prototype, Text.prototype])
     Object.defineProperty(target, 'assignedSlot', {configurable: true, get() { return slotted(this); }});
-  const inside = new WeakMap();
-  define(proto, 'attachInternals', function attachInternals() {
-    if (!this.localName.includes('-')) throw new DOMException('Not a custom element', 'NotSupportedError');
-    if (inside.has(this)) throw new DOMException('Already attached', 'NotSupportedError');
-    const el = this;
-    let message = '', flags = {};
-    const made = {
-      states: new Set(), setFormValue() {},
-      setValidity(to = {}, text = '') { flags = to; message = text; },
-      get validity() { return {...flags, valid: !Object.values(flags).includes(true)}; },
-      get validationMessage() { return message; },
-      get willValidate() { return true; },
-      checkValidity() { return this.validity.valid || (emit(el, 'invalid', {cancelable: true}), false); },
-      reportValidity() { return this.checkValidity(); },
-      get form() { return el.closest('form'); },
-      get labels() { return []; },
-      get shadowRoot() { return el.shadowRoot; },
-    };
-    inside.set(this, made);
-    return made;
-  });
 
   // ---- Events ----
   const create = document.createEvent;
@@ -232,7 +251,7 @@
     const timer = setTimeout(() => { try { done(fn?.()); } catch (error) { fail(error); } }, delay);
     signal?.addEventListener('abort', () => { clearTimeout(timer); fail(signal.reason); }, {once: true});
   });
-  lazy('scheduler', () => ({postTask: (fn, options) => later(fn, options), yield: () => later()}));
+  page.scheduler = () => ({postTask: (fn, options) => later(fn, options), yield: () => later()});
   // An error in a listener for errors is not told to that listener again.
   let reporting = false;
   const report = (message, filename, lineno, colno, error) => {
@@ -259,14 +278,13 @@
     const below = [...spaced.call(root, space, name)];
     return (space === '*' || root.namespaceURI === space) && (name === '*' || root.localName === name) ? [root, ...below] : below;
   });
-  const secure = location.protocol === 'https:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|.*\.localhost)$/.test(location.hostname);
+  const {secure} = shared;
   reader(globalThis, 'isSecureContext', () => secure);
   reader(globalThis, 'crossOriginIsolated', () => false);
   reader(globalThis, 'clientInformation', () => navigator);
   for (const name of ['screenLeft', 'screenTop']) define(globalThis, name, 0);
   for (const name of ['close', 'print', 'captureEvents', 'releaseEvents']) define(globalThis, name, {[name]() {}}[name]);
-  lazy('visualViewport', () => Object.assign(new EventTarget(), {get width() { return innerWidth; }, get height() { return innerHeight; },
-    width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, onresize: null, onscroll: null}));
+  page.visualViewport = () => makers.extras('visualViewport');
 
   // ---- Interfaces a page asks about by name ----
   const abstract = (name, object) => {
@@ -277,13 +295,18 @@
     return made;
   };
   for (const [name, object] of Object.entries({Navigator: navigator, Location: location, History: history, Screen: screen,
-    Selection: getSelection(), CustomElementRegistry: customElements, DOMImplementation: document.implementation, ValidityState: null})) abstract(name, object);
+    CustomElementRegistry: customElements, DOMImplementation: document.implementation, ValidityState: null})) abstract(name, object);
   for (const name of ['plugins', 'mimeTypes']) {
     let none;
     reader(Navigator.prototype, name, () => none ??= Object.assign([], {item: () => null, namedItem: () => null, refresh() {}}));
   }
-  Object.defineProperty(abstract('ShadowRoot'), Symbol.hasInstance, {value: root => root?.nodeType === 11 && root[Symbol.toStringTag] === 'ShadowRoot'});
   Object.defineProperty(abstract('HTMLUnknownElement'), Symbol.hasInstance, {value: el => el?.[Symbol.toStringTag] === 'HTMLUnknownElement'});
+
+  // Made when one is first used, by `extras.js`. A page has some of these
+  // only where it was sent securely.
+  const offers = (object, names) => { for (const name of names) reader(object, name, () => makers.extras(name)); };
+  offers(Navigator.prototype, secure ? ['permissions', 'geolocation', 'storage', 'locks', 'clipboard'] : ['permissions', 'geolocation']);
+  offers(Screen.prototype, ['orientation']);
 
   // Known by the names of the properties and the look of the value: there
   // is no style engine to ask.
@@ -314,13 +337,32 @@
   // ---- Markup other than HTML ----
   let markup;
   const xml = () => markup ??= load('markup')();
-  lazy('XMLSerializer', () => xml().XMLSerializer);
+  page.XMLSerializer = () => xml().XMLSerializer;
   const parseHTML = DOMParser.prototype.parseFromString;
   define(DOMParser.prototype, 'parseFromString', function parseFromString(source, type) {
     if (/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) return xml().parse(String(source), type);
     return parseHTML.call(this, source, type);
   });
 
-  return {report, rejected, linked, field: (form, name) => controls().field(form, name), item: (el, at) => controls().item(el, at),
+  // What a handler written in the markup sees beside the globals: its
+  // element, the form that is in and the document.
+  const scope = el => {
+    const from = name => {
+      if (typeof name !== 'string' || name in globalThis) return undefined;
+      for (const object of [el, el.form ?? (isElement(el) ? el.closest('form') : null), document])
+        if (object && name in object && object[name] !== undefined) return object;
+      return undefined;
+    };
+    return new Proxy(Object.create(null), {
+      has: (_, name) => from(name) !== undefined,
+      get(_, name) {
+        const object = from(name), value = object?.[name];
+        return typeof value === 'function' && !value.prototype ? value.bind(object) : value;
+      },
+      set(_, name, value) { const object = from(name); if (object) object[name] = value; return true; },
+    });
+  };
+
+  return {report, rejected, linked, scope, field: (form, name) => controls().field(form, name), item: (el, at) => controls().item(el, at),
     get: (el, name) => { controls(); return Reflect.get(kept, name, el); }, set: (el, name, value) => { controls(); Reflect.set(kept, name, value, el); }};
 })

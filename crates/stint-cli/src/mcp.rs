@@ -1,8 +1,5 @@
 //! JSON-RPC over newline-delimited stdio. The session owns a single tab.
-use crate::{
-    query,
-    tab::{Followed, Tab},
-};
+use crate::{query, tab::Tab};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -13,7 +10,7 @@ const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 fn tools() -> Value {
     let url = json!({"type":"string","description":"HTTP or HTTPS URL"});
     let selector = json!({"type":"string","description":"CSS selector"});
-    let format = json!({"type":"string","enum":["text","html","links","metadata","tables","markdown","snapshot"]});
+    let format = json!({"type":"string","enum":["text","html","links","metadata","structured","tables","markdown","snapshot"]});
     let mut list = Vec::new();
     for (name, description, properties, required) in [
         (
@@ -36,9 +33,9 @@ fn tools() -> Value {
         ),
         (
             "wait_for",
-            "Wait for a CSS selector to appear, disappear, or contain text while running page timers",
-            json!({"selector":selector,"text":{"type":"string"},"absent":{"type":"boolean","default":false},"timeout":{"type":"integer","minimum":0,"maximum":30000,"default":3000,"description":"Polling budget in milliseconds"}}),
-            json!(["selector"]),
+            "Wait for a CSS selector to appear, disappear, or contain text, or for a script to say something true, while running page timers",
+            json!({"selector":selector,"script":{"type":"string","description":"JavaScript expression to wait for, in place of a selector"},"text":{"type":"string"},"absent":{"type":"boolean","default":false},"timeout":{"type":"integer","minimum":0,"maximum":30000,"default":3000,"description":"Polling budget in milliseconds"}}),
+            json!([]),
         ),
         (
             "snapshot",
@@ -65,9 +62,81 @@ fn tools() -> Value {
             json!(["selector", "value"]),
         ),
         (
+            "type",
+            "Type text into an element key by key, as a keyboard does, for fields that listen to keys. Use fill for the rest",
+            json!({"selector":selector,"text":{"type":"string"}}),
+            json!(["selector", "text"]),
+        ),
+        (
+            "press",
+            "Press one key, such as Enter, Escape, ArrowDown or a, on an element or on what has the focus. Enter in a form sends it",
+            json!({"key":{"type":"string"},"selector":selector}),
+            json!(["key"]),
+        ),
+        (
+            "select",
+            "Choose an option of a select element by its value or by what it shows",
+            json!({"selector":selector,"value":{"type":["string","array"],"items":{"type":"string"}},"label":{"type":"string"}}),
+            json!(["selector"]),
+        ),
+        (
+            "check",
+            "Check a checkbox or radio button, or uncheck a checkbox",
+            json!({"selector":selector,"checked":{"type":"boolean","default":true}}),
+            json!(["selector"]),
+        ),
+        (
+            "hover",
+            "Move the pointer over an element, for menus that open that way",
+            json!({"selector":selector}),
+            json!(["selector"]),
+        ),
+        (
+            "scroll",
+            "Scroll to an element, to a height in pixels, or to the end of the page, for pages that load more as they are scrolled",
+            json!({"selector":selector,"y":{"type":"number"}}),
+            json!([]),
+        ),
+        (
+            "wait",
+            "Keep the page running for some time. Prefer wait_for",
+            json!({"time":{"type":"integer","minimum":0,"maximum":crate::actions::LONGEST,"description":"Milliseconds"}}),
+            json!(["time"]),
+        ),
+        (
+            "reload",
+            "Load the current page again and return its final URL and status",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "console",
+            "Read what the page said on its console, errors included, since this was last asked",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "get_cookies",
+            "List the cookies of this session, for set_cookies in another. They are the login: keep them private",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "set_cookies",
+            "Take cookies as get_cookies lists them. One without a domain is for the current page",
+            json!({"cookies":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"domain":{"type":"string"},"url":{"type":"string"},"path":{"type":"string"},"expires":{"type":"number"},"httpOnly":{"type":"boolean"},"secure":{"type":"boolean"},"sameSite":{"type":"string"}},"required":["name","value"]}}}),
+            json!(["cookies"]),
+        ),
+        (
+            "clear_cookies",
+            "Forget every cookie of this session",
+            json!({}),
+            json!([]),
+        ),
+        (
             "screenshot",
             "Return a PNG snapshot of the current page, once late content has had time to arrive",
-            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"}}),
+            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"},"fullPage":{"type":"boolean","default":false,"description":"Picture the whole page, not only its first screen"}}),
             json!([]),
         ),
         (
@@ -88,8 +157,7 @@ fn tools() -> Value {
     json!({"tools":list})
 }
 
-fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
-    use std::time::{Duration, Instant};
+fn wait_for(tab: &mut Tab, args: &Value) -> Result<String, String> {
     let timeout = match args.get("timeout") {
         None => 3000,
         Some(v) => v
@@ -97,6 +165,12 @@ fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
             .filter(|n| *n <= 30000)
             .ok_or("timeout must be 0..30000 ms")?,
     };
+    if let Some(script) = args["script"].as_str() {
+        return crate::actions::wait_until(tab, script, timeout).map(|()| "ok".into());
+    }
+    let selector = args["selector"]
+        .as_str()
+        .ok_or("Missing string argument selector")?;
     let absent = args
         .get("absent")
         .map(|v| v.as_bool().ok_or("absent must be boolean"))
@@ -114,20 +188,8 @@ fn wait_for(tab: &Tab, selector: &str, args: &Value) -> Result<String, String> {
         json!(selector),
         json!(text.unwrap_or_default())
     );
-    let deadline = Instant::now() + Duration::from_millis(timeout);
-    loop {
-        if query::evaluate(tab, script.clone())? == Value::Bool(!absent) {
-            return Ok("ok".into());
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!("Condition unmet after {timeout} ms"));
-        }
-        let step = (deadline - now).min(Duration::from_millis(40));
-        tab.run(move |page| page.wait(step))?;
-        // A page with no timers may return immediately.
-        std::thread::sleep(step.saturating_sub(now.elapsed()));
-    }
+    crate::actions::wait_until(tab, &format!("{script} === {}", !absent), timeout)
+        .map(|()| "ok".into())
 }
 
 pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
@@ -148,13 +210,16 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
     if name != "fetch" && args["url"].is_null() {
         tab.follow(false)?;
     }
+    if let Some(done) = crate::actions::act(tab, name, args) {
+        return done;
+    }
     match name {
         "fetch" | "read" => query::read(
             tab,
             args["format"].as_str().unwrap_or("text"),
             args["selector"].as_str(),
         ),
-        "wait_for" => wait_for(tab, required("selector")?, args),
+        "wait_for" => wait_for(tab, args),
         "snapshot" => crate::snapshot::tool(tab, args),
         "api" => {
             let language = match args["language"].as_str() {
@@ -175,14 +240,15 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             }
         }
         "screenshot" => {
+            let full = args["fullPage"] == true;
             let settle = match &args["settle"] {
                 Value::Null => crate::render::SETTLE_MS,
                 value => value
                     .as_u64()
                     .ok_or("settle must be a whole number of milliseconds")?,
             };
-            tab.run(move |page| page.wait(std::time::Duration::from_millis(settle)))?;
-            crate::render::snapshot(tab, "png", true, tab.size, settle > 0)
+            crate::actions::linger(tab, std::time::Duration::from_millis(settle))?;
+            crate::render::snapshot(tab, "png", true, tab.size, settle > 0, full)
                 .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
         }
         "evaluate" => {
@@ -226,13 +292,7 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
             if name != "click" {
                 return Ok("ok".into());
             }
-            Ok(match tab.follow(true)? {
-                Followed::Opened => json!({"url":tab.url,"status":tab.status}).to_string(),
-                Followed::Stayed => "ok".into(),
-                Followed::Missing(field) => {
-                    format!("The form was not sent: check the field {field}")
-                }
-            })
+            crate::actions::followed(tab)
         }
         _ => Err("Unknown tool".into()),
     }

@@ -7,6 +7,8 @@ struct Snapshot: Decodable {
     let width, height: Int
     /// Report the elements' boxes first, and wait for a `Revision`.
     let measure: Bool
+    /// Show all of the page, up to this height, and not only what fits.
+    let full: Int?
 }
 
 /// The document once the page has fitted itself to the boxes, if it did.
@@ -31,6 +33,7 @@ final class Renderer: NSObject, WKNavigationDelegate {
     let job: Snapshot
     var initial = true
     var measure: Bool
+    var grown = false
 
     init(_ job: Snapshot) {
         self.job = job
@@ -152,12 +155,17 @@ final class Renderer: NSObject, WKNavigationDelegate {
             }
             return
         }
+        if let most = job.full, !grown {
+            grown = true
+            grow(most)
+            return
+        }
         let options = WKSnapshotConfiguration()
         options.afterScreenUpdates = true
         view.takeSnapshot(with: options) { image, error in
             guard let image = image,
                   let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: self.job.width,
-                      pixelsHigh: self.job.height, bitsPerSample: 8, samplesPerPixel: 4,
+                      pixelsHigh: Int(self.view.bounds.height), bitsPerSample: 8, samplesPerPixel: 4,
                       hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
                       bitsPerPixel: 0),
                   let context = NSGraphicsContext(bitmapImageRep: pixels)
@@ -170,6 +178,24 @@ final class Renderer: NSObject, WKNavigationDelegate {
             guard let bytes = pixels.representation(using: type, properties: [.compressionFactor: 0.92])
             else { fail("Encoding failed") }
             self.finish(bytes)
+        }
+    }
+
+    /// Make the view as tall as the page, then take the picture.
+    func grow(_ most: Int) {
+        let script = "Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0)"
+        view.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+            let tall = ((try? result.get()) as? NSNumber)?.intValue ?? 0
+            let height = min(max(tall, self.job.height), most)
+            self.view.setFrameSize(NSSize(width: self.job.width, height: height))
+            // Pictures that come with scrolling are asked for now.
+            let settled = """
+            await new Promise(done => setTimeout(done, 50));
+            await Promise.race([Promise.all([...document.images].filter(image => !image.complete)
+              .map(image => new Promise(done => { image.onload = image.onerror = done; }))),
+              new Promise(done => setTimeout(done, 3000))]);
+            """
+            self.view.callAsyncJavaScript(settled, in: nil, in: .defaultClient) { _ in self.capture() }
         }
     }
 

@@ -20,7 +20,7 @@ pub fn get_base_uri(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<String, T
 }
 
 pub fn get_is_connected(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<bool, Thrown> {
-    Ok(cx.read(|_, document| document.is_connected(this)))
+    Ok(cx.world().is_connected(this))
 }
 
 pub fn get_owner_document(
@@ -239,25 +239,17 @@ pub fn replace_child(
     node: NodeKey,
     child: NodeKey,
 ) -> Result<NodeKey, Thrown> {
-    let before = {
-        let mut world = cx.world_mut();
-        let before = world.with_document_mut(|document| -> Result<Option<NodeKey>, ()> {
-            if document.parent(child) != Some(this) {
-                return Err(());
-            }
-            // The node that moves in cannot mark its own place.
-            let before = match document.next_sibling(child) {
-                Some(next) if next == node => document.next_sibling(node),
-                next => next,
-            };
-            document.remove(child);
-            Ok(before)
-        });
-        match before {
-            Ok(before) => before,
-            Err(()) => return Err(cx.error("NotFoundError", NOT_A_CHILD)),
-        }
-    };
+    // Whatever is wrong is found before anything moves.
+    may_insert(cx.scope(), this, node, Some(child))?;
+    let before = cx.change(|document| {
+        // The node that moves in cannot mark its own place.
+        let before = match document.next_sibling(child) {
+            Some(next) if next == node => document.next_sibling(node),
+            next => next,
+        };
+        document.remove(child);
+        before
+    });
     insert(cx.scope_mut(), this, node, before)?;
     Ok(child)
 }
@@ -317,27 +309,54 @@ pub fn node_name_of(document: &Document, key: NodeKey) -> String {
     }
 }
 
-/// Whether `parent` may take `child`. The DOM's rules, minus the ones
-/// about where a document may hold what.
-fn may_adopt(
+/// The name of the error it is for `parent` to take `child` before
+/// `before`, if it is one. The DOM's rules, minus the ones about where a
+/// document may hold what.
+fn refusal(
     document: &Document,
     parent: NodeKey,
     child: NodeKey,
     before: Option<NodeKey>,
-) -> bool {
-    if parent == child || !document.contains(parent) || !document.contains(child) {
-        return false;
-    }
-    if matches!(
+) -> Option<&'static str> {
+    let holds = matches!(
+        document.kind(parent),
+        Some(NodeKind::Document | NodeKind::Fragment | NodeKind::Element)
+    );
+    let held = !matches!(
         document.kind(child),
-        Some(NodeKind::Document | NodeKind::DocumentType)
-    ) {
-        return false;
+        None | Some(NodeKind::Document | NodeKind::DocumentType)
+    );
+    if !holds || parent == child || document.would_cycle(child, parent) {
+        return Some("HierarchyRequestError");
     }
-    if document.would_cycle(child, parent) {
-        return false;
+    if before.is_some_and(|before| document.parent(before) != Some(parent)) {
+        return Some("NotFoundError");
     }
-    before.is_none_or(|before| document.parent(before) == Some(parent))
+    (!held).then_some("HierarchyRequestError")
+}
+
+/// Throw what the DOM does if `child` cannot go under `parent`, before
+/// `before`. To be asked before the world is borrowed to change: making
+/// the error reads the world.
+pub(crate) fn may_insert(
+    scope: &PinScope<'_, '_>,
+    parent: NodeKey,
+    child: NodeKey,
+    before: Option<NodeKey>,
+) -> Result<(), Thrown> {
+    let refused =
+        interop::world(scope).with_document(|document| refusal(document, parent, child, before));
+    match refused {
+        None => Ok(()),
+        Some(name) => {
+            let why = if name == "NotFoundError" {
+                NOT_A_CHILD
+            } else {
+                "the node cannot go there"
+            };
+            Err(crate::dom_exception::throw(scope, name, why))
+        }
+    }
 }
 
 /// Put `child` under `parent`, before `before`, as the DOM would: a
@@ -349,15 +368,7 @@ pub(crate) fn insert(
     child: NodeKey,
     before: Option<NodeKey>,
 ) -> Result<(), Thrown> {
-    // The error is made before the world is borrowed to change: making
-    // it reads the world.
-    if !interop::world(scope).with_document(|document| may_adopt(document, parent, child, before)) {
-        return Err(crate::dom_exception::throw(
-            scope,
-            "HierarchyRequestError",
-            "the node cannot go there",
-        ));
-    }
+    may_insert(scope, parent, child, before)?;
     let mut world = interop::world_mut(scope);
     let (mut landed, mut scripts, mut links) = (Vec::new(), Vec::new(), Vec::new());
     world.with_document_mut(|document| {

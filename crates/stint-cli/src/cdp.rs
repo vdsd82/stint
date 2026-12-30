@@ -1,11 +1,14 @@
 //! Local DevTools endpoint. Each socket owns an isolated browser.
 //! No server threads or listeners exist in the normal fetch command.
 mod dom;
+mod network;
 mod runtime;
+mod wire;
 use crate::tab::Tab;
 use crate::tab::{Shared, Submitted};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -14,10 +17,10 @@ use std::{
 };
 use stint_js::JsValue;
 use stint_net::{Destination, Request};
-use tungstenite::{Message, WebSocket};
+use tungstenite::{Message, WebSocket, protocol::Role};
+use wire::{Held, Said, Socket, Wire};
 
 type Error = Box<dyn std::error::Error>;
-type Socket = WebSocket<TcpStream>;
 
 pub fn serve(port: u16) -> ExitCode {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
@@ -91,7 +94,7 @@ fn connect(mut stream: TcpStream, io: &tokio::runtime::Handle) -> Result<(), Err
             return Ok(());
         }
         let response=match path.as_str(){
-            "/json/version"|"/json/version/"=>json!({"Browser":"Stint/0.1","Protocol-Version":"1.3","webSocketDebuggerUrl":ws}),
+            "/json/version"|"/json/version/"=>json!({"Browser":concat!("Stint/", env!("CARGO_PKG_VERSION")),"User-Agent":stint_net::HONEST_USER_AGENT,"V8-Version":stint_js::Engine::v8_version(),"Protocol-Version":"1.3","webSocketDebuggerUrl":ws}),
             "/json"|"/json/list"=>json!([{"id":"1","type":"page","url":"about:blank","title":"","webSocketDebuggerUrl":ws}]),
             _=>return Ok(())
         }.to_string();
@@ -125,7 +128,7 @@ fn connect(mut stream: TcpStream, io: &tokio::runtime::Handle) -> Result<(), Err
     if path == "/session" {
         return crate::bidi::commands(&mut socket, io);
     }
-    commands(&mut socket, io)
+    commands(socket, io)
 }
 
 fn start_time() -> f64 {
@@ -136,7 +139,7 @@ fn start_time() -> f64 {
         .as_secs_f64()
 }
 
-fn send(socket: &mut Socket, data: Value) -> Result<(), Error> {
+fn send(socket: &Socket, data: Value) -> Result<(), Error> {
     socket.send(Message::Text(data.to_string().into()))?;
     Ok(())
 }
@@ -161,6 +164,18 @@ fn remote(value: JsValue, by_value: bool) -> Value {
     json!({"type":kind,"value":data})
 }
 
+/// A script that was run, and who asked for what comes of it.
+struct Wait {
+    /// What the page knows it by.
+    key: String,
+    /// The command, by its number and its session.
+    id: Value,
+    session: Value,
+    by_value: bool,
+    wait: bool,
+    group: Option<String>,
+}
+
 struct Target {
     id: String,
     context: String,
@@ -172,7 +187,9 @@ struct Target {
     nodes: BTreeMap<u64, stint_dom::NodeKey>,
     attached: bool,
     serial: u64,
-    bindings: std::collections::BTreeSet<String>,
+    wire: Arc<Wire>,
+    /// Scripts whose results the client waits for.
+    waits: Vec<Wait>,
     groups: BTreeMap<String, Vec<String>>,
 }
 impl Target {
@@ -182,8 +199,12 @@ impl Target {
         id: String,
         context: String,
         url: &str,
+        wire: Arc<Wire>,
     ) -> Result<Self, Error> {
         let mut tab = Tab::new(io, session);
+        tab.watch = Some(wire.clone());
+        let after = wire.clone();
+        tab.after = Some(Arc::new(move |page, done| after.after(page, done)));
         tab.load(url)?;
         Ok(Self {
             id,
@@ -198,7 +219,8 @@ impl Target {
             worlds: vec![String::new()],
             attached: false,
             serial: 0,
-            bindings: Default::default(),
+            wire,
+            waits: Vec::new(),
             groups: Default::default(),
         })
     }
@@ -219,8 +241,9 @@ impl Target {
             .collect::<Vec<_>>()
             .join("/")
     }
-    fn attach(&mut self, s: &mut Socket) -> Result<(), Error> {
+    fn attach(&mut self, s: &Socket) -> Result<(), Error> {
         self.attached = true;
+        self.wire.attach(json!(self.id));
         event(
             s,
             &Value::Null,
@@ -228,7 +251,7 @@ impl Target {
             json!({"sessionId":self.id,"targetInfo":self.info(),"waitingForDebugger":false}),
         )
     }
-    fn world(&self, s: &mut Socket, session: &Value, index: usize) -> Result<(), Error> {
+    fn world(&self, s: &Socket, session: &Value, index: usize) -> Result<(), Error> {
         let id = self.loader * 1000 + index as u64 + 1;
         event(
             s,
@@ -237,7 +260,7 @@ impl Target {
             json!({"context":{"id":id,"uniqueId":format!("{}-{id}",self.id),"origin":self.origin(),"name":self.worlds[index],"auxData":{"isDefault":index==0,"type":if index==0{"default"}else{"isolated"},"frameId":self.id}}}),
         )
     }
-    fn navigate(&mut self, s: &mut Socket, session: &Value, url: &str) -> Result<Value, Error> {
+    fn navigate(&mut self, s: &Socket, session: &Value, url: &str) -> Result<Value, Error> {
         self.open(s, session, Request::new(url, Destination::Document))
     }
     fn visited(&mut self, typed: &str, how: &str) {
@@ -245,8 +268,48 @@ impl Target {
         self.history.push(json!({"id":self.loader+1,"url":self.tab.url,"userTypedURL":typed,"title":"","transitionType":how}));
         self.current += 1;
     }
+    /// Answer a command with what came of its script. That comes from the
+    /// page it ran in, before a form it sent replaces that page.
+    fn answer(
+        &mut self,
+        s: &Socket,
+        id: &Value,
+        session: &Value,
+        begun: Result<Wait, stint_js::JsError>,
+    ) -> Result<(), Error> {
+        let result = self.end(begun)?;
+        send_to(s, session, json!({"id":id,"result":result}))?;
+        self.follow(s, session, false)
+    }
+    /// Go where the page wants to, once those are answered whose scripts were
+    /// done by then: the one that said so may be one of them.
+    fn leave(&mut self, s: &Socket) -> Result<(), Error> {
+        for wait in std::mem::take(&mut self.waits) {
+            let key = wait.key.clone();
+            if self.tab.run(move |page| page.settled(&key))? {
+                let (id, session) = (wait.id.clone(), wait.session.clone());
+                let result = self.end(Ok(wait))?;
+                send_to(s, &session, json!({"id":id,"result":result}))?;
+            } else {
+                self.waits.push(wait);
+            }
+        }
+        let session = match self.attached {
+            true => json!(self.id),
+            false => Value::Null,
+        };
+        self.follow(s, &session, false)
+    }
+    /// Tell who waits for a script that it has gone with its page.
+    fn abandon(&mut self, s: &Socket) -> Result<(), Error> {
+        for wait in self.waits.drain(..) {
+            let error = json!({"code":-32000,"message":"Execution context was destroyed."});
+            send_to(s, &wait.session, json!({"id":wait.id,"error":error}))?;
+        }
+        Ok(())
+    }
     /// Open what the page has submitted, and say on its console why not.
-    fn follow(&mut self, s: &mut Socket, session: &Value, by_hand: bool) -> Result<(), Error> {
+    fn follow(&mut self, s: &Socket, session: &Value, by_hand: bool) -> Result<(), Error> {
         match self.tab.submitted(by_hand) {
             Ok(Submitted::Form(request)) => {
                 if self.open(s, session, request)?.get("errorText").is_none() {
@@ -261,65 +324,63 @@ impl Target {
         }
         Ok(())
     }
-    fn open(&mut self, s: &mut Socket, session: &Value, request: Request) -> Result<Value, Error> {
+    fn open(&mut self, s: &Socket, session: &Value, request: Request) -> Result<Value, Error> {
         let method = if request.is_post() { "POST" } else { "GET" };
+        self.wire
+            .event("Page.frameStartedLoading", json!({"frameId":self.id}));
+        self.abandon(s)?;
+        let number = self.wire.load();
         if let Err(e) = self.tab.open(request) {
-            return Ok(json!({"frameId":self.id,"errorText":e}));
+            let loader = format!("{}-{number}", self.id);
+            // What was there is gone. The page stays one to work with.
+            self.nodes.clear();
+            self.groups.clear();
+            self.tab.load("about:blank")?;
+            self.wire.show(self.loader);
+            self.wire
+                .event("Page.frameStoppedLoading", json!({"frameId":self.id}));
+            return Ok(json!({"frameId":self.id,"loaderId":loader,"errorText":e}));
         }
         self.nodes.clear();
         self.groups.clear();
-        self.loader += 1;
+        self.loader = number;
         let loader = self.loader_id();
         let url = &self.tab.url;
         let (headers, length) = self.tab.run(|page| {
-            let mut headers = BTreeMap::<String, String>::new();
-            for (name, value) in page.response_headers() {
-                headers
-                    .entry(name.clone())
-                    .and_modify(|v| {
-                        v.push('\n');
-                        v.push_str(value)
-                    })
-                    .or_insert_with(|| value.clone());
-            }
-            (headers, page.response_body().map_or(0, <[u8]>::len))
+            (
+                wire::header_map(page.response_headers()),
+                page.response_body().map_or(0, <[u8]>::len),
+            )
         })?;
+        // A document that no request brought, such as one a service worker
+        // answered for, is told of here.
+        let unsaid = !self.wire.asked() && url != "about:blank";
         let mime = headers
             .get("content-type")
+            .and_then(Value::as_str)
             .and_then(|s| s.split(';').next())
             .unwrap_or("text/html");
         let time = start_time();
-        event(
-            s,
-            session,
-            "Page.frameStartedLoading",
-            json!({"frameId":self.id}),
-        )?;
-        event(
-            s,
-            session,
-            "Network.requestWillBeSent",
-            json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"wallTime":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),"type":"Document","documentURL":url,"request":{"url":url,"method":method,"headers":{},"initialPriority":"VeryHigh","referrerPolicy":"no-referrer"},"initiator":{"type":"other"}}),
-        )?;
-        event(
-            s,
-            session,
-            "Network.responseReceived",
-            json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"type":"Document","hasExtraInfo":false,"response":{"url":url,"status":self.tab.status,"statusText":"","headers":headers,"mimeType":mime,"connectionReused":false,"connectionId":0,"encodedDataLength":0,"securityState":"unknown"}}),
-        )?;
-        event(s, session, "Runtime.executionContextsCleared", json!({}))?;
-        event(
-            s,
-            session,
+        if unsaid {
+            self.wire.event(
+                "Network.requestWillBeSent",
+                json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"wallTime":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),"type":"Document","documentURL":url,"request":{"url":url,"method":method,"headers":{},"initialPriority":"VeryHigh","referrerPolicy":"no-referrer"},"initiator":{"type":"other"}}),
+            );
+            self.wire.event(
+                "Network.responseReceived",
+                json!({"frameId":self.id,"loaderId":loader,"requestId":loader,"timestamp":time,"type":"Document","hasExtraInfo":false,"response":{"url":url,"status":self.tab.status,"statusText":"","headers":headers,"mimeType":mime,"connectionReused":false,"connectionId":0,"encodedDataLength":0,"securityState":"unknown"}}),
+            );
+        }
+        self.wire
+            .event("Runtime.executionContextsCleared", json!({}));
+        self.wire.event(
             "Page.lifecycleEvent",
             json!({"frameId":self.id,"loaderId":loader,"name":"init","timestamp":time}),
-        )?;
-        event(
-            s,
-            session,
+        );
+        self.wire.event(
             "Page.frameNavigated",
             json!({"frame":self.frame(),"type":"Navigation"}),
-        )?;
+        );
         if self.attached {
             event(
                 s,
@@ -331,39 +392,45 @@ impl Target {
         for i in 0..self.worlds.len() {
             self.world(s, session, i)?;
         }
-        event(
-            s,
-            session,
-            "Network.loadingFinished",
-            json!({"timestamp":time,"requestId":loader,"encodedDataLength":length}),
-        )?;
+        if unsaid {
+            self.wire.event(
+                "Network.loadingFinished",
+                json!({"timestamp":time,"requestId":loader,"encodedDataLength":length}),
+            );
+        }
         for name in ["DOMContentLoaded", "load"] {
-            event(
-                s,
-                session,
+            self.wire.event(
                 "Page.lifecycleEvent",
                 json!({"frameId":self.id,"loaderId":loader,"name":name,"timestamp":time}),
-            )?;
-            event(
-                s,
-                session,
+            );
+            self.wire.event(
                 if name == "load" {
                     "Page.loadEventFired"
                 } else {
                     "Page.domContentEventFired"
                 },
                 json!({"timestamp":time}),
-            )?;
+            );
         }
-        event(
-            s,
-            session,
-            "Page.frameStoppedLoading",
-            json!({"frameId":self.id}),
-        )?;
+        self.wire
+            .event("Page.frameStoppedLoading", json!({"frameId":self.id}));
+        // Now it can be told what the page has said so far.
+        self.wire.show(self.loader);
+        self.tab.run(|_| ())?;
         Ok(json!({"frameId":self.id,"loaderId":loader}))
     }
+    /// Run a script, or call a function, and wait for what comes of it.
     fn evaluate(&mut self, p: &Value) -> Result<Value, Error> {
+        let begun = self.begin(p, &Value::Null, &Value::Null)?;
+        self.end(begun)
+    }
+    /// Run a script, or call a function, whose result is asked for later.
+    fn begin(
+        &mut self,
+        p: &Value,
+        command: &Value,
+        session: &Value,
+    ) -> Result<Result<Wait, stint_js::JsError>, Error> {
         let mut ids = vec![];
         let mut arg = |a: &Value| {
             if let Some(id) = a["objectId"].as_str() {
@@ -401,15 +468,36 @@ impl Target {
         let wait = p["awaitPromise"] == true;
         self.serial += 1;
         let id = format!("{}:{}", self.loader_id(), self.serial);
-        let retain = (!by_value).then(|| id.clone());
+        let begun = Wait {
+            key: id.clone(),
+            id: command.clone(),
+            session: session.clone(),
+            by_value,
+            wait,
+            group: p["objectGroup"].as_str().map(str::to_owned),
+        };
+        let ran = self
+            .tab
+            .run(move |page| page.begin(&id, &source, handles.as_deref(), wait))?;
+        Ok(ran.map(|()| begun))
+    }
+    /// What came of a script.
+    fn end(&mut self, begun: Result<Wait, stint_js::JsError>) -> Result<Value, Error> {
+        let begun = match begun {
+            Ok(begun) => begun,
+            Err(e) => return Ok(exception(&e)),
+        };
+        let Wait {
+            key: id,
+            by_value,
+            wait,
+            group,
+            ..
+        } = begun;
+        let key = id.clone();
         match self.tab.run(move |page| {
-            page.call(
-                &source,
-                handles.as_deref(),
-                wait,
-                by_value,
-                retain.as_deref(),
-            )
+            let retain = (!by_value).then_some(&*key);
+            page.end(&key, wait, by_value, retain)
         })? {
             Ok(v) => {
                 let result = match v {
@@ -431,38 +519,39 @@ impl Target {
                     _ => remote(v, by_value),
                 };
                 if let Some(handle) = result["objectId"].as_str()
-                    && let Some(group) = p["objectGroup"].as_str()
+                    && let Some(group) = group
                 {
                     self.groups
-                        .entry(group.to_owned())
+                        .entry(group)
                         .or_default()
                         .push(handle.to_owned());
                 }
                 Ok(json!({"result":result}))
             }
-            Err(e) => {
-                let message = e.describe();
-                if std::env::var_os("STINT_CDP_TRACE").is_some() {
-                    eprintln!("evaluation error {message} {:?}", e.stack)
-                }
-                Ok(
-                    json!({"result":{"type":"undefined"},"exceptionDetails":{"exceptionId":1,"text":message,"exception":{"type":"object","subtype":"error","description":message},"lineNumber":0,"columnNumber":0}}),
-                )
-            }
+            Err(e) => Ok(exception(&e)),
         }
     }
 }
 
-fn send_to(socket: &mut Socket, session: &Value, mut data: Value) -> Result<(), Error> {
+fn exception(e: &stint_js::JsError) -> Value {
+    let message = e.describe();
+    if std::env::var_os("STINT_CDP_TRACE").is_some() {
+        eprintln!("evaluation error {message} {:?}", e.stack)
+    }
+    json!({"result":{"type":"undefined"},"exceptionDetails":{"exceptionId":1,"text":message,"exception":{"type":"object","subtype":"error","description":message},"lineNumber":0,"columnNumber":0}})
+}
+
+fn send_to(socket: &Socket, session: &Value, mut data: Value) -> Result<(), Error> {
     if session.is_string() {
         data["sessionId"] = session.clone();
     }
     send(socket, data)
 }
-fn event(s: &mut Socket, session: &Value, method: &str, params: Value) -> Result<(), Error> {
+fn event(s: &Socket, session: &Value, method: &str, params: Value) -> Result<(), Error> {
     send_to(s, session, json!({"method":method,"params":params}))
 }
-fn close(s: &mut Socket, target: Target) -> Result<(), Error> {
+fn close(s: &Socket, mut target: Target) -> Result<(), Error> {
+    target.abandon(s)?;
     if target.attached {
         event(
             s,
@@ -478,37 +567,217 @@ fn close(s: &mut Socket, target: Target) -> Result<(), Error> {
         json!({"targetId":target.id}),
     )
 }
-fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
-    let session = Shared::default();
-    let mut targets = BTreeMap::from([(
-        "1".to_owned(),
-        Target::new(
-            io,
-            session.new_tab(),
-            "1".into(),
-            "default".into(),
-            "about:blank",
-        )?,
-    )]);
-    let mut contexts = BTreeMap::from([("default".to_owned(), session)]);
-    let (mut discover, mut auto, mut sequence) = (false, false, 1);
-    let trace = std::env::var_os("STINT_CDP_TRACE").is_some();
+/// The target a command is about. Beside its first session, which is called
+/// as it is, a target may have others: `2~1`, `2~2` and so on.
+fn target_of<'a>(p: &'a Value, session: &'a Value) -> &'a str {
+    let session = session.as_str().filter(|session| *session != "browser");
+    let named = p["targetId"].as_str().or(session).unwrap_or("1");
+    named.split('~').next().unwrap_or(named)
+}
+
+/// Reads from a client, and leaves the writing to its [`Socket`].
+struct Reading(TcpStream);
+impl Read for Reading {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(data)
+    }
+}
+impl Write for Reading {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type Contexts = Arc<Mutex<BTreeMap<String, Shared>>>;
+
+/// Hand on what the client asks, in order, until it goes. What a page that
+/// is loading may wait for is answered here and now: requests held for the
+/// client, and the cookies that go with one it makes itself.
+fn listen(
+    socket: &Socket,
+    stream: TcpStream,
+    held: &Held,
+    contexts: &Contexts,
+    tx: &mpsc::Sender<Said>,
+) -> Result<(), Error> {
+    let mut reader = WebSocket::from_raw_socket(Reading(stream), Role::Server, None);
     loop {
-        let msg: Value = match s.read()? {
-            Message::Text(text) => serde_json::from_str(&text)?,
+        let text = match reader.read()? {
+            Message::Text(text) => text,
+            Message::Ping(data) => {
+                socket.send(Message::Pong(data))?;
+                continue;
+            }
             Message::Close(_) => {
-                let _ = s.flush();
+                let _ = socket.send(Message::Close(None));
                 return Ok(());
             }
             _ => continue,
         };
+        let msg: Value = serde_json::from_str(&text)?;
+        let (method, p) = (msg["method"].as_str().unwrap_or(""), &msg["params"]);
+        let session = &msg["sessionId"];
+        let target = target_of(p, session);
+        held.closing(method, target, &p["browserContextId"]);
+        let answer = held.command(method, target, p).or_else(|| {
+            let contexts = contexts.lock().unwrap_or_else(PoisonError::into_inner);
+            network::storage(&contexts, method, p)
+        });
+        match answer {
+            Some(answer) => {
+                let mut data = match answer {
+                    Ok(result) => json!({"id":msg["id"],"result":result}),
+                    Err(message) => {
+                        json!({"id":msg["id"],"error":{"code":-32602,"message":message}})
+                    }
+                };
+                if session.is_string() {
+                    data["sessionId"] = session.clone();
+                }
+                send(socket, data)?;
+            }
+            None => tx
+                .send(Said::Command(msg))
+                .map_err(|_| "The browser is closed")?,
+        }
+    }
+}
+
+fn commands(socket: WebSocket<TcpStream>, io: &tokio::runtime::Handle) -> Result<(), Error> {
+    let stream = socket.get_ref().try_clone()?;
+    let reading = stream.try_clone()?;
+    let (s, held) = (Socket::new(socket), Held::default());
+    let (tx, rx) = mpsc::channel();
+    let session = Shared::default();
+    let wire = Wire::new(&s, &held, &tx, "1", "default");
+    let first = Target::new(
+        io,
+        session.new_tab(),
+        "1".into(),
+        "default".into(),
+        "about:blank",
+        wire,
+    )?;
+    let contexts = Contexts::default();
+    contexts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("default".into(), session);
+    let mut browser = Browser {
+        io: io.clone(),
+        held: held.clone(),
+        tell: tx.clone(),
+        targets: BTreeMap::from([("1".to_owned(), first)]),
+        contexts: contexts.clone(),
+        discover: false,
+        auto: false,
+        sequence: 1,
+        trace: std::env::var_os("STINT_CDP_TRACE").is_some(),
+    };
+    let (socket, holding) = (s.clone(), held.clone());
+    let reader = std::thread::spawn(move || {
+        let result = listen(&socket, reading, &holding, &contexts, &tx);
+        // Nobody is left to say what becomes of these.
+        holding.close();
+        let _ = tx.send(Said::Gone);
+        result.map_err(|e| e.to_string())
+    });
+    while let Ok(said) = rx.recv() {
+        let msg = match said {
+            Said::Command(msg) => msg,
+            Said::Settled(target, key) => {
+                browser.settled(&s, &target, &key)?;
+                continue;
+            }
+            Said::Leaving(target) => {
+                if let Some(target) = browser.targets.get_mut(&target) {
+                    target.wire.leaving.store(false, Ordering::SeqCst);
+                    target.leave(&s)?;
+                }
+                continue;
+            }
+            Said::Gone => break,
+        };
+        let answer = match browser.command(&s, &msg) {
+            Ok(Some(result)) => json!({"id":msg["id"],"result":result}),
+            Ok(None) => continue,
+            Err(e) if e.is::<tungstenite::Error>() => return Err(e),
+            Err(e) => json!({"id":msg["id"],"error":{"code":-32000,"message":e.to_string()}}),
+        };
+        send_to(&s, &msg["sessionId"], answer)?;
+        if msg["method"] == "Browser.close" {
+            let _ = s.send(Message::Close(None));
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
+    }
+    match reader.join() {
+        // As a client that just goes away leaves it.
+        Ok(Err(e)) if !e.contains("Connection reset") => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+struct Browser {
+    io: tokio::runtime::Handle,
+    held: Held,
+    tell: mpsc::Sender<Said>,
+    targets: BTreeMap<String, Target>,
+    contexts: Contexts,
+    discover: bool,
+    auto: bool,
+    sequence: u64,
+    trace: bool,
+}
+
+impl Browser {
+    /// Answer the command that waits for this script.
+    fn settled(&mut self, s: &Socket, target: &str, key: &str) -> Result<(), Error> {
+        let Some(target) = self.targets.get_mut(target) else {
+            return Ok(());
+        };
+        let Some(at) = target.waits.iter().position(|wait| wait.key == key) else {
+            return Ok(());
+        };
+        let begun = target.waits.remove(at);
+        let (id, session) = (begun.id.clone(), begun.session.clone());
+        match target.answer(s, &id, &session, Ok(begun)) {
+            Err(e) if !e.is::<tungstenite::Error>() => {
+                let error = json!({"code":-32000,"message":e.to_string()});
+                send_to(s, &session, json!({"id":id,"error":error}))
+            }
+            other => other,
+        }
+    }
+
+    /// Carry out a command and answer its result, or nothing when that was
+    /// sent already.
+    fn command(&mut self, s: &Socket, msg: &Value) -> Result<Option<Value>, Error> {
+        let Self {
+            io,
+            held,
+            tell,
+            targets,
+            contexts,
+            discover,
+            auto,
+            sequence,
+            trace,
+        } = self;
+        // Never kept while a command runs: the reader asks it for cookies.
+        let contexts = || contexts.lock().unwrap_or_else(PoisonError::into_inner);
         let id = &msg["id"];
         let session = &msg["sessionId"];
         let p = &msg["params"];
         let method = msg["method"].as_str().unwrap_or("");
-        let key = p["targetId"].as_str().or(session.as_str()).unwrap_or("1");
+        let key = target_of(p, session);
+        // One that asks about the browser rather than a page.
+        let root = session.is_null() || session == "browser";
         let context = p["browserContextId"].as_str().unwrap_or("default");
-        if trace {
+        if *trace {
             eprintln!("{session} {id} {method}")
         }
         let result = match method {
@@ -516,16 +785,16 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                 json!({"protocolVersion":"1.3","product":concat!("Stint/", env!("CARGO_PKG_VERSION")),"revision":"","userAgent":"Stint Headless","jsVersion":stint_js::Engine::v8_version()})
             }
             "Target.getBrowserContexts" => {
-                json!({"browserContextIds":contexts.keys().filter(|k|*k!="default").collect::<Vec<_>>()})
+                json!({"browserContextIds":contexts().keys().filter(|k|*k!="default").collect::<Vec<_>>()})
             }
             "Target.createBrowserContext" => {
-                sequence += 1;
+                *sequence += 1;
                 let context = format!("context-{sequence}");
-                contexts.insert(context.clone(), Shared::default());
+                contexts().insert(context.clone(), Shared::default());
                 json!({"browserContextId":context})
             }
             "Target.disposeBrowserContext" if context != "default" => {
-                contexts.remove(context);
+                contexts().remove(context);
                 for key in targets
                     .values()
                     .filter(|t| t.context == context)
@@ -539,12 +808,12 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
             "Target.getTargets" => {
                 json!({"targetInfos":targets.values().map(Target::info).collect::<Vec<_>>()})
             }
-            "Target.getTargetInfo" if session.is_null() && p["targetId"].is_null() => {
+            "Target.getTargetInfo" if root && p["targetId"].is_null() => {
                 json!({"targetInfo":{"type":"browser","targetId":"browser","title":"Stint","url":"","attached":true}})
             }
             "Target.setDiscoverTargets" => {
-                discover = p["discover"] == true;
-                if discover {
+                *discover = p["discover"] == true;
+                if *discover {
                     for t in targets.values() {
                         event(
                             s,
@@ -557,9 +826,9 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                 json!({})
             }
             "Target.setAutoAttach" => {
-                if session.is_null() {
-                    auto = p["autoAttach"] == true;
-                    if auto {
+                if root {
+                    *auto = p["autoAttach"] == true;
+                    if *auto {
                         for t in targets.values_mut().filter(|t| !t.attached) {
                             t.attach(s)?;
                         }
@@ -567,21 +836,23 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                 }
                 json!({})
             }
-            "Target.createTarget" if contexts.contains_key(context) && targets.len() < 32 => {
-                sequence += 1;
+            "Target.createTarget" if contexts().contains_key(context) && targets.len() < 32 => {
+                *sequence += 1;
                 let key = sequence.to_string();
                 let url = p["url"]
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .unwrap_or("about:blank");
+                let shared = contexts()[context].new_tab();
                 let mut t = Target::new(
                     io,
-                    contexts[context].new_tab(),
+                    shared,
                     key.clone(),
                     context.into(),
                     url,
+                    Wire::new(s, held, tell, &key, context),
                 )?;
-                if discover {
+                if *discover {
                     event(
                         s,
                         session,
@@ -589,7 +860,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                         json!({"targetInfo":t.info()}),
                     )?
                 }
-                if auto {
+                if *auto {
                     t.attach(s)?;
                 }
                 targets.insert(key.clone(), t);
@@ -603,9 +874,14 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                 }
                 json!({"success":success})
             }
-            "Browser.close" => {
-                send_to(s, session, json!({"id":id,"result":{}}))?;
-                return Ok(());
+            "Browser.close" => json!({}),
+            "Target.attachToBrowserTarget" => json!({"sessionId":"browser"}),
+            "Target.detachFromTarget" => {
+                let session = p.get("sessionId").unwrap_or(session);
+                if let Some(t) = targets.get(target_of(&json!({}), session)) {
+                    t.wire.detach(session);
+                }
+                json!({})
             }
             "Browser.setWindowBounds" | "Browser.setDownloadBehavior" => json!({}),
             "Browser.getWindowForTarget" => {
@@ -613,18 +889,29 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
             }
             _ => {
                 let Some(t) = targets.get_mut(key) else {
-                    send_to(
-                        s,
-                        session,
-                        json!({"id":id,"error":{"code":-32000,"message":"No such target"}}),
-                    )?;
-                    continue;
+                    return Err("No such target".into());
                 };
+                if let Some(done) = t.network(method, p) {
+                    return Ok(Some(done?));
+                }
                 match method {
                     "Target.getTargetInfo" => json!({"targetInfo":t.info()}),
-                    "Target.attachToTarget" => {
+                    "Target.attachToTarget" if !t.attached => {
                         t.attach(s)?;
                         json!({"sessionId":key})
+                    }
+                    // Another beside the first.
+                    "Target.attachToTarget" => {
+                        t.serial += 1;
+                        let another = format!("{key}~{}", t.serial);
+                        t.wire.attach(json!(another));
+                        event(
+                            s,
+                            session,
+                            "Target.attachedToTarget",
+                            json!({"sessionId":another,"targetInfo":t.info(),"waitingForDebugger":false}),
+                        )?;
+                        json!({"sessionId":another})
                     }
                     "Network.getResponseBody" if p["requestId"] == t.loader_id() => {
                         use base64::Engine;
@@ -656,14 +943,12 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                     }
                     "Page.navigateToHistoryEntry"=>{
                         let Some(index)=t.history.iter().position(|v|v["id"]==p["entryId"]) else {
-                            send_to(s,session,json!({"id":id,"error":{"code":-32000,"message":"Unknown history entry"}}))?;
-                            continue;
+                            return Err("Unknown history entry".into());
                         };
                         let url=t.history[index]["url"].as_str().unwrap_or_default().to_owned();
                         let result=t.navigate(s,session,&url)?;
-                        if let Some(message)=result.get("errorText"){
-                            send_to(s,session,json!({"id":id,"error":{"code":-32000,"message":message}}))?;
-                            continue;
+                        if let Some(message)=result["errorText"].as_str(){
+                            return Err(message.into());
                         }
                         t.current=index;
                         json!({})
@@ -679,7 +964,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                     "DOMStorage.getDOMStorageItems"|"DOMStorage.setDOMStorageItem"|"DOMStorage.removeDOMStorageItem"|"DOMStorage.clear"=>{
                         match t.storage(method,p) {
                             Ok(value)=>value,
-                            Err(message)=>{send_to(s,session,json!({"id":id,"error":{"code":-32000,"message":message}}))?;continue;}
+                            Err(message)=>{return Err(message.into());}
                         }
                     }
                     "Storage.getStorageKeyForFrame" if p["frameId"]==t.id=> json!({"storageKey":format!("{}/",t.origin())}),
@@ -705,13 +990,16 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                         }
                     }
                     "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-                        // The script's answer comes from the page it ran in,
-                        // before a form it sent replaces that page.
-                        let result = t.evaluate(p)?;
-                        t.emit_bindings(s, session)?;
-                        send_to(s, session, json!({"id":id,"result":result}))?;
-                        t.follow(s, session, false)?;
-                        continue;
+                        match t.begin(p, id, session)? {
+                            // Later commands may be what it waits for.
+                            Ok(begun) if begun.wait => {
+                                t.wire.await_end(&begun.key);
+                                t.waits.push(begun);
+                                t.tab.run(|_| ())?;
+                            }
+                            begun => t.answer(s, id, session, begun)?,
+                        }
+                        return Ok(None);
                     }
                     "Page.removeScriptToEvaluateOnNewDocument" => {
                         if let Some(n) = p["identifier"].as_str().and_then(|id| id.parse().ok()).filter(|n|*n!=0) {
@@ -731,12 +1019,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                     "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
                         let source = format!("__stintInput({p})");
                         if let Err(message) = crate::query::evaluate(&t.tab, source) {
-                            send_to(
-                                s,
-                                session,
-                                json!({"id":id,"error":{"code":-32000,"message":message}}),
-                            )?;
-                            continue;
+                            return Err(message.into());
                         }
                         t.follow(s, session, true)?;
                         json!({})
@@ -757,12 +1040,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                             value.ok()
                         })?;
                         let Some(JsValue::String(data)) = result else {
-                            send_to(
-                                s,
-                                session,
-                                json!({"id":id,"error":{"code":-32000,"message":"Unknown element"}}),
-                            )?;
-                            continue;
+                            return Err("Unknown element".into());
                         };
                         let q: Vec<f64> = serde_json::from_str(&data)?;
                         if q.len() != 8 {
@@ -781,21 +1059,16 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                         } else {
                             p["format"].as_str().unwrap_or("png")
                         };
-                        match crate::render::snapshot(&t.tab, kind, true, t.tab.size, false) {
+                        match crate::render::snapshot(&t.tab, kind, true, t.tab.size, false, false) {
                             Ok(bytes) => json!({"data":String::from_utf8(bytes)?}),
                             Err(message) => {
-                                send_to(
-                                    s,
-                                    session,
-                                    json!({"id":id,"error":{"code":-32000,"message":message}}),
-                                )?;
-                                continue;
+                                return Err(message.into());
                             }
                         }
                     }
                     "Runtime.addBinding"|"Runtime.removeBinding"=>match t.binding(p,method=="Runtime.addBinding"){
                         Ok(data)=>data,
-                        Err(message)=>{send_to(s,session,json!({"id":id,"error":{"code":-32602,"message":message}}))?;continue;}
+                        Err(message)=>{return Err(message.into());}
                     },
                     "Runtime.getProperties"=>t.properties(p)?,
                     "Runtime.awaitPromise"=>t.evaluate(&json!({"objectId":p["promiseObjectId"],"functionDeclaration":"function(){return this}","awaitPromise":true,"returnByValue":p["returnByValue"]}))?,
@@ -819,7 +1092,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                                 json!({})
                             }
                             Ok(data)=>data,
-                            Err(message)=>{send_to(s,session,json!({"id":id,"error":{"code":-32000,"message":message}}))?;continue;}
+                            Err(message)=>{return Err(message.into());}
                         }
                     }
                     "DOM.resolveNode" => {
@@ -835,12 +1108,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                         {
                             json!({"object":{"type":"object","subtype":"node","objectId":handle}})
                         } else {
-                            send_to(
-                                s,
-                                session,
-                                json!({"id":id,"error":{"code":-32000,"message":"Unknown node"}}),
-                            )?;
-                            continue;
+                            return Err("Unknown node".into());
                         }
                     }
                     "Page.setFontFamilies"
@@ -853,17 +1121,15 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                     | "Page.enable"
                     | "Page.setLifecycleEventsEnabled"
                     | "Log.enable"
-                    | "Network.enable"
                     | "Runtime.runIfWaitingForDebugger"
                     | "Page.bringToFront"
                     | "Target.activateTarget"
                     | "Emulation.setFocusEmulationEnabled"
                     | "Emulation.setTouchEmulationEnabled"
                     | "Emulation.setEmulatedMedia"
-                    | "Emulation.setLocaleOverride"
                     | "Runtime.disable" => json!({}),
                     _ => {
-                        if trace {
+                        if *trace {
                             eprintln!("unsupported {method}")
                         }
                         send_to(
@@ -871,14 +1137,11 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
                             session,
                             json!({"id":id,"error":{"code":-32601,"message":format!("Unsupported command {method}")}}),
                         )?;
-                        continue;
+                        return Ok(None);
                     }
                 }
             }
         };
-        if let Some(t) = targets.get(key) {
-            t.emit_bindings(s, session)?;
-        }
-        send_to(s, session, json!({"id":id,"result":result}))?;
+        Ok(Some(result))
     }
 }

@@ -96,6 +96,13 @@
       return this.dispatchEvent(new Event(error?'error':'success',{cancelable:!!error}));
     }
   }
+  class IDBVersionChangeEvent extends Event {
+    #versions;
+    constructor(type,{oldVersion=0,newVersion=null,...init}={}){super(type,init);this.#versions=[oldVersion,newVersion];}
+    get oldVersion(){return this.#versions[0];}
+    get newVersion(){return this.#versions[1];}
+  }
+  Object.defineProperty(IDBVersionChangeEvent.prototype,Symbol.toStringTag,{value:'IDBVersionChangeEvent',configurable:true});
   class IDBOpenDBRequest extends IDBRequest {}
   const queue=[];
   function schedule(task){
@@ -380,7 +387,7 @@
           db.upgrade=request.transaction;
           request.result=db;
           request.readyState='done';
-          request.dispatchEvent(Object.assign(new Event('upgradeneeded'),{oldVersion,newVersion}));
+          request.dispatchEvent(new IDBVersionChangeEvent('upgradeneeded',{oldVersion,newVersion}));
         };
         const finish=error=>{
           db.upgrade=request.transaction=null;
@@ -393,5 +400,5 @@
       return request;
     }
   }
-  return {IDBCursor,IDBCursorWithValue,IDBFactory,IDBDatabase,IDBTransaction,IDBObjectStore,IDBIndex,IDBRequest,IDBOpenDBRequest,IDBKeyRange,indexedDB:new IDBFactory()};
+  return {IDBCursor,IDBCursorWithValue,IDBFactory,IDBDatabase,IDBTransaction,IDBObjectStore,IDBIndex,IDBRequest,IDBOpenDBRequest,IDBVersionChangeEvent,IDBKeyRange,indexedDB:new IDBFactory()};
 })

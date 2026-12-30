@@ -36,6 +36,9 @@ pub enum ErrorKind {
     /// The host's `robots.txt` does not allow the request.
     #[error("not allowed by robots.txt")]
     Robots,
+    /// The caller asked for addresses like it not to be loaded.
+    #[error("blocked")]
+    Blocked,
     /// Anything else.
     #[error("network error")]
     Other,

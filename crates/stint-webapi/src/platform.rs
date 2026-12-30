@@ -6,7 +6,7 @@
 //! holds one the same way it holds a node: through a wrapper that carries
 //! the key, which stops meaning anything once the object is gone.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use stint_dom::{Arena, NodeKey};
 use url::Url;
@@ -24,6 +24,9 @@ pub enum Object {
     StyleSheetList,
     /// The `style` of an element, by the element's key.
     Style(NodeKey),
+    /// What `getComputedStyle` answers for an element, or nothing for a
+    /// pseudo-element, which has no style here.
+    Computed(Option<NodeKey>),
     /// The `dataset` of an element.
     Dataset(NodeKey),
     /// The `classList` of an element.
@@ -83,6 +86,7 @@ impl Object {
             Object::Url(_)
             | Object::StyleSheetList
             | Object::Style(_)
+            | Object::Computed(_)
             | Object::Dataset(_)
             | Object::TokenList(_)
             | Object::Attributes(_)
@@ -113,7 +117,7 @@ impl Object {
             Object::NodeList(_) => Interface::NodeList,
             Object::HtmlCollection(_) => Interface::HtmlCollection,
             Object::StyleSheetList => Interface::StyleSheetList,
-            Object::Style(_) => Interface::CssStyleDeclaration,
+            Object::Style(_) | Object::Computed(_) => Interface::CssStyleDeclaration,
             Object::Dataset(_) => Interface::DomStringMap,
             Object::TokenList(_) => Interface::DomTokenList,
             Object::Attributes(_) => Interface::NamedNodeMap,
@@ -138,6 +142,7 @@ pub struct Store {
     /// The `Attr` object of each of an element's attributes, by qualified
     /// name: the same object each time, as a browser's is.
     attrs: HashMap<(NodeKey, String), NodeKey>,
+    computed: HashMap<Option<NodeKey>, NodeKey>,
     /// The document's style sheet list, once made.
     style_sheets: Option<NodeKey>,
     /// The worker's `location` and `navigator`, once made.
@@ -181,6 +186,17 @@ impl Store {
         }
         let key = self.insert(Object::StyleSheetList);
         self.style_sheets = Some(key);
+        key
+    }
+
+    /// What `getComputedStyle` answers for an element: one object, since
+    /// it always says what the style is now.
+    pub fn computed(&mut self, element: Option<NodeKey>) -> NodeKey {
+        if let Some(key) = self.computed.get(&element) {
+            return *key;
+        }
+        let key = self.insert(Object::Computed(element));
+        self.computed.insert(element, key);
         key
     }
 

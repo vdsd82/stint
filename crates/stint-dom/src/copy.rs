@@ -3,7 +3,7 @@
 //! Nodes belong to one document's arena, so a node cannot simply be moved
 //! into another document. It is rebuilt there instead, children and all.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::arena::NodeKey;
 use crate::document::{Document, Step};
@@ -14,7 +14,7 @@ use crate::node::NodeKind;
 ///
 /// `None` when `root` is not a node of `from`, or is a document.
 pub fn import_subtree(into: &mut Document, from: &Document, root: NodeKey) -> Option<NodeKey> {
-    import_subtree_as(into, from, root, &mut HashMap::new())
+    import_subtree_as(into, from, root, &mut HashMap::default())
 }
 
 /// The same, noting in `keys` which node of `into` each node of `from`

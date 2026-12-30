@@ -102,6 +102,33 @@ impl Request {
         self.method() == "POST"
     }
 
+    /// The body it sends, if it has one.
+    pub fn data(&self) -> Option<&Bytes> {
+        self.body.as_ref().map(|body| &body.data)
+    }
+
+    /// The request as a watcher changed it.
+    pub(crate) fn changed(mut self, changes: crate::watch::Changes) -> Self {
+        if let Some(url) = changes.url {
+            self.url = url;
+        }
+        if let Some(method) = changes.method {
+            self.method = Some(method);
+        }
+        for (name, value) in changes.headers {
+            self.headers
+                .retain(|(own, _)| !own.eq_ignore_ascii_case(&name));
+            self.headers.push((name, value));
+        }
+        if let Some(data) = changes.body {
+            match &mut self.body {
+                Some(body) => body.data = data,
+                None => self = self.with_body(data),
+            }
+        }
+        self
+    }
+
     pub(crate) fn body(&self) -> Option<&Body> {
         self.body.as_ref()
     }
@@ -128,6 +155,12 @@ impl Request {
 
     pub fn referrer(&self) -> Option<&str> {
         self.referrer.as_deref()
+    }
+
+    /// As much of the referrer as the server is told, which is what a
+    /// document says of itself.
+    pub fn referer(&self) -> Option<String> {
+        referer_for(self.referrer(), &self.url)
     }
 
     pub(crate) fn headers(&self) -> &[(String, String)] {

@@ -656,6 +656,15 @@ impl Page {
         self.engine.cancel_termination();
     }
 
+    /// What every frame said since this was last asked.
+    pub fn said(&mut self) -> Vec<ConsoleEntry> {
+        let mut said = self.world(World::take_console);
+        for frame in 1..self.frames.len() {
+            said.extend(self.world_in(frame, World::take_console));
+        }
+        said
+    }
+
     /// The top-level document as it stands, what every frame said, and
     /// the documents the other frames show: each with its address, and the
     /// frame and `iframe` showing it, in the order they were attached. The

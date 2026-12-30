@@ -122,7 +122,7 @@ fn every_interface_the_idl_gives_a_worker_is_on_its_global() {
                     const d = Object.getOwnPropertyDescriptor(proto, member.name);
                     check(d !== undefined, info.name + '.prototype.' + member.name + ' is missing');
                     if (!d) continue;
-                    check(d.enumerable === false, info.name + '.prototype.' + member.name + ' is enumerable');
+                    check(d.enumerable === true, info.name + '.prototype.' + member.name + ' is not enumerable');
                     if (member.kind === 'method') {{
                         check(d.value.name === member.name, member.name + ' is named ' + d.value.name);
                         check(d.value.length === member.length, member.name + ' takes ' + d.value.length);
@@ -267,7 +267,7 @@ fn a_worker_hears_a_message_however_its_handler_was_set() {
                 ]);
             }})()"#
         )),
-        r#"[[["listener",true,"message","one",true],["handler",true,"one"],["listener",true,"message","two",true],["again","two"],["listener",true,"message","three",true],["listener",true,"message",null,false],["once",null],["listener",true,"message",null,false],["listener",true,"message",null,false],["error"]],"null",true,"TypeError: Failed to set the 'onmessage' property on 'DedicatedWorkerGlobalScope': The provided value is not of type 'Function'.","TypeError: Failed to set the 'onmessage' property on 'DedicatedWorkerGlobalScope': The provided value is not of type 'Function'.","TypeError: Failed to set the 'onerror' property on 'WorkerGlobalScope': The provided value is not of type 'Function'.","function","get onmessage","set onmessage","get onmessage",false]"#
+        r#"[[["listener",true,"message","one",true],["handler",true,"one"],["listener",true,"message","two",true],["again","two"],["listener",true,"message","three",true],["listener",true,"message",null,false],["once",null],["listener",true,"message",null,false],["listener",true,"message",null,false],["error"]],"null",true,"TypeError: Failed to set the 'onmessage' property on 'DedicatedWorkerGlobalScope': The provided value is not of type 'Function'.","TypeError: Failed to set the 'onmessage' property on 'DedicatedWorkerGlobalScope': The provided value is not of type 'Function'.","TypeError: Failed to set the 'onerror' property on 'WorkerGlobalScope': The provided value is not of type 'Function'.","function","get onmessage","set onmessage","get onmessage",true]"#
     );
 }
 

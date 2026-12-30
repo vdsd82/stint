@@ -105,6 +105,19 @@ fn described() -> String {
         .join(",")
 }
 
+/// What scripts answer for on each prototype, as an object of names.
+fn on_demand() -> String {
+    let mut found = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (interface, name) in stint_webapi::demand::members() {
+        found.entry(interface.name()).or_default().push(name);
+    }
+    let found: Vec<_> = found
+        .iter()
+        .map(|(interface, names)| format!("{interface}: {:?}", names.join(" ")))
+        .collect();
+    format!("{{{}}}", found.join(","))
+}
+
 /// What the realm has for every interface the IDL describes: a line for
 /// each thing wrong, or the empty string.
 fn audit() -> String {
@@ -114,6 +127,7 @@ fn audit() -> String {
             const report = [];
             const check = (ok, what) => {{ if (!ok) report.push(what); }};
             const interfaces = [{described}];
+            const on_demand = {on_demand};
             // Only what the IDL exposes to a window is on a window's global.
             for (const info of interfaces) {{
                 if (info.exposed.length && !info.exposed.includes('*') && !info.exposed.includes('Window')) continue;
@@ -125,10 +139,11 @@ fn audit() -> String {
                 const parent = info.parent === null ? Object.prototype : globalThis[info.parent].prototype;
                 check(Object.getPrototypeOf(proto) === parent, info.name + '.prototype has the wrong parent');
                 check(proto[Symbol.toStringTag] === info.name, info.name + ' has the wrong toStringTag');
-                const documented = new Set(['constructor']);
+                const documented = new Set(['constructor', ...(on_demand[info.name] ?? '').split(' ')]);
                 // Written in `web.js`, not bound from the IDL.
                 if (info.name === 'Element') for (const own of ['attachShadow', 'shadowRoot', 'animate', 'getAnimations', 'webkitMatchesSelector', 'getHTML', 'setHTMLUnsafe']) documented.add(own);
                 // Script-installed document and hyperlink APIs, outside the generated IDL.
+                if (info.name === 'Document') documented.add('adoptedStyleSheets');
                 if (info.name === 'Document') {{
                     documented.add('createRange');
                     check(typeof proto.createRange === 'function', 'missing createRange');
@@ -157,7 +172,7 @@ fn audit() -> String {
                         check(d !== undefined, where + ' is not an own property of the constructor');
                         if (d === undefined) continue;
                         check(typeof d.value === 'function', where + ' is not a function');
-                        check(d.enumerable === false, where + ' is enumerable');
+                        check(d.enumerable === (member.name !== '@@iterator'), where + (d.enumerable ? ' is' : ' is not') + ' enumerable');
                         check(d.writable === true, where + ' is not writable');
                         check(d.configurable === true, where + ' cannot be defined again');
                         check(d.value.name === member.name, where + ' is named ' + d.value.name);
@@ -176,7 +191,7 @@ fn audit() -> String {
                     const d = Object.getOwnPropertyDescriptor(proto, member.name);
                     check(d !== undefined, where + ' is not an own property of the prototype');
                     if (d === undefined) continue;
-                    check(d.enumerable === false, where + ' is enumerable');
+                    check(d.enumerable === (member.name !== '@@iterator'), where + (d.enumerable ? ' is' : ' is not') + ' enumerable');
                     check(d.configurable === true, where + ' cannot be defined again');
                     if (member.kind === 'arrayMethod') {{
                         // Web IDL gives an iterable interface Array.prototype's own methods, which any array-like can use.
@@ -238,6 +253,7 @@ fn audit() -> String {
             return report.join('\n');
         }})()"#,
         described = described(),
+        on_demand = on_demand(),
         by_tag = stint_webapi::members::names().collect::<Vec<_>>()
     ))
 }
@@ -454,7 +470,7 @@ fn accessors_are_where_a_browser_has_them() {
                 return JSON.stringify(out);
             })()"#
         ),
-        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,constructor,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
+        r#"[true,["function","get data",0,"function","set data",1],[true,true],["function",null,true,true],[false,true,0],"substringData","splitText,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,constructor,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
     );
 }
 
@@ -750,7 +766,7 @@ fn a_blob_is_kept_under_a_url_the_page_made() {
                 ]);
             })()"#
         ),
-        r#"[true,true,true,"http://example.test","blob:","",true,"","",true,true,"TypeError: Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","createObjectURL",1,"string",true,false,true,true,true,"undefined","undefined","undefined","revokeObjectURL",1,"canParse,createObjectURL,length,name,parse,prototype,revokeObjectURL"]"#
+        r#"[true,true,true,"http://example.test","blob:","",true,"","",true,true,"TypeError: Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.","createObjectURL",1,"string",true,true,true,true,true,"undefined","undefined","undefined","revokeObjectURL",1,"canParse,createObjectURL,length,name,parse,prototype,revokeObjectURL"]"#
     );
 }
 
@@ -787,7 +803,6 @@ fn a_url_is_refused_as_a_browser_refuses_it() {
             "URL('https://a.test/')",
             "TypeError: Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
         ),
-        ("new Text()", "TypeError: Illegal constructor"),
         ("new Node()", "TypeError: Illegal constructor"),
         ("new Element()", "TypeError: Illegal constructor"),
         (
@@ -1452,7 +1467,7 @@ fn an_event_is_made_and_dispatched_as_the_dom_standard_says() {
                 concat!(
             r#"[["[object Event]",true,false,true,"Event",true],["x",false,false,false,fa"#,
             r#"lse,false,0,true,false,null,null,"number"],["5",true,true,false,0],[1,1,1,"#,
-            r#"1,1,"Event",true],[0,1,2,3,0,3,2,1,false,false],["get type",0,null,false,t"#,
+            r#"1,1,"Event",true],[0,1,2,3,0,3,2,1,false,true],["get type",0,null,true,t"#,
             r#"rue,"get returnValue","set returnValue",1,true],"composedPath,stopPropagat"#,
             r#"ion,stopImmediatePropagation,preventDefault,initEvent,type,tar"#,
             r#"get,srcElement,currentTarget,eventPhase,bubbles,cancelable,returnValue,def"#,

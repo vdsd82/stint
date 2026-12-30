@@ -3,7 +3,7 @@
 use stint_dom::{Document, NodeKey};
 
 use crate::glue::{Cx, Js, NodeOrString, Platform, Thrown};
-use crate::native::node::insert;
+use crate::native::node::{insert, may_insert};
 use crate::native::node_list::{fresh, same};
 use crate::world::{Collection, Interface};
 
@@ -61,6 +61,7 @@ pub fn replace_children<'s>(
     nodes: Vec<Js<'s>>,
 ) -> Result<(), Thrown> {
     let items = items(cx, nodes)?;
+    may_place(cx, this, &items)?;
     cx.change(|document| document.clear_children(this));
     place(cx, this, items, None)
 }
@@ -121,6 +122,19 @@ pub(crate) fn staying(
         !items
             .iter()
             .any(|item| matches!(item, NodeOrString::Node(moved) if moved == node))
+    })
+}
+
+/// Throw if one of them cannot go under `parent`: to be asked before what
+/// they replace is taken out.
+pub(crate) fn may_place(
+    cx: &Cx<'_, '_, '_>,
+    parent: NodeKey,
+    items: &[NodeOrString],
+) -> Result<(), Thrown> {
+    items.iter().try_for_each(|item| match item {
+        NodeOrString::Node(node) => may_insert(cx.scope(), parent, *node, None),
+        NodeOrString::Text(_) => Ok(()),
     })
 }
 

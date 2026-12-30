@@ -2,8 +2,8 @@
 //! text, and kept from the page's scripts, as a browser keeps what another
 //! origin's stylesheet says.
 
+use rustc_hash::FxHashMap as HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 

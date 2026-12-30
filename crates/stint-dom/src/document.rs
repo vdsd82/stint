@@ -100,9 +100,56 @@ pub struct Document {
     version: u64,
     document: NodeKey,
     /// Each `<template>` that has contents, to the fragment holding them.
-    templates: std::collections::HashMap<NodeKey, NodeKey>,
-    /// The custom element names a script has defined.
-    defined: std::collections::HashSet<String>,
+    templates: rustc_hash::FxHashMap<NodeKey, NodeKey>,
+    /// The custom element names a script has defined, each with the
+    /// attributes its elements are to hear about.
+    defined: rustc_hash::FxHashMap<String, Vec<String>>,
+    /// The element that has the focus, the popovers that are open and the
+    /// dialogs that are modal.
+    marks: Vec<(NodeKey, Mark)>,
+    /// The `style` and `link` elements made so far, and how often what one
+    /// says has changed.
+    styles: Vec<NodeKey>,
+    restyled: u64,
+    /// The last changes of an attribute that few selectors ask about, each
+    /// with the version it made, and the version of the last other change.
+    quiet: std::collections::VecDeque<(u64, NodeKey, LocalName)>,
+    matched: u64,
+    /// Whether each change of an attribute is noted, for the observers.
+    noting: bool,
+    /// The changes noted since they were last taken.
+    noted: Vec<AttributeChange>,
+    /// The changes that custom elements are to hear about at once.
+    reactions: Vec<AttributeChange>,
+}
+
+/// How many changes of `style` and the like are remembered.
+const MAX_QUIET: usize = 32;
+
+/// Whether an element of this name brings a stylesheet.
+fn is_style(name: &QualName) -> bool {
+    matches!(&*name.local, "style" | "link")
+}
+
+/// A state of an element that selectors ask about and no attribute shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// It has the focus.
+    Focus,
+    /// It is a popover that is open.
+    Popover,
+    /// It is a dialog that was opened as a modal one.
+    Modal,
+}
+
+/// An attribute that was set or removed, and what it was until then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttributeChange {
+    pub element: NodeKey,
+    pub local: String,
+    /// Empty for none.
+    pub namespace: String,
+    pub old: Option<String>,
 }
 
 impl Default for Document {
@@ -172,6 +219,14 @@ impl Document {
             doctypes: Arena::new(),
             templates: Default::default(),
             defined: Default::default(),
+            marks: Vec::new(),
+            styles: Vec::new(),
+            restyled: 0,
+            quiet: Default::default(),
+            matched: 0,
+            noting: false,
+            noted: Vec::new(),
+            reactions: Vec::new(),
             quirks_mode: QuirksMode::NoQuirks,
             version: 0,
             document,
@@ -224,9 +279,10 @@ impl Document {
 
     // --------------------------------------------------------- custom elements
 
-    /// Record that a script has defined the custom element `name`.
-    pub fn define_element(&mut self, name: String) {
-        self.defined.insert(name);
+    /// Record that a script has defined the custom element `name`, whose
+    /// elements are to hear when one of the `observed` attributes changes.
+    pub fn define_element(&mut self, name: String, observed: Vec<String>) {
+        self.defined.insert(name, observed);
     }
 
     /// What `:defined` matches: every element but a custom one that is still
@@ -234,7 +290,67 @@ impl Document {
     pub fn is_defined(&self, key: NodeKey) -> bool {
         self.element(key).is_some_and(|element| {
             let name: &str = &element.name.local;
-            !name.contains('-') || self.defined.contains(name)
+            !name.contains('-') || self.defined.contains_key(name)
+        })
+    }
+
+    /// Say that an element is in a state that no attribute shows, or no
+    /// longer is.
+    pub fn mark(&mut self, key: NodeKey, mark: Mark, on: bool) {
+        self.marks.retain(|marked| *marked != (key, mark));
+        if on {
+            self.marks.push((key, mark));
+        }
+        self.changed();
+    }
+
+    /// Something changed that a selector may ask about.
+    #[inline]
+    fn changed(&mut self) {
+        self.version += 1;
+        self.matched = self.version;
+    }
+
+    /// An attribute changed. Scripts write to `style` and to `data-*` all the
+    /// time, so for those what changed is kept.
+    fn attribute_changed(&mut self, key: NodeKey, name: &LocalName) {
+        self.version += 1;
+        if &**name != "style" && !name.starts_with("data-") && !name.starts_with("aria-") {
+            self.matched = self.version;
+            return;
+        }
+        if self.quiet.len() == MAX_QUIET
+            && let Some((version, ..)) = self.quiet.pop_front()
+        {
+            // What is forgotten could have been about anything.
+            self.matched = self.matched.max(version);
+        }
+        self.quiet.push_back((self.version, key, name.clone()));
+    }
+
+    /// The changes since `version`, when all were of attributes that few
+    /// selectors ask about.
+    pub(crate) fn quiet_since(
+        &self,
+        version: u64,
+    ) -> Option<impl Iterator<Item = (NodeKey, &LocalName)>> {
+        (self.matched <= version).then(|| {
+            let new = self.quiet.iter().rev();
+            new.take_while(move |(at, ..)| *at > version)
+                .map(|(_, key, name)| (*key, name))
+        })
+    }
+
+    /// Whether an element is in that state.
+    pub fn is_marked(&self, key: NodeKey, mark: Mark) -> bool {
+        self.marks.contains(&(key, mark))
+    }
+
+    /// Whether the element, or one inside it, has the focus.
+    pub fn has_focus_within(&self, key: NodeKey) -> bool {
+        self.marks.iter().any(|(focused, mark)| {
+            *mark == Mark::Focus
+                && std::iter::successors(Some(*focused), |at| self.parent(*at)).any(|at| at == key)
         })
     }
 
@@ -554,16 +670,46 @@ impl Document {
     // ------------------------------------------------------------- creation
 
     fn allocate(&mut self, kind: NodeKind, data: u32) -> NodeKey {
-        self.version += 1;
+        self.changed();
         self.nodes.insert(Node::new(kind, data))
     }
 
     pub fn create_element(&mut self, name: QualName) -> NodeKey {
+        let styles = is_style(&name);
         let data = self.elements.insert(ElementData {
             name,
             attrs: Vec::new(),
         });
-        self.allocate(NodeKind::Element, data.index)
+        let key = self.allocate(NodeKind::Element, data.index);
+        if styles {
+            self.styles.push(key);
+        }
+        key
+    }
+
+    /// Note that what a `style` or a `link` says has changed, if that is
+    /// what the element is.
+    #[inline]
+    fn restyle(&mut self, key: NodeKey) {
+        if !self.styles.is_empty() && self.element(key).is_some_and(|it| is_style(&it.name)) {
+            self.restyled += 1;
+        }
+    }
+
+    /// Changes whenever the stylesheets in the document may have: one was
+    /// put in, moved or taken out, or says something else.
+    pub fn styles_version(&mut self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut styles = std::mem::take(&mut self.styles);
+        styles.retain(|key| self.nodes.contains(*key));
+        let mut hasher = DefaultHasher::new();
+        self.restyled.hash(&mut hasher);
+        for key in &styles {
+            let root = self.ancestors(*key).last();
+            (key, root, self.parent(*key), self.prev_sibling(*key)).hash(&mut hasher);
+        }
+        self.styles = styles;
+        hasher.finish()
     }
 
     pub fn create_element_html(&mut self, local: &str) -> NodeKey {
@@ -624,7 +770,10 @@ impl Document {
             }
             _ => return,
         }
-        self.version += 1;
+        self.changed();
+        if let Some(parent) = self.parent(key) {
+            self.restyle(parent);
+        }
     }
 
     fn set_link(&mut self, index: u32, set: impl FnOnce(&mut Node)) {
@@ -653,7 +802,10 @@ impl Document {
             } else {
                 self.set_link(parent, |node| node.last_child = prev);
             }
-            self.version += 1;
+            self.changed();
+            if let Some(parent) = self.nodes.key_at(parent) {
+                self.restyle(parent);
+            }
         }
         self.set_link(key.index, |node| {
             node.parent = NULL;
@@ -681,7 +833,8 @@ impl Document {
             node.prev_sibling = last;
             node.next_sibling = NULL;
         });
-        self.version += 1;
+        self.changed();
+        self.restyle(parent);
     }
 
     /// Insert `child` into `parent` right before `ref_child`, or as the last
@@ -717,7 +870,8 @@ impl Document {
             node.prev_sibling = prev;
             node.next_sibling = ref_child.index;
         });
-        self.version += 1;
+        self.changed();
+        self.restyle(parent);
     }
 
     /// Remove `key` from its parent. The node itself stays alive.
@@ -747,7 +901,8 @@ impl Document {
             && let Some(value) = self.strings.get_mut_at(store)
         {
             value.push_slice(text);
-            self.version += 1;
+            self.changed();
+            self.restyle(parent);
             return;
         }
         let text_node = self.create_text_node(text);
@@ -768,17 +923,77 @@ impl Document {
         }
     }
 
+    /// Note every change of an attribute from now on, or no longer.
+    pub fn note_attributes(&mut self, on: bool) {
+        self.noting = on;
+        self.noted.clear();
+    }
+
+    /// Whether there are changes no one has taken yet.
+    pub fn has_noted(&self) -> bool {
+        !self.noted.is_empty()
+    }
+
+    /// The changes noted, which are then forgotten.
+    pub fn take_noted(&mut self) -> Vec<AttributeChange> {
+        std::mem::take(&mut self.noted)
+    }
+
+    /// The changes custom elements are to hear about, which are then
+    /// forgotten.
+    pub fn take_reactions(&mut self) -> Vec<AttributeChange> {
+        std::mem::take(&mut self.reactions)
+    }
+
+    /// Change attributes that stand for a state no one is told of: what a
+    /// field holds, and whether it is ticked.
+    pub fn quietly<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let (noted, reactions) = (self.noted.len(), self.reactions.len());
+        let result = change(self);
+        self.noted.truncate(noted);
+        self.reactions.truncate(reactions);
+        result
+    }
+
+    /// Note a change of the attribute `name`, which was `old`.
+    fn note(&mut self, element: NodeKey, name: &QualName, old: Option<StrTendril>) {
+        let heard = !self.defined.is_empty()
+            && self
+                .local_name(element)
+                .and_then(|tag| self.defined.get(&**tag))
+                .is_some_and(|observed| observed.iter().any(|known| **known == *name.local));
+        if !self.noting && !heard {
+            return;
+        }
+        let change = AttributeChange {
+            element,
+            local: name.local.to_string(),
+            namespace: name.ns.to_string(),
+            old: old.map(|old| old.to_string()),
+        };
+        if heard {
+            self.reactions.push(change.clone());
+        }
+        if self.noting {
+            self.noted.push(change);
+        }
+    }
+
     /// Set an attribute, replacing any attribute with the same name.
     pub fn set_attribute(&mut self, key: NodeKey, name: QualName, value: &str) {
-        let value = StrTendril::from_slice(value);
-        let Some(element) = self.element_mut(key) else {
+        let Some(element) = self.element(key) else {
             return;
         };
-        match element.position_of(&name) {
-            Some(position) => element.attrs[position].value = value,
-            None => element.attrs.push(Attribute { name, value }),
+        if let Some(position) = element.position_of(&name) {
+            return self.set_attribute_value_at(key, position, value);
         }
-        self.version += 1;
+        self.note(key, &name, None);
+        self.attribute_changed(key, &name.local);
+        let value = StrTendril::from_slice(value);
+        if let Some(element) = self.element_mut(key) {
+            element.attrs.push(Attribute { name, value });
+        }
+        self.restyle(key);
     }
 
     pub fn set_attribute_html(&mut self, key: NodeKey, local: &str, value: &str) {
@@ -788,21 +1003,11 @@ impl Document {
     /// Remove the attribute with this local name. Returns whether there was
     /// one.
     pub fn remove_attribute(&mut self, key: NodeKey, local: &str) -> bool {
-        let Some(element) = self.element_mut(key) else {
-            return false;
-        };
-        let Some(position) = element
-            .attrs
+        let position = self
+            .attributes(key)
             .iter()
-            .position(|attr| &*attr.name.local == local)
-        else {
-            return false;
-        };
-        // Removing keeps the others in document order, which the
-        // serializer and `getAttributeNames` show.
-        element.attrs.remove(position);
-        self.version += 1;
-        true
+            .position(|attr| &*attr.name.local == local);
+        position.is_some_and(|position| self.remove_attribute_at(key, position))
     }
 
     /// Remove the attribute at `position`, of the ones [`Document::attributes`]
@@ -814,21 +1019,31 @@ impl Document {
         if position >= element.attrs.len() {
             return false;
         }
-        element.attrs.remove(position);
-        self.version += 1;
+        // Removing keeps the others in document order, which the
+        // serializer and `getAttributeNames` show.
+        let gone = element.attrs.remove(position);
+        self.attribute_changed(key, &gone.name.local);
+        self.note(key, &gone.name, Some(gone.value));
+        self.restyle(key);
         true
     }
 
     /// Change the value of the attribute at `position`.
     pub fn set_attribute_value_at(&mut self, key: NodeKey, position: usize, value: &str) {
+        let watched = self.noting || !self.defined.is_empty();
         let Some(element) = self.element_mut(key) else {
             return;
         };
         let Some(attribute) = element.attrs.get_mut(position) else {
             return;
         };
-        attribute.value = StrTendril::from_slice(value);
-        self.version += 1;
+        let old = std::mem::replace(&mut attribute.value, StrTendril::from_slice(value));
+        let name = attribute.name.clone();
+        self.attribute_changed(key, &name.local);
+        if watched {
+            self.note(key, &name, Some(old));
+        }
+        self.restyle(key);
     }
 
     /// Record the document's quirks mode, decided by the parser.

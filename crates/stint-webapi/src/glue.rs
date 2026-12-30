@@ -23,7 +23,7 @@ pub use crate::interop::Thrown;
 
 /// The scope a native function runs in, with the world behind it.
 pub struct Cx<'a, 's, 'i> {
-    scope: &'a mut PinScope<'s, 'i>,
+    pub(crate) scope: &'a mut PinScope<'s, 'i>,
 }
 
 impl<'a, 's, 'i> Cx<'a, 's, 'i> {
@@ -65,7 +65,7 @@ impl<'a, 's, 'i> Cx<'a, 's, 'i> {
 
     /// Change the document.
     pub fn change<R>(&mut self, change: impl FnOnce(&mut Document) -> R) -> R {
-        interop::world_mut(self.scope).with_document_mut(change)
+        interop::change(self.scope, change)
     }
 
     /// Throw a `SyntaxError`.
@@ -861,12 +861,10 @@ pub fn method<'s>(
         .signature(signature)
         .build(scope);
     function.set_class_name(interop::text(scope, name));
-    // As in a browser, an interface's members are not enumerable.
-    interface.prototype_template(scope).set_with_attr(
-        interop::name(scope, name),
-        function.cast(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    // As in a browser, an interface's members are enumerable.
+    interface
+        .prototype_template(scope)
+        .set(interop::name(scope, name), function.cast());
 }
 
 /// Declare an attribute on the interface's prototype the way a browser
@@ -883,14 +881,56 @@ pub fn attribute<'s>(
 ) {
     let get = member_function(scope, interface, &format!("get {name}"), 0, getter);
     let set = member_function(scope, interface, &format!("set {name}"), 1, setter);
-    // An accessor is not enumerable and may be defined again, as a
+    // An accessor is enumerable and may be defined again, as a
     // browser's are.
     interface.prototype_template(scope).set_accessor_property(
         interop::name(scope, name),
         Some(get),
         Some(set),
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
+}
+
+/// Make an operation that is not on the prototype: see
+/// [`crate::builder::Kept`].
+pub fn kept_method<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    templates: &Templates<'_>,
+    interface: Local<'s, FunctionTemplate>,
+    name: &'static str,
+    length: u32,
+    callback: impl MapFnTo<FunctionCallback>,
+) {
+    templates.keep(crate::builder::Kept {
+        name,
+        get: v8::Global::new(
+            scope,
+            member_function(scope, interface, name, length, callback),
+        ),
+        set: None,
+    });
+}
+
+/// The same for an attribute.
+pub fn kept_attribute<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    templates: &Templates<'_>,
+    interface: Local<'s, FunctionTemplate>,
+    name: &'static str,
+    getter: impl MapFnTo<FunctionCallback>,
+    setter: impl MapFnTo<FunctionCallback>,
+) {
+    templates.keep(crate::builder::Kept {
+        name,
+        get: v8::Global::new(
+            scope,
+            member_function(scope, interface, &format!("get {name}"), 0, getter),
+        ),
+        set: Some(v8::Global::new(
+            scope,
+            member_function(scope, interface, &format!("set {name}"), 1, setter),
+        )),
+    });
 }
 
 /// The same, read-only: a browser reports that as having no setter.
@@ -905,7 +945,7 @@ pub fn readonly_attribute<'s>(
         interop::name(scope, name),
         Some(get),
         None,
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
 }
 
@@ -923,9 +963,7 @@ pub fn constant<'s>(
         v8::Integer::new(scope, value as i32)
     };
     let name = interop::name(scope, name);
-    let fixed = || {
-        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM | PropertyAttribute::DONT_DELETE
-    };
+    let fixed = || PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE;
     interface.set_with_attr(name, number.cast(), fixed());
     interface
         .prototype_template(scope)
@@ -956,7 +994,7 @@ pub fn static_method<'s>(
         scope,
         interop::name(scope, name),
         function.cast(),
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
 }
 
@@ -980,17 +1018,18 @@ pub fn array_method<'s>(
     let Some(array) = array else {
         return;
     };
-    let key = if name == "@@iterator" {
-        v8::Symbol::get_iterator(scope).cast::<v8::Name>()
+    // The one a symbol names is hidden, as every such member is.
+    let (key, attributes) = if name == "@@iterator" {
+        let key = v8::Symbol::get_iterator(scope).cast::<v8::Name>();
+        (key, PropertyAttribute::DONT_ENUM)
     } else {
-        interop::name(scope, name)
+        (interop::name(scope, name), PropertyAttribute::NONE)
     };
     let method = array
         .get(scope, key.cast())
         .filter(|method| method.is_function());
     if let Some(method) = method {
-        let _ =
-            prototype.define_own_property(scope, key.cast(), method, PropertyAttribute::DONT_ENUM);
+        let _ = prototype.define_own_property(scope, key, method, attributes);
     }
 }
 

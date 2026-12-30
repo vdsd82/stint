@@ -12,7 +12,7 @@ use bytes::Bytes;
 use stint_dom::{Document, NodeKey, Styles, split_at_script_end};
 use stint_js::JsError;
 use stint_net::{Client, Destination, Request, Response};
-use stint_webapi::{ConsoleEntry, Level, ReadyState, Target, WorkerError, WorkerEvent};
+use stint_webapi::{ConsoleEntry, Level, ReadyState, Target, WorkerError, WorkerEvent, World};
 
 use crate::frames::{MAX_DEPTH, MAX_FRAMES};
 use crate::page::{Asked, Page};
@@ -42,7 +42,14 @@ enum ToLoad {
 /// runtime that runs elsewhere.
 ///
 pub fn load(io: &tokio::runtime::Handle, url: &str, options: &Options) -> LoadOutcome {
-    load_inner(io, &document(url), options, None, false, |_| {})
+    load_inner(
+        io,
+        &document(url),
+        options,
+        None,
+        false,
+        None::<fn(&mut LivePage<'_>)>,
+    )
 }
 
 /// Run a controller on the isolate thread before the live realm is released.
@@ -52,7 +59,7 @@ pub fn inspect(
     options: &Options,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> LoadOutcome {
-    load_inner(io, &document(url), options, None, true, controller)
+    load_inner(io, &document(url), options, None, true, Some(controller))
 }
 
 /// [`inspect`] with a client of the caller's, which keeps its cookies and
@@ -64,7 +71,7 @@ pub fn inspect_with(
     client: &Client,
     controller: impl FnOnce(&mut LivePage<'_>),
 ) -> LoadOutcome {
-    load_inner(io, request, options, Some(client), true, controller)
+    load_inner(io, request, options, Some(client), true, Some(controller))
 }
 
 /// A sequence of loads sharing one transport, connection pool and cookie jar.
@@ -83,6 +90,15 @@ impl<'a> Batch<'a> {
         }
     }
     pub fn load(&self, url: &str) -> LoadOutcome {
+        self.load_asking(url, None::<fn(&mut LivePage<'_>)>)
+    }
+
+    /// Load a page, and ask it something once it has loaded.
+    pub fn load_asking(
+        &self,
+        url: &str,
+        ask: Option<impl FnOnce(&mut LivePage<'_>)>,
+    ) -> LoadOutcome {
         match &self.client {
             Ok(client) => load_inner(
                 self.io,
@@ -90,10 +106,15 @@ impl<'a> Batch<'a> {
                 self.options,
                 Some(client),
                 false,
-                |_| {},
+                ask,
             ),
             Err(error) => LoadOutcome::failed(url, error.to_string()),
         }
+    }
+
+    /// The cookies the loads share.
+    pub fn cookies(&self) -> Option<&stint_net::Jar> {
+        self.client.as_ref().ok()?.cookies()
     }
 }
 
@@ -101,24 +122,65 @@ fn document(url: &str) -> Request {
     Request::new(url, Destination::Document)
 }
 
+/// How many times in a row a page may be left for another as it loads.
+const MAX_MOVES: usize = 10;
+
+/// Load a page, and in its place the one its scripts or its `refresh` leave
+/// it for, all within one budget.
 fn load_inner(
     io: &tokio::runtime::Handle,
     request: &Request,
     options: &Options,
     shared: Option<&Client>,
     live: bool,
-    controller: impl FnOnce(&mut LivePage<'_>),
+    mut controller: Option<impl FnOnce(&mut LivePage<'_>)>,
 ) -> LoadOutcome {
-    let url = request.url();
     let started = Instant::now();
-    tracing::debug!(url, "loading");
     let client = match shared.cloned().map_or_else(
         || Client::new(options.identity.clone(), &options.network),
         Ok,
     ) {
         Ok(client) => client,
-        Err(error) => return LoadOutcome::failed(url, error.to_string()),
+        Err(error) => return LoadOutcome::failed(request.url(), error.to_string()),
     };
+    let mut next = None;
+    let mut moves = MAX_MOVES;
+    loop {
+        let request = next.as_ref().unwrap_or(request);
+        let site = (io, &client, started, moves > 0);
+        match load_one(site, request, options, live, &mut controller) {
+            Ending::Loaded(outcome) => return *outcome,
+            Ending::Left(from, to) => {
+                next = Some(document(&to).with_referrer(&from));
+                moves -= 1;
+            }
+        }
+    }
+}
+
+/// What came of loading one page.
+enum Ending {
+    Loaded(Box<LoadOutcome>),
+    /// The page of this address was left for that one before it was done.
+    Left(String, String),
+}
+
+impl From<LoadOutcome> for Ending {
+    fn from(outcome: LoadOutcome) -> Self {
+        Self::Loaded(Box::new(outcome))
+    }
+}
+
+fn load_one(
+    (io, client, started, may_leave): (&tokio::runtime::Handle, &Client, Instant, bool),
+    request: &Request,
+    options: &Options,
+    live: bool,
+    controller: &mut Option<impl FnOnce(&mut LivePage<'_>)>,
+) -> Ending {
+    let url = request.url();
+    let asked = controller.is_some();
+    tracing::debug!(url, "loading");
     if url == "about:blank" {
         let mut outcome = LoadOutcome::failed(url, "");
         outcome.state = LoadState::Loaded;
@@ -126,13 +188,13 @@ fn load_inner(
         outcome.mime = Some("text/html".into());
         let mut page = match Page::new(url, &options.identity, options.budget, started) {
             Ok(page) => page,
-            Err(e) => return LoadOutcome::failed(url, e.to_string()),
+            Err(e) => return LoadOutcome::failed(url, e.to_string()).into(),
         };
-        let services = configure(&mut page, options, &client, io, started);
+        let services = configure(&mut page, options, client, io, started);
         page.world(|w| w.feed(b"<html><head></head><body></body></html>"));
         return LivePage {
             page,
-            client: &client,
+            client,
             io,
             options,
             started,
@@ -143,6 +205,11 @@ fn load_inner(
             frames_changed: false,
             late_loads: Vec::new(),
             workers: Pool::default(),
+            downloads: Default::default(),
+            may_leave: false,
+            looked_after: false,
+            rewritten: false,
+            begun: Default::default(),
             services,
             sheets: Sheets::default(),
             live,
@@ -157,8 +224,8 @@ fn load_inner(
         .await
     });
     let mut response = match response {
-        Err(_) => return LoadOutcome::failed(url, "timed out waiting for the document"),
-        Ok(Err(error)) => return LoadOutcome::failed(url, error.to_string()),
+        Err(_) => return LoadOutcome::failed(url, "timed out waiting for the document").into(),
+        Ok(Err(error)) => return LoadOutcome::failed(url, error.to_string()).into(),
         Ok(Ok(response)) => response,
     };
     let mut outcome = LoadOutcome {
@@ -183,6 +250,7 @@ fn load_inner(
         timers: 0,
         pending_timers: 0,
         frames: Vec::new(),
+        unmet: None,
         styles: Styles::default(),
     };
     // Skip isolate and binding setup only for complete, script-free documents.
@@ -190,7 +258,9 @@ fn load_inner(
     let mut prefetched = None;
     let mut preload = None;
     if !live
+        && !asked
         && options.init_scripts.is_empty()
+        && options.wait_for.is_none()
         && response.is_ok()
         && is_html(response.mime()) == Some(true)
         && let Some(len) = response
@@ -209,6 +279,8 @@ fn load_inner(
                 if bytes.len() as u64 == len
                     && (!options.scripts
                         || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<script")))
+                    // One with a `refresh` may be left for another.
+                    && !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"refresh"))
                     // A document with an `iframe` has frames to show.
                     && (!options.frames
                         || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<iframe")))
@@ -230,7 +302,7 @@ fn load_inner(
                                 &crate::styles::Site {
                                     base: &outcome.url,
                                     viewport: options.viewport.unwrap_or(DEFAULT_VIEWPORT),
-                                    client: &client,
+                                    client,
                                     io,
                                     left: options.budget.remaining(started.elapsed()),
                                 },
@@ -244,7 +316,7 @@ fn load_inner(
                                     text,
                                 }));
                         }
-                        return outcome;
+                        return outcome.into();
                     }
                 }
                 if options.scripts
@@ -253,7 +325,7 @@ fn load_inner(
                     && started.elapsed() < options.budget.timeout
                     && bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"module"))
                 {
-                    preload = crate::scripts::Preload::start(&bytes, &outcome.url, &client, io);
+                    preload = crate::scripts::Preload::start(&bytes, &outcome.url, client, io);
                 }
                 prefetched = Some(Read::Data(bytes));
             }
@@ -268,10 +340,13 @@ fn load_inner(
     }
     let mut page = match Page::new(&outcome.url, &options.identity, options.budget, started) {
         Ok(page) => page,
-        Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()),
+        Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()).into(),
     };
     page.preload = preload;
-    let services = configure(&mut page, options, &client, io, started);
+    if let Some(referer) = request.referer() {
+        page.world(|world| world.referrer = referer);
+    }
+    let services = configure(&mut page, options, client, io, started);
     if response.status() >= 400 {
         let status = response.status();
         page.log(
@@ -281,7 +356,7 @@ fn load_inner(
     }
     let mut loading = LivePage {
         page,
-        client: &client,
+        client,
         io,
         options,
         started,
@@ -296,6 +371,11 @@ fn load_inner(
         frames_changed: false,
         late_loads: Vec::new(),
         workers: Pool::default(),
+        may_leave,
+        looked_after: false,
+        rewritten: false,
+        begun: Default::default(),
+        downloads: Default::default(),
         services,
         sheets: Sheets::default(),
         live,
@@ -530,6 +610,17 @@ pub struct LivePage<'a> {
     late_loads: Vec<(usize, NodeKey)>,
     /// The dedicated workers its scripts made, each on a thread of its own.
     workers: Pool,
+    /// Its requests on their way.
+    downloads: crate::resources::Downloads,
+    /// Whether it may still be left for another as part of its load.
+    may_leave: bool,
+    /// Whether somebody lets it go on between calls, so that a call need not
+    /// see to what the page has under way.
+    looked_after: bool,
+    /// Whether a script has written the document anew.
+    rewritten: bool,
+    /// Evaluations whose results were not asked for yet.
+    begun: std::collections::HashMap<String, stint_webapi::evaluation::Evaluation>,
     /// Its frames among the pages of the session's service workers.
     services: Pages,
     /// The external stylesheets fetched for the page's text.
@@ -607,6 +698,34 @@ impl LivePage<'_> {
     }
     pub fn status(&self) -> Option<u16> {
         self.outcome.status
+    }
+    /// Whether a script has written the page anew, and it has loaded again,
+    /// since this was last asked.
+    pub fn rewritten(&mut self) -> bool {
+        std::mem::take(&mut self.rewritten)
+    }
+    /// Say that [`LivePage::idle`] is called between other calls.
+    pub fn look_after(&mut self) {
+        self.looked_after = true;
+    }
+    /// What the page said on its console since this was last asked.
+    pub fn console(&mut self) -> Vec<stint_webapi::ConsoleEntry> {
+        self.page.said()
+    }
+    /// Give the page a moment: what is due of its timers, and what came of
+    /// its requests. Whether it is still at work.
+    pub fn idle(&mut self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        self.started = Instant::now();
+        self.page.restart_watchdog(self.started);
+        self.services.lease(self.started);
+        self.run_timers(None, Duration::ZERO, Some(&mut |_: &mut Self| true));
+        self.stopped.is_none()
+            && (self.downloads.active()
+                || self.workers.active()
+                || self.options.timers && self.outcome.pending_timers > 0)
     }
     /// What the page has requested so far, if the load is traced.
     pub fn api_calls(&self) -> &[crate::resources::ApiCall] {
@@ -749,11 +868,62 @@ impl LivePage<'_> {
             self.stopped = Some(Stop::Terminated);
         }
         let result = result?;
-        self.run_timers(wait.then_some(&result), Duration::ZERO);
+        if self.looked_after {
+            let mut done = |page: &mut Self| !wait || !page.page.pending(&result);
+            self.run_timers(wait.then_some(&result), Duration::ZERO, Some(&mut done));
+        } else {
+            self.run_timers(wait.then_some(&result), Duration::ZERO, None);
+        }
         if self.stopped.is_some() {
             return Err(JsError::terminated());
         }
         self.page.finish_evaluation(result, wait, by_value, retain)
+    }
+    /// Run a script, or apply a function to retained handles, and keep what
+    /// comes of it under `key` until [`LivePage::end`] asks for it. Meanwhile
+    /// the page goes on as [`LivePage::idle`] has it, so that a promise may
+    /// wait for what its caller does next.
+    pub fn begin(
+        &mut self,
+        key: &str,
+        source: &str,
+        arguments: Option<&[String]>,
+        wait: bool,
+    ) -> Result<(), JsError> {
+        if self.stopped.is_some() {
+            return Err(JsError::terminated());
+        }
+        self.started = Instant::now();
+        self.page.restart_watchdog(self.started);
+        self.services.lease(self.started);
+        let result = self.page.begin_evaluation(source, arguments, wait);
+        if matches!(&result, Err(e) if e.terminated) {
+            self.stopped = Some(Stop::Terminated);
+        }
+        self.begun.insert(key.to_owned(), result?);
+        self.idle();
+        Ok(())
+    }
+    /// Whether what [`LivePage::begin`] was given has its result, or never
+    /// will.
+    pub fn settled(&mut self, key: &str) -> bool {
+        let begun = self.begun.get(key);
+        self.stopped.is_some() || begun.is_none_or(|begun| !self.page.pending(begun))
+    }
+    /// The result of what [`LivePage::begin`] was given.
+    pub fn end(
+        &mut self,
+        key: &str,
+        wait: bool,
+        by_value: bool,
+        retain: Option<&str>,
+    ) -> Result<stint_js::JsValue, JsError> {
+        let begun = self.begun.remove(key);
+        let begun = begun.ok_or_else(|| JsError::message("No such evaluation"))?;
+        if self.stopped.is_some() {
+            return Err(JsError::terminated());
+        }
+        self.page.finish_evaluation(begun, wait, by_value, retain)
     }
     /// Keep running the page's timers and requests for up to `time`, or until
     /// it has none left.
@@ -764,7 +934,7 @@ impl LivePage<'_> {
         self.started = Instant::now();
         self.page.restart_watchdog(self.started);
         self.services.lease(self.started);
-        self.run_timers(None, time);
+        self.run_timers(None, time, None);
     }
     fn scripts(&mut self, frame: usize) -> Scripts<'_> {
         Scripts::new(&mut self.page, self.client, self.io, frame)
@@ -788,6 +958,53 @@ impl LivePage<'_> {
     fn run_queued(&mut self) {
         for frame in 0..self.page.frame_count() {
             self.run(frame, |scripts| scripts.queued(true));
+        }
+    }
+
+    /// Whether the page is about to be left for another. One that has loaded
+    /// is left when its caller sees to it.
+    fn leaves(&mut self) -> bool {
+        self.may_leave && self.page.world(|world| world.is_leaving())
+    }
+
+    /// Whether a script wants another page in place of this one.
+    pub fn is_leaving(&mut self) -> bool {
+        self.page.world(|world| world.is_leaving())
+    }
+
+    /// Where a script wants to leave the page for, which is answered once.
+    pub fn take_leaving(&mut self) -> Option<String> {
+        self.page.world(World::take_leaving)
+    }
+
+    /// Leave the page if its `refresh` says so, now or after a moment. One
+    /// that only shows the page again is for somebody who watches it.
+    fn refresh(&mut self) {
+        let longest = self.options.settle.max(Duration::from_secs(1));
+        let to = self.page.world(|world| {
+            let text = world.with_document(|document| {
+                document.document_element().and_then(|root| {
+                    let metas = document.elements_by_tag_name(root, "meta");
+                    metas.into_iter().find_map(|meta| {
+                        document
+                            .attribute(meta, "http-equiv")
+                            .filter(|name| name.trim().eq_ignore_ascii_case("refresh"))?;
+                        document.attribute(meta, "content").map(str::to_owned)
+                    })
+                })
+            })?;
+            let (after, to) = refresh_of(&text)?;
+            let to = url::Url::parse(world.base()).ok()?.join(to).ok()?;
+            let to = to.to_string();
+            let page = |url: &str| url.split('#').next().map(str::to_owned);
+            (after <= longest && page(&to) != page(&world.url)).then_some(to)
+        });
+        if let Some(to) = to {
+            self.page.world(|world| {
+                if !world.is_leaving() {
+                    world.leave_for(&to);
+                }
+            });
         }
     }
 
@@ -862,6 +1079,9 @@ impl LivePage<'_> {
                 self.run(frame, |scripts| {
                     scripts.parser().and_then(|()| scripts.queued(false))
                 });
+                if self.leaves() {
+                    return;
+                }
                 // A worker one of them made starts now, and works while
                 // the rest of the document arrives.
                 self.start_workers();
@@ -938,6 +1158,24 @@ impl LivePage<'_> {
     }
 
     // ---- Frames: what the `iframe` elements show ----
+
+    /// Run the scripts of documents that scripts write anew, and finish
+    /// those that are whole as any other.
+    fn look_after_written(&mut self) {
+        for frame in 0..self.page.frame_count() {
+            if self.stopped.is_some() || !self.page.world_in(frame, |world| world.is_rewriting()) {
+                continue;
+            }
+            self.run(frame, |scripts| {
+                scripts.parser().and_then(|()| scripts.queued(true))
+            });
+            if self.page.world_in(frame, World::take_rewritten) {
+                self.shown(frame);
+                self.frames_changed = true;
+                self.rewritten |= frame == 0;
+            }
+        }
+    }
 
     /// Look after the frames: note those the documents have come to show
     /// since the last look, then show what the frames ask for. Nothing
@@ -1172,8 +1410,10 @@ impl LivePage<'_> {
             });
         }
         // The frames it shows load before it says it has.
-        self.attach_frames();
-        self.show_frames(Some(frame));
+        if self.options.frames {
+            self.attach_frames();
+            self.show_frames(Some(frame));
+        }
         if self.stopped.is_none() && self.started.elapsed() < self.options.budget.timeout {
             let document = Target::Node(self.page.world_in(frame, |world| world.document_node()));
             let fired = self.page.fire_in(frame, document, "DOMContentLoaded", true);
@@ -1216,7 +1456,10 @@ impl LivePage<'_> {
 
     /// Parse what is left, run what waited for the document, fire the load
     /// events, run what timers fall due, and hand everything back.
-    fn finish(mut self, controller: impl FnOnce(&mut Self)) -> LoadOutcome {
+    fn finish(mut self, controller: &mut Option<impl FnOnce(&mut LivePage<'_>)>) -> Ending {
+        if self.leaves() {
+            return self.left();
+        }
         self.page.world(|world| {
             world.finish_parsing();
             world.set_ready_state(ReadyState::Interactive);
@@ -1225,6 +1468,10 @@ impl LivePage<'_> {
             self.run(0, |scripts| {
                 scripts.parser().and_then(|()| scripts.queued(true))
             });
+        }
+        self.refresh();
+        if self.leaves() {
+            return self.left();
         }
         // What the document's `iframe`s show loads before the page says it
         // has.
@@ -1249,8 +1496,23 @@ impl LivePage<'_> {
             .world(|world| world.set_ready_state(ReadyState::Complete));
         self.outcome.timings.load = Some(self.started.elapsed());
         self.settle();
+        if let Some(condition) = &self.options.wait_for {
+            self.outcome.unmet = self.wait_for(condition).err();
+            // What it waited for is there: the rest need not come.
+            self.downloads = Default::default();
+        }
         let settled = Instant::now() + self.options.settle;
-        self.run_timers(None, self.options.settle);
+        self.run_timers(None, self.options.settle, None);
+        if self.leaves() {
+            return self.left();
+        }
+        if !self.may_leave && self.take_leaving().is_some() {
+            self.page.log(
+                Level::Error,
+                format!("Not followed: the page was the last of {MAX_MOVES} in a row to be left for another"),
+            );
+        }
+        self.may_leave = false;
         let budget = self.options.budget.timeout;
         let pending = self.outcome.pending_timers;
         if self.stopped.is_none()
@@ -1277,7 +1539,9 @@ impl LivePage<'_> {
             (None, false) => LoadState::Loaded,
         };
         self.outcome.scripts = self.page.scripts;
-        controller(&mut self);
+        if let Some(controller) = controller.take() {
+            controller(&mut self);
+        }
         // Nobody is left to ask a live page for its text.
         let mut styles = Vec::new();
         if !self.live && self.options.stylesheets != Stylesheets::Skip {
@@ -1314,7 +1578,67 @@ impl LivePage<'_> {
             frames = self.outcome.frames.len(),
             "loaded"
         );
-        self.outcome
+        self.outcome.into()
+    }
+
+    /// Give the page up for the one it is left for.
+    fn left(mut self) -> Ending {
+        match self.take_leaving() {
+            Some(to) => {
+                tracing::debug!(from = %self.outcome.url, to, "left");
+                let from = self.page.world(|world| world.url.clone());
+                Ending::Left(from, to)
+            }
+            None => self.outcome.into(),
+        }
+    }
+
+    /// Run the page until `condition` is true. An error says why that will
+    /// not be.
+    fn wait_for(&mut self, condition: &str) -> Result<(), String> {
+        let condition = serde_json::to_string(condition).expect("text serializes");
+        let source = format!("!!(0,eval)({condition})");
+        let mut threw = None;
+        let mut met = false;
+        let mut bad = false;
+        let mut check = |loading: &mut Self| {
+            threw = None;
+            match loading.page.eval(&source, "<wait>") {
+                Ok(value) => met = value == stint_js::JsValue::Bool(true),
+                // What is not there yet may still come.
+                Err(error) => {
+                    let said = error.describe();
+                    bad = error.terminated || said.starts_with("SyntaxError");
+                    threw = Some(said);
+                }
+            }
+            met || bad
+        };
+        let budget = self.options.budget;
+        if !check(self) {
+            let left = budget.remaining(self.started.elapsed());
+            self.run_timers(None, left, Some(&mut check));
+            // The page may have just done its last.
+            let _ = self.stopped.is_some() || check(self);
+        }
+        self.settle();
+        if met {
+            return Ok(());
+        }
+        if bad {
+            return Err(threw.unwrap_or_default());
+        }
+        let why = if self.stopped.is_some() {
+            "the page's scripts were stopped first"
+        } else if self.started.elapsed() >= budget.timeout {
+            "the load ran out of time first"
+        } else {
+            "the page has nothing left to do"
+        };
+        Err(match threw {
+            Some(error) => format!("{why} ({error})"),
+            None => why.to_owned(),
+        })
     }
 
     /// Let scripts run again if V8 stopped one, and say why scripts stopped.
@@ -1482,20 +1806,39 @@ impl LivePage<'_> {
         &mut self,
         awaited: Option<&stint_webapi::evaluation::Evaluation>,
         settle: Duration,
+        // Asked now and then whether that will do.
+        mut enough: Option<&mut dyn FnMut(&mut Self) -> bool>,
     ) {
+        const ASKING: Duration = Duration::from_millis(10);
+        let mut asked = Instant::now();
         let budget = self.options.budget;
         let until = Instant::now() + settle;
         let mut ran = 0;
         let mut imports = 0;
-        let mut downloads = crate::resources::Downloads::default();
+        // Those an earlier call left on their way go on.
+        let mut downloads = std::mem::take(&mut self.downloads);
+        downloads.renew();
         downloads.trace = self.options.trace_api;
         downloads.workers = self.services.shared();
         while self.stopped.is_none() {
+            // Nothing the page does counts any more, but for what its caller
+            // still waits for.
+            if awaited.is_none() && self.is_leaving() {
+                break;
+            }
             if self.started.elapsed() >= budget.timeout {
                 if downloads.active() || self.workers.busy() || self.services.at_work().0 {
                     self.stopped = Some(Stop::Terminated);
                 }
                 break;
+            }
+            if let Some(enough) = enough.as_deref_mut()
+                && asked.elapsed() >= ASKING
+            {
+                if enough(self) {
+                    break;
+                }
+                asked = Instant::now();
             }
             self.start_workers();
             if let Err(stop) = self.hear_workers() {
@@ -1506,6 +1849,7 @@ impl LivePage<'_> {
                 self.stopped = Some(stop);
                 break;
             }
+            self.look_after_written();
             self.look_after_frames();
             // What a frame posted to another is delivered as a task, as a
             // browser does.
@@ -1600,10 +1944,40 @@ impl LivePage<'_> {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.outcome.timers = ran;
+        self.downloads = downloads;
+        self.outcome.timers += ran;
         self.outcome.pending_timers = self.page.pending_timers();
         self.settle();
     }
+}
+
+/// When the `content` of a `refresh` says to go, and where to.
+fn refresh_of(content: &str) -> Option<(Duration, &str)> {
+    let content = content.trim_start();
+    let digits = content.len()
+        - content
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    let seconds = match &content[..digits] {
+        "" if content.starts_with('.') => 0,
+        seconds => seconds.parse().ok()?,
+    };
+    let rest = content[digits..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let to = rest.trim_start();
+    let to = to.strip_prefix([';', ',']).unwrap_or(to).trim_start();
+    if to.is_empty() || to.len() == content.len() {
+        return None;
+    }
+    let named = to
+        .get(..3)
+        .filter(|name| name.eq_ignore_ascii_case("url"))
+        .and_then(|_| to[3..].trim_start().strip_prefix('='));
+    let to = named.unwrap_or(to).trim();
+    let to = match to.chars().next() {
+        Some(quote @ ('"' | '\'')) => to[1..].split(quote).next().unwrap_or_default(),
+        _ => to,
+    };
+    Some((Duration::from_secs(seconds), to))
 }
 
 /// A document that shows `text` as a browser shows a text file: in one
@@ -1633,6 +2007,20 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_says_when_and_where() {
+        let of = |content| refresh_of(content).map(|(after, to)| (after.as_secs(), to));
+        assert_eq!(of("0;url=/two"), Some((0, "/two")));
+        assert_eq!(of(" 3 ; URL = '/two?a=b' x"), Some((3, "/two?a=b")));
+        assert_eq!(of("1.5, \"two\""), Some((1, "two")));
+        assert_eq!(of("0 /two"), Some((0, "/two")));
+        assert_eq!(of(".5;two"), Some((0, "two")));
+        // Those without an address show the page again, or say nothing.
+        for content in ["", "5", "5;", "x;url=/two", "url=/two"] {
+            assert_eq!(of(content), None, "{content}");
+        }
+    }
 
     #[test]
     fn html_is_recognised_by_type_or_by_its_first_bytes() {

@@ -430,3 +430,135 @@ fn native_layout_resolves_mixed_tracks_and_flex_growth() {
         <script>document.querySelector('p').textContent=Array.from(document.querySelectorAll('i,b,span'),el=>el.offsetWidth).join()</script>"#;
     assert_eq!(read(page, &[]), json!(["80,70,140,100,200,320,320"]));
 }
+
+#[test]
+fn a_page_is_worked_by_keyboard_and_pointer_and_says_what_it_did() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let page = r#"<form action=/found><input name=q></form>
+        <input type=checkbox><select multiple><option value=1>one<option value=2>two<option value=3>three</select>
+        <nav>menu</nav><script>
+        const say = (kind, to) => addEventListener(kind, e => console.log(kind, to?.(e) ?? ''), true);
+        say('keydown', e => e.key); say('mouseover', e => e.target.localName); say('scroll');
+        say('change', e => e.target.localName);
+        </script>"#;
+    let server = runtime
+        .block_on(FixtureServer::start(vec![
+            ("/", Route::html(page)),
+            ("/found", Route::html("<title>found</title>")),
+        ]))
+        .unwrap();
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    for (name, arguments) in [
+        ("navigate", json!({"url":server.url("/")})),
+        ("select", json!({"selector":"select","value":["1","3"]})),
+        ("check", json!({"selector":"[type=checkbox]"})),
+        ("hover", json!({"selector":"nav"})),
+        ("scroll", json!({})),
+        ("wait", json!({"time":10})),
+        (
+            "wait_for",
+            json!({"script":"document.querySelectorAll('option:checked').length === 2"}),
+        ),
+        (
+            "set_cookies",
+            json!({"cookies":[{"name":"cup","value":"full"}]}),
+        ),
+        ("get_cookies", json!({})),
+        ("type", json!({"selector":"[name=q]","text":"te"})),
+        ("console", json!({})),
+        ("press", json!({"key":"Enter"})),
+        ("clear_cookies", json!({})),
+        ("get_cookies", json!({})),
+        ("select", json!({"selector":"select","value":"9"})),
+    ] {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(input, "{call}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    let answers: Vec<(bool, String)> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let result = serde_json::from_str::<Value>(line).unwrap()["result"].take();
+            let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+            (result["isError"] == true, text)
+        })
+        .collect();
+    let failed: Vec<usize> = (0..answers.len()).filter(|i| answers[*i].0).collect();
+    assert_eq!(failed, [14], "{answers:?}");
+    assert!(
+        answers[8].1.contains(r#""domain":"127.0.0.1""#),
+        "{}",
+        answers[8].1
+    );
+    let said: Vec<Value> = serde_json::from_str(&answers[10].1).unwrap();
+    let said: Vec<&str> = said
+        .iter()
+        .map(|entry| entry["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "change select",
+            "change input",
+            "mouseover nav",
+            "scroll ",
+            "scroll ",
+            "keydown t",
+            "keydown e"
+        ]
+    );
+    assert!(answers[11].1.contains("/found?q=te"), "{}", answers[11].1);
+    assert_eq!(answers[13].1, "[]");
+}
+
+#[test]
+fn tools_follow_a_page_that_its_scripts_leave() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let page = "<button onclick=\"setTimeout(() => location = '/end', 30)\">go</button>";
+    let site = rt
+        .block_on(FixtureServer::start(vec![
+            ("/", Route::html("<script>location = '/start'</script>")),
+            ("/start", Route::html(page)),
+            ("/end", Route::html("<h1>end</h1>")),
+        ]))
+        .unwrap();
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    for (name, arguments) in [
+        ("navigate", json!({"url":site.url("/")})),
+        ("click", json!({"selector":"button"})),
+        ("wait_for", json!({"selector":"h1"})),
+        ("evaluate", json!({"script":"location.pathname"})),
+        ("evaluate", json!({"script":"location.href = '/start', 1"})),
+        ("evaluate", json!({"script":"location.pathname"})),
+    ] {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(input, "{call}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    let answers: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let answer = serde_json::from_str::<Value>(line).unwrap();
+            let text = answer["result"]["content"][0]["text"].as_str();
+            text.unwrap().to_owned()
+        })
+        .collect();
+    assert!(answers[0].contains("/start"), "{answers:?}");
+    assert_eq!(answers[1..], ["ok", "ok", "\"/end\"", "1", "\"/start\""]);
+}

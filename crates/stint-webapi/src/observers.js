@@ -1,6 +1,6 @@
 // Non-rendering observers. Geometry uses the same rectangles as the rest
 // of the engine, so it cannot infer visibility from a CSS layout.
-(defined => {
+((defined, attributes) => {
   const expose = (name, value) => Object.defineProperty(globalThis, name,
     {value, writable:true, configurable:true});
   class IntersectionObserver {
@@ -48,30 +48,104 @@
 
   // Keep a live list of inline sheets. CSSOM edits are separate from
   // the style node's text and do not imply layout or a full cascade.
+  // What the scripts share: `web.js` adds to it, and so do those after it.
+  const shared = {};
   const sheets = new WeakMap();
   const inline = () => document.getElementsByTagName('style');
   let revision = 0;
   // The sheets of `style` elements whose rules are no longer their text.
   // Held here, as nothing else may keep the element's wrapper.
   const edited = new Set();
-  const written = sheet => sheet.cssRules.map(rule => rule.cssText).join('\n');
-  Object.defineProperty(document,'adoptedStyleSheets',{value:[],configurable:true,writable:true});
-  Object.defineProperty(document,'__stintCSSVersion',{get:()=>revision});
+  // A rule is its text until a page asks for more. `rules.js` has the rest.
+  let raw;
+  class Rule {
+    #raw;
+    static { raw = rule => #raw in rule ? rule.#raw : undefined; }
+    constructor(text, sheet, parent) { this.cssText = text; this.#raw = {text, sheet, parent}; }
+  }
+  const whole = rule => shared.makers.rules('upgrade')(rule);
+  for (const name of ['type','selectorText','style','cssRules','media','conditionText','name','keyText','href','parentStyleSheet','parentRule','insertRule','deleteRule','appendRule','findRule',Symbol.toStringTag])
+    Object.defineProperty(Rule.prototype,name,{configurable:true,get() {return whole(this)[name];},set(value) {whole(this)[name]=value;}});
+  const PIECE = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\/\*[\s\S]*?\*\/|[{};]/g;
+  // The rules in some text, each with whether it has a block.
+  function split(text) {
+    if (text.includes('/*')) text = text.replace(PIECE,piece=>piece.startsWith('/*') ? '' : piece);
+    const pieces = [];
+    let start = 0, deep = 0;
+    const end = (at,block) => {
+      const piece = text.slice(start,at).trim();
+      if (piece) pieces.push([piece,block]);
+    };
+    for (const {0:mark,index} of text.matchAll(PIECE)) {
+      if (mark === '{') deep++;
+      else if (mark === '}') {
+        if (deep && !--deep) end(index+1,true);
+        if (!deep) start = index+1;
+      } else if (mark === ';' && !deep) { end(index,false); start = index+1; }
+    }
+    // What the text leaves open ends with it.
+    if (deep) { text += '}'.repeat(deep); end(text.length,true); } else end(text.length,false);
+    return pieces;
+  }
+  const braceOf = text => { for (const {0:mark,index} of text.matchAll(PIECE)) if (mark === '{') return index; return -1; };
+  const written = sheet => sheet.disabled ? '' : sheet.cssRules.map(rule => rule.cssText).filter(text => !/^@(import|charset)/i.test(text)).join('\n');
+  // A page may write to the style of a rule it was given, which is only
+  // seen by looking at what the rule says now.
+  const watched = new Map();
+  const looked = () => {
+    for (const [sheet,before] of watched) {
+      const now = written(sheet);
+      if (now === before) continue;
+      watched.set(sheet,now);
+      edited.add(sheet);
+      revision++;
+    }
+  };
+  let adopted = [];
+  Object.defineProperty(Document.prototype,'adoptedStyleSheets',{configurable:true,enumerable:true,get() { return adopted; },set(value) {
+    adopted = Array.from(value);
+    revision++;
+  }});
+  Object.defineProperty(document,'__stintCSSVersion',{get:()=>{ if (watched.size) looked(); return revision; }});
+  const listed = rules => Object.defineProperties(rules,{item:{value:i=>rules[i] ?? null},[Symbol.toStringTag]:{value:'CSSRuleList'}});
   class CSSStyleSheet {
+    #off = false;
+    #media;
+    ownerNode = null;
+    ownerRule = null;
+    parentStyleSheet = null;
+    href = null;
+    constructor({media = '', disabled = false} = {}) {
+      this.cssRules = listed([]);
+      this.#media = media;
+      this.#off = !!disabled;
+    }
+    get type() { return 'text/css'; }
+    get title() { return this.ownerNode?.getAttribute('title') ?? null; }
+    get rules() { return this.cssRules; }
+    get disabled() { return this.#off; }
+    set disabled(off) {
+      if (this.#off === !!off) return;
+      this.#off = !!off;
+      revision++;
+      edited.add(this);
+    }
+    get media() {
+      if (typeof this.#media === 'string') this.#media = shared.makers.rules('mediaOf')(this.ownerNode?.getAttribute('media') ?? this.#media);
+      return this.#media;
+    }
     replaceSync(text) {
-      if(this.ownerNode) throw new DOMException('Not a constructed sheet','NotAllowedError');
-      this.cssRules.length=0;
-      for(const match of String(text).replace(/\/\*[\s\S]*?\*\//g,'').replace(/@import[^;]*;/gi,'').matchAll(/[^{}]+\{(?:[^{}]|\{[^{}]*\})*\}/g))
-        this.cssRules.push({cssText:match[0].trim()});
+      if (this.ownerNode) throw new DOMException('Not a constructed sheet','NotAllowedError');
+      this.cssRules.length = 0;
+      for (const [piece,block] of split(String(text))) if (block) this.cssRules.push(new Rule(piece,this,null));
       revision++;
     }
     async replace(text) { this.replaceSync(text); return this; }
-    constructor() { this.cssRules = []; }
     insertRule(rule, index = 0) {
       if (index < 0 || index > this.cssRules.length) throw new DOMException('Index out of range','IndexSizeError');
       revision++;
       edited.add(this);
-      this.cssRules.splice(index,0,{cssText:String(rule)});
+      this.cssRules.splice(index,0,new Rule(String(rule),this,null));
       return index;
     }
     deleteRule(index) {
@@ -80,26 +154,31 @@
       edited.add(this);
       this.cssRules.splice(index,1);
     }
+    addRule(selector = 'undefined', style = 'undefined', index = this.cssRules.length) { this.insertRule(`${selector} { ${style} }`,index); return -1; }
+    removeRule(index = 0) { this.deleteRule(index); }
   }
   expose('CSSStyleSheet', CSSStyleSheet);
-  function item(index) {
-    const owner = inline()[index];
-    if (!owner) return null;
+  function sheetOf(owner) {
+    if (!owner?.isConnected) return null;
     let sheet = sheets.get(owner);
     const text = owner.textContent;
     if (!sheet || sheet.source !== text) {
       sheet = new CSSStyleSheet();
-      sheet.replaceSync(text);
+      for (const [piece,block] of split(text)) if (block || /^@(import|namespace|layer)\b/i.test(piece)) sheet.cssRules.push(new Rule(block ? piece : piece+';',sheet,null));
+      revision++;
       sheet.ownerNode = owner;
-      sheet.source = text;
+      Object.defineProperty(sheet,'source',{value:text});
       sheets.set(owner,sheet);
     }
     return sheet;
   }
+  const item = index => sheetOf(inline()[index]);
+  shared.sheets = {raw,split,braceOf,of:sheetOf,rule:(text,sheet,parent)=>new Rule(text,sheet,parent),
+    touched(rule) { const {sheet} = raw(rule); if (!watched.has(sheet)) watched.set(sheet,written(sheet)); }};
   // For the engine, which leaves what these hide out of the page's text.
   Object.defineProperty(document,'__stintScriptedStyles',{get() {
+    if (watched.size) looked();
     const owned = [];
-    const adopted = Array.from(document.adoptedStyleSheets);
     Array.from(inline()).forEach((owner,index) => {
       const sheet = sheets.get(owner);
       if (sheet && edited.has(sheet) && sheet.source === owner.textContent) owned.push([index,written(sheet)]);
@@ -224,27 +303,6 @@
     wrap(Element.prototype, 'innerHTML', self, true);
     wrap(Element.prototype, 'outerHTML', parent, true);
     for (const key of ['insertAdjacentHTML','insertAdjacentElement']) wrap(Element.prototype, key, target => [target, target.parentNode]);
-    for (const key of ['setAttribute','removeAttribute','toggleAttribute']) {
-      const original = Element.prototype[key];
-      Object.defineProperty(Element.prototype, key, {configurable: true, writable: true, enumerable: true, value: new Proxy(original, {apply(fn, target, args) {
-        const definition = upgraded.has(target) && definitions.get(target.localName);
-        const name = String(args[0]).toLowerCase();
-        if (!definition || !definition.observed.includes(name)) return Reflect.apply(fn, target, args);
-        const old = target.getAttribute(name);
-        const value = Reflect.apply(fn, target, args);
-        const now = target.getAttribute(name);
-        if (old !== null || now !== null) react(target, 'attributeChangedCallback', name, old, now, null);
-        return value;
-      }})});
-    }
-    // These write an attribute an element may be watching too.
-    for (const [key, desc] of Object.entries(Object.getOwnPropertyDescriptors(Element.prototype))) if (key.startsWith('aria')) {
-      const name = 'aria-' + key.slice(4).toLowerCase();
-      Object.defineProperty(Element.prototype, key, {...desc, set: new Proxy(desc.set, {apply(fn, target, [value]) {
-        if (!(target instanceof Element)) return Reflect.apply(fn, target, [value]);
-        if (value == null) target.removeAttribute(name); else target.setAttribute(name, value);
-      }})});
-    }
     make = Document.prototype.createElement;
     Object.defineProperty(Document.prototype, 'createElement', {configurable: true, writable: true, enumerable: true, value: new Proxy(make, {apply(fn, target, args) {
       const element = Reflect.apply(fn, target, args);
@@ -265,7 +323,7 @@
       if (!make) hook();
       definitions.set(name, {constructor, observed: Array.from(constructor.observedAttributes ?? [], String)});
       constructors.set(constructor, name);
-      defined(name);
+      defined(name, definitions.get(name).observed.join(' '));
       for (const element of document.querySelectorAll('*')) if (element.localName === name) upgrade(element);
       waiting.get(name)?.resolve(constructor);
       waiting.delete(name);
@@ -284,11 +342,11 @@
   });
 
   // Install mutation instrumentation only in documents using observers.
-  const registrations = new Map(), looking = new Set();
-  let noted = 0;
-  let installed = false, attributed = false;
+  const registrations = new Map();
+  let installed = false;
   function notify(target, type, detail) {
-    noted++;
+    // What was noted of attributes until now came before this.
+    if (type !== 'attributes') noted();
     for (const [observer, {targets, enqueue}] of registrations) {
       for (const [root, opts] of targets) {
         if (!opts[type] || (target !== root && !(opts.subtree && root.contains(target)))) continue;
@@ -298,6 +356,25 @@
         enqueue(record);
         break;
       }
+    }
+  }
+  // The native side notes each attribute that changes, however it was
+  // written, and has `deliver` called once the script is done.
+  let attributed = false;
+  function noted() {
+    if (!attributed) return;
+    const changes = attributes();
+    for (let i = 0; i < changes.length; i += 4)
+      notify(changes[i],'attributes',{attributeName:changes[i+1],attributeNamespace:changes[i+2],oldValue:changes[i+3]});
+  }
+  let scheduled = false;
+  function deliver() {
+    scheduled = true;
+    noted();
+    scheduled = false;
+    for (const [observer, {callback}] of [...registrations]) {
+      const list = observer.takeRecords();
+      if (list.length) try { callback.call(observer,list,observer); } catch (error) { report(error); }
     }
   }
   function wrap(proto, name, mutation, setter = false) {
@@ -313,61 +390,6 @@
       return value;
     }});
     Object.defineProperty(proto,name,desc);
-  }
-  // Only once one asks for attributes: this replaces hundreds of setters, and
-  // V8 lays the whole prototype out again for each.
-  function instrumentAttributes() {
-    const attr = (el, [name]) => {
-      const attributeName = String(name).toLowerCase(), oldValue = el.getAttribute(attributeName);
-      return () => {
-        if (oldValue !== null || el.hasAttribute(attributeName))
-          notify(el,'attributes',{attributeName,oldValue});
-      };
-    };
-    const spaced = (el, [,name]) => attr(el, [String(name).split(':').pop()]);
-    for (const key of ['setAttribute','removeAttribute','toggleAttribute']) wrap(Element.prototype,key,attr);
-    for (const key of ['setAttributeNS','removeAttributeNS']) wrap(Element.prototype,key,spaced);
-    // Reflected setters, native and not, change an attribute of their own.
-    // Which one is seen by what is different once they are done.
-    const held = el => new Map(el.getAttributeNames().map(name => [name,el.getAttribute(name)]));
-    const differ = (el, before) => {
-      const now = held(el);
-      for (const name of new Set([...before.keys(),...now.keys()]))
-        if (before.get(name) !== now.get(name)) notify(el,'attributes',{attributeName:name,oldValue:before.get(name) ?? null});
-    };
-    const reflect = el => {
-      const before = held(el), was = noted;
-      return () => { if (noted === was) differ(el,before); };
-    };
-    const state = /^(on.*|innerHTML|outerHTML|innerText|outerText|textContent|value|checked|selected|selectedIndex|scroll.*|selection.*|files|indeterminate|currentTime|volume|playbackRate|src)$/;
-    // These are one attribute each on every element, so only it is read.
-    const plain = {id:'id',className:'class',slot:'slot',title:'title',lang:'lang',dir:'dir',hidden:'hidden',href:'href',name:'name'};
-    for (const proto of [Element.prototype,HTMLElement.prototype])
-      for (const [key,desc] of Object.entries(Object.getOwnPropertyDescriptors(proto)))
-        if (desc.set && !state.test(key)) wrap(proto,key,Object.hasOwn(plain,key) ? el => attr(el,[plain[key]]) : reflect,true);
-    wrap(HTMLElement.prototype,'src',el => attr(el,['src']),true);
-    // `style`, `dataset` and `classList` are written to after they are read:
-    // look again at the end of the task's turn.
-    for (const [proto,key] of [[Element.prototype,'classList'],[HTMLElement.prototype,'style'],[HTMLElement.prototype,'dataset']]) {
-      const desc = Object.getOwnPropertyDescriptor(proto,key);
-      if (!desc?.get) continue;
-      const name = key === 'classList' ? 'class' : key;
-      Object.defineProperty(proto,key,{...desc,get() {
-        if (registrations.size && !looking.has(this)) {
-          const before = held(this);
-          looking.add(this);
-          queueMicrotask(() => {
-            looking.delete(this);
-            const now = held(this);
-            for (const other of new Set([...before.keys(),...now.keys()]))
-              if ((name === 'dataset' ? other.startsWith('data-') : other === name) && before.get(other) !== now.get(other))
-                notify(this,'attributes',{attributeName:other,oldValue:before.get(other) ?? null});
-          });
-        }
-        return desc.get.call(this);
-      }});
-    }
-    attributed = true;
   }
   function instrument() {
     const children = node => {
@@ -420,7 +442,6 @@
   expose('MutationRecord',MutationRecord);
   class MutationObserver {
     #records = [];
-    #scheduled = false;
     #callback;
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError('Expected a callback');
@@ -433,104 +454,28 @@
       opts.characterData ??= 'characterDataOldValue' in opts;
       if (!opts.childList && !opts.attributes && !opts.characterData) throw new TypeError('Missing observation type');
       if (!installed) instrument();
-      if (opts.attributes && !attributed) instrumentAttributes();
-      if (!registrations.has(this)) registrations.set(this,{targets:new Map(),enqueue:record=>{
+      noted();
+      if (opts.attributes && !attributed) { attributed = true; attributes(true); }
+      if (!registrations.has(this)) registrations.set(this,{targets:new Map(),callback:this.#callback,enqueue:record=>{
         this.#records.push(record);
-        if (this.#scheduled) return;
-        this.#scheduled = true;
-        queueMicrotask(() => {
-          this.#scheduled = false;
-          const list = this.takeRecords();
-          if (list.length) this.#callback(list,this);
-        });
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(deliver);
       }});
       registrations.get(this).targets.set(target,opts);
     }
-    disconnect() { registrations.delete(this); this.#records = []; }
-    takeRecords() { const records=this.#records; this.#records=[]; return records; }
+    disconnect() {
+      noted();
+      registrations.delete(this);
+      this.#records = [];
+      if (attributed && !registrations.size) { attributed = false; attributes(false); }
+    }
+    takeRecords() { noted(); const records=this.#records; this.#records=[]; return records; }
   }
   expose('MutationObserver',MutationObserver);
-  expose('NodeFilter',Object.freeze({SHOW_ALL:0xffffffff,SHOW_ELEMENT:1,SHOW_TEXT:4,SHOW_COMMENT:128,
-    FILTER_ACCEPT:1,FILTER_REJECT:2,FILTER_SKIP:3}));
-  Object.defineProperty(document,'createTreeWalker',{configurable:true,writable:true,value:
-    function createTreeWalker(root, whatToShow=0xffffffff, filter=null) {
-      if (!(root instanceof Node)) throw new TypeError('Expected Node');
-      // 1 takes a node, 2 leaves it with all below it, 3 leaves only it.
-      const ask = node => !(whatToShow & (1 << (node.nodeType-1))) ? 3 : !filter ? 1 :
-        typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
-      const child = (walker, first, next) => {
-        let node = walker.currentNode[first];
-        while (node) {
-          const answer = ask(node);
-          if (answer === 1) return walker.currentNode = node;
-          if (answer === 3 && node[first]) { node = node[first]; continue; }
-          while (!node[next]) {
-            node = node.parentNode;
-            if (!node || node === root || node === walker.currentNode) return null;
-          }
-          node = node[next];
-        }
-        return null;
-      };
-      const sibling = (walker, first, next) => {
-        let node = walker.currentNode;
-        while (node && node !== root) {
-          let other = node[next];
-          while (other) {
-            node = other;
-            const answer = ask(node);
-            if (answer === 1) return walker.currentNode = node;
-            other = answer === 3 && node[first] || node[next];
-          }
-          node = node.parentNode;
-          if (!node || node === root || ask(node) === 1) return null;
-        }
-        return null;
-      };
-      return {root,whatToShow,filter,currentNode:root,
-        firstChild() { return child(this,'firstChild','nextSibling'); },
-        lastChild() { return child(this,'lastChild','previousSibling'); },
-        nextSibling() { return sibling(this,'firstChild','nextSibling'); },
-        previousSibling() { return sibling(this,'lastChild','previousSibling'); },
-        parentNode() {
-          let node = this.currentNode;
-          while (node && node !== root) {
-            node = node.parentNode;
-            if (node && ask(node) === 1) return this.currentNode = node;
-          }
-          return null;
-        },
-        previousNode() {
-          let node = this.currentNode;
-          while (node && node !== root) {
-            let other = node.previousSibling;
-            while (other) {
-              node = other;
-              let answer = ask(node);
-              while (answer !== 2 && node.lastChild) { node = node.lastChild; answer = ask(node); }
-              if (answer === 1) return this.currentNode = node;
-              other = node.previousSibling;
-            }
-            node = node.parentNode;
-            if (node && ask(node) === 1) return this.currentNode = node;
-          }
-          return null;
-        },
-        nextNode() {
-        let node=this.currentNode, descend=true;
-        while (node) {
-          if (descend && node.firstChild) node=node.firstChild;
-          else {
-            while (node && node!==root && !node.nextSibling) node=node.parentNode;
-            if (!node || node===root) return null;
-            node=node.nextSibling;
-          }
-          const decision = ask(node);
-          if (decision===1) return this.currentNode=node;
-          descend=decision!==2;
-        }
-        return null;
-      }};
-    }});
-  return {pause, resume};
+  expose('NodeFilter',Object.freeze({FILTER_ACCEPT:1,FILTER_REJECT:2,FILTER_SKIP:3,SHOW_ALL:0xffffffff,SHOW_ELEMENT:1,SHOW_ATTRIBUTE:2,SHOW_TEXT:4,
+    SHOW_CDATA_SECTION:8,SHOW_ENTITY_REFERENCE:16,SHOW_ENTITY:32,SHOW_PROCESSING_INSTRUCTION:64,SHOW_COMMENT:128,SHOW_DOCUMENT:256,
+    SHOW_DOCUMENT_TYPE:512,SHOW_DOCUMENT_FRAGMENT:1024,SHOW_NOTATION:2048}));
+  const heard = (element, name, namespace, old, now) => { if (upgraded.has(element)) react(element, 'attributeChangedCallback', name, old, now, namespace); };
+  return Object.assign(shared, {pause, resume, deliver, react: heard});
 })

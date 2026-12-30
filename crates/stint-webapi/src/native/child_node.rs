@@ -3,7 +3,7 @@
 use stint_dom::NodeKey;
 
 use crate::glue::{Cx, Js, Thrown};
-use crate::native::parent_node::{items, place, staying};
+use crate::native::parent_node::{items, may_place, place, staying};
 
 pub fn before<'s>(
     cx: &mut Cx<'_, 's, '_>,
@@ -40,6 +40,7 @@ pub fn replace_with<'s>(
     let Some(parent) = parent else {
         return Ok(());
     };
+    may_place(cx, parent, &items)?;
     cx.change(|document| document.remove(this));
     place(cx, parent, items, next)
 }

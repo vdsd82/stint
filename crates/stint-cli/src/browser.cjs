@@ -7,7 +7,7 @@ if (!isAbsolute(STINT_PLAYWRIGHT || '') || !isAbsolute(STINT_CSS_CHROME))
 const {chromium} = require(STINT_PLAYWRIGHT);
 
 async function render() {
-  const {url, html, format, width, height} = JSON.parse(readFileSync(0, 'utf8'));
+  const {url, html, format, width, height, full} = JSON.parse(readFileSync(0, 'utf8'));
   const browser = await chromium.launch({
     executablePath: STINT_CSS_CHROME, chromiumSandbox: true, timeout: 15000,
   });
@@ -39,7 +39,7 @@ async function render() {
     }
     const bytes = format === 'pdf'
       ? await page.pdf({printBackground:true, preferCSSPageSize:true})
-      : await page.screenshot({type:format, animations:'disabled'});
+      : await page.screenshot({type:format, animations:'disabled', fullPage:!!full});
     process.stdout.write(bytes);
   } finally {
     await browser.close();

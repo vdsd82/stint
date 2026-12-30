@@ -13,6 +13,7 @@
 
 pub mod arena;
 pub mod builder;
+mod computed;
 pub mod copy;
 pub mod document;
 mod guard;
@@ -25,10 +26,11 @@ pub mod text;
 
 pub use arena::{Arena, NULL, NodeKey};
 pub use builder::{HtmlBuilder, HtmlParser, ParsedDocument, parse_html};
+pub use computed::{Computed, Read as ReadStyles, Setting, names as style_names};
 pub use copy::{import_subtree, import_subtree_as};
 pub use document::{
-    Doctype, Document, ElementData, HTML_NAMESPACE, MATHML_NAMESPACE, ProcessingInstruction,
-    SVG_NAMESPACE, Step, attribute_name, html_name,
+    AttributeChange, Doctype, Document, ElementData, HTML_NAMESPACE, MATHML_NAMESPACE, Mark,
+    ProcessingInstruction, SVG_NAMESPACE, Step, attribute_name, html_name,
 };
 pub use node::{Node, NodeKind};
 pub use query::SelectorList;

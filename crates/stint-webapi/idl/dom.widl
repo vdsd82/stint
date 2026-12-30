@@ -79,12 +79,14 @@ interface CharacterData : Node {
 
 [Exposed=Window]
 interface Text : CharacterData {
+  constructor(optional DOMString data = "");
   [NewObject] Text splitText(unsigned long offset);
   readonly attribute DOMString wholeText;
 };
 
 [Exposed=Window]
 interface Comment : CharacterData {
+  constructor(optional DOMString data = "");
 };
 
 [Exposed=Window]
@@ -138,7 +140,7 @@ dictionary GetRootNodeOptions { boolean composed = false; };
 [Exposed=Window]
 interface Document : Node {
   [SameObject] readonly attribute DOMImplementation implementation;
-  [SameObject] readonly attribute Location location;
+  [SameObject, PutForwards=href] readonly attribute Location location;
   readonly attribute DOMString URL;
   readonly attribute DOMString documentURI;
   readonly attribute DOMString origin;
@@ -196,7 +198,7 @@ interface Document : Node {
   boolean execCommand(DOMString commandId, optional boolean showUI = false, optional DOMString value = "");
   boolean queryCommandSupported(DOMString commandId);
 
-  undefined open();
+  Document open();
   undefined close();
   undefined write(DOMString... text);
   undefined writeln(DOMString... text);
@@ -223,19 +225,28 @@ interface StyleSheetList {
 [Exposed=Window]
 interface mixin GlobalEventHandlers {
   attribute EventHandler onabort;
+  attribute EventHandler onanimationcancel;
   attribute EventHandler onanimationend;
   attribute EventHandler onanimationiteration;
   attribute EventHandler onanimationstart;
   attribute EventHandler onauxclick;
   attribute EventHandler onbeforeinput;
+  attribute EventHandler onbeforematch;
+  attribute EventHandler onbeforetoggle;
   attribute EventHandler onblur;
   attribute EventHandler oncancel;
   attribute EventHandler oncanplay;
+  attribute EventHandler oncanplaythrough;
   attribute EventHandler onchange;
   attribute EventHandler onclick;
   attribute EventHandler onclose;
+  attribute EventHandler oncommand;
+  attribute EventHandler oncontentvisibilityautostatechange;
+  attribute EventHandler oncontextlost;
   attribute EventHandler oncontextmenu;
+  attribute EventHandler oncontextrestored;
   attribute EventHandler oncopy;
+  attribute EventHandler oncuechange;
   attribute EventHandler oncut;
   attribute EventHandler ondblclick;
   attribute EventHandler ondrag;
@@ -245,12 +256,16 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler ondragover;
   attribute EventHandler ondragstart;
   attribute EventHandler ondrop;
+  attribute EventHandler ondurationchange;
+  attribute EventHandler onemptied;
   attribute EventHandler onended;
   attribute EventHandler onerror;
   attribute EventHandler onfocus;
   attribute EventHandler onfocusin;
   attribute EventHandler onfocusout;
+  attribute EventHandler onformdata;
   attribute EventHandler onfullscreenchange;
+  attribute EventHandler ongotpointercapture;
   attribute EventHandler oninput;
   attribute EventHandler oninvalid;
   attribute EventHandler onkeydown;
@@ -259,6 +274,8 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onload;
   attribute EventHandler onloadeddata;
   attribute EventHandler onloadedmetadata;
+  attribute EventHandler onloadstart;
+  attribute EventHandler onlostpointercapture;
   attribute EventHandler onmousedown;
   attribute EventHandler onmouseenter;
   attribute EventHandler onmouseleave;
@@ -277,18 +294,31 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onpointermove;
   attribute EventHandler onpointerout;
   attribute EventHandler onpointerover;
+  attribute EventHandler onpointerrawupdate;
   attribute EventHandler onpointerup;
+  attribute EventHandler onprogress;
+  attribute EventHandler onratechange;
   attribute EventHandler onreset;
   attribute EventHandler onresize;
   attribute EventHandler onscroll;
+  attribute EventHandler onscrollend;
+  attribute EventHandler onsecuritypolicyviolation;
+  attribute EventHandler onseeked;
+  attribute EventHandler onseeking;
   attribute EventHandler onselect;
   attribute EventHandler onselectionchange;
+  attribute EventHandler onselectstart;
   attribute EventHandler onslotchange;
+  attribute EventHandler onstalled;
   attribute EventHandler onsubmit;
+  attribute EventHandler onsuspend;
   attribute EventHandler ontimeupdate;
   attribute EventHandler ontoggle;
+  attribute EventHandler ontransitioncancel;
   attribute EventHandler ontransitionend;
+  attribute EventHandler ontransitionrun;
   attribute EventHandler ontransitionstart;
   attribute EventHandler onvolumechange;
+  attribute EventHandler onwaiting;
   attribute EventHandler onwheel;
 };

@@ -18,6 +18,9 @@ pub(crate) struct Downloads {
     /// What was asked for, by task: the frame that asked, and its request.
     pending: HashMap<usize, (usize, Pending)>,
     count: usize,
+    /// The number of the last task. None is used twice: earlier ones may still
+    /// be on their way when the count starts anew.
+    last: usize,
     /// The client for other origins, made when one is first asked.
     outside: Option<Client>,
 }
@@ -153,7 +156,8 @@ impl Downloads {
                 return false;
             }
             self.count += 1;
-            let id = self.count;
+            self.last += 1;
+            let id = self.last;
             let body = pending.call.body.take();
             let mut call = pending.call.clone();
             call.body = body;

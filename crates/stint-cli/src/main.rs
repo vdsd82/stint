@@ -5,14 +5,17 @@ use std::sync::LazyLock;
 
 use clap::{Parser, Subcommand};
 
+mod actions;
 mod api;
 mod bidi;
 mod cdp;
 mod client;
 mod contract;
+mod crawl;
 mod fetch;
 mod http;
 mod mcp;
+mod openapi;
 mod paint;
 mod query;
 mod render;
@@ -48,7 +51,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Load pages and print what their scripts left behind.
-    Fetch(fetch::Fetch),
+    Fetch(Box<fetch::Fetch>),
     /// Describe the GET endpoints pages used, and write a typed client.
     Api(api::Api),
     /// Document and test saved API reports offline.
@@ -67,6 +70,9 @@ enum Command {
         /// A page with none left does not wait.
         #[arg(long, value_name = "MS", default_value_t = render::SETTLE_MS)]
         settle: u64,
+        /// Picture the whole page, not only its first screen.
+        #[arg(long)]
+        full_page: bool,
     },
     /// Print the static DOM to a new PDF with the native renderer.
     Pdf {
@@ -92,7 +98,7 @@ enum Command {
     /// Extract structured data or Markdown from the rendered document.
     Query {
         url: String,
-        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","markdown","tables","snapshot"])]
+        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","structured","markdown","tables","snapshot"])]
         format: String,
         #[arg(long)]
         selector: Option<String>,
@@ -134,6 +140,10 @@ enum Command {
         /// crawler, and leave between requests the wait it asks for.
         #[arg(long)]
         obey_robots: bool,
+        /// Answer only requests that carry this, as `Authorization: Bearer`.
+        /// `STINT_TOKEN` says the same without showing it in the process list.
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Serve local DevTools and WebDriver BiDi endpoints on 127.0.0.1.
     Cdp {
@@ -172,20 +182,22 @@ fn main() -> ExitCode {
             output,
             format,
             settle,
-        } => render::run(url, output, &format, settle),
+            full_page,
+        } => render::run(url, output, &format, settle, full_page),
         Command::Pdf {
             url,
             output,
             settle,
-        } => render::run(url, output, "pdf", settle),
+        } => render::run(url, output, "pdf", settle, false),
         Command::Serve {
             port,
             frames,
             obey_robots,
+            token,
         } => {
             tab::Tab::show_frames(frames);
             tab::Tab::obey_robots(obey_robots);
-            http::serve(port)
+            http::serve(port, token.or_else(|| std::env::var("STINT_TOKEN").ok()))
         }
         Command::Mcp {
             frames,

@@ -16,6 +16,7 @@ pub(crate) fn keep(scope: &PinScope<'_, '_>, made: Local<'_, Value>) {
     };
     for name in [
         "report", "rejected", "field", "item", "linked", "get", "set", "pause", "resume",
+        "deliver", "react", "make", "scope",
     ] {
         if let Some(hook) = made
             .get(scope, interop::name(scope, name).cast())
@@ -47,6 +48,76 @@ pub(crate) fn call<'s>(
     v8::tc_scope!(let tc, scope);
     let undefined = interop::undefined(tc);
     hook.call(tc, undefined, args)
+}
+
+/// Have the observers hear of what was noted, once the script is done.
+pub(crate) fn observed(scope: &mut PinScope<'_, '_>) {
+    if let Some(deliver) = hook(scope, "deliver") {
+        scope.enqueue_microtask(deliver);
+    }
+}
+
+/// Tell custom elements which of their attributes changed.
+pub(crate) fn react(scope: &mut PinScope<'_, '_>, changes: Vec<stint_dom::AttributeChange>) {
+    for change in changes {
+        let now = interop::world(scope).with_document(|document| {
+            document
+                .attributes(change.element)
+                .iter()
+                .find(|attribute| {
+                    *attribute.name.local == *change.local
+                        && *attribute.name.ns == *change.namespace
+                })
+                .map(|attribute| attribute.value.to_string())
+        });
+        let Some(mut args) = described(scope, &change) else {
+            continue;
+        };
+        args.push(match now {
+            Some(now) => interop::string(scope, &now),
+            None => interop::null(scope),
+        });
+        call(scope, "react", &args);
+    }
+}
+
+/// The element, the attribute's name, its namespace and what it was.
+fn described<'s>(
+    scope: &mut PinScope<'s, '_>,
+    change: &stint_dom::AttributeChange,
+) -> Option<Vec<Local<'s, Value>>> {
+    let element = interop::wrap_node(scope, change.element)?;
+    let namespace = Some(&change.namespace).filter(|namespace| !namespace.is_empty());
+    let text = |text: Option<&String>| {
+        text.map_or_else(|| interop::null(scope), |text| interop::string(scope, text))
+    };
+    Some(vec![
+        element.cast(),
+        interop::string(scope, &change.local),
+        text(namespace),
+        text(change.old.as_ref()),
+    ])
+}
+
+/// For `observers.js`: with an argument, whether to note the changes of
+/// attributes; without, those noted, four values to each.
+pub(crate) fn attributes<'s>(
+    scope: &mut PinScope<'s, '_>,
+    args: interop::Args<'s>,
+    mut rv: interop::Rv<'s>,
+) {
+    if args.length() > 0 {
+        let on = args.get(0).is_true();
+        interop::world_mut(scope).with_document_mut(|document| document.note_attributes(on));
+        return;
+    }
+    let noted = interop::world_mut(scope).with_document_mut(stint_dom::Document::take_noted);
+    let values: Vec<_> = noted
+        .iter()
+        .filter_map(|change| described(scope, change))
+        .flatten()
+        .collect();
+    rv.set(interop::array(scope, values).cast());
 }
 
 fn heard(scope: &PinScope<'_, '_>, kind: &str) -> bool {

@@ -283,6 +283,32 @@ where
     }
 }
 
+/// A property handler's query, by name.
+pub fn queried<F>(
+    callback: F,
+) -> impl for<'s, 'i, 'r> Fn(
+    &mut PinScope<'s, 'i>,
+    Local<'s, v8::Name>,
+    PropArgs<'s>,
+    ReturnValue<'r, v8::Integer>,
+) -> v8::Intercepted
++ Copy
+where
+    F: Copy
+        + for<'s, 'i, 'r> Fn(
+            &mut PinScope<'s, 'i>,
+            Local<'s, v8::Name>,
+            PropArgs<'s>,
+            ReturnValue<'r, v8::Integer>,
+        ) -> v8::Intercepted,
+{
+    move |scope, name, args, rv| {
+        in_owner(scope, args.holder(), |scope| {
+            callback(scope, name, args, rv)
+        })
+    }
+}
+
 /// A property handler's deleter.
 pub fn removed<F>(
     callback: F,
@@ -390,6 +416,44 @@ pub fn world<'a>(scope: &'a PinScope<'a, '_>) -> Ref<'a, World> {
 /// Borrow the world being acted on, to change it.
 pub fn world_mut<'a>(scope: &'a PinScope<'a, '_>) -> RefMut<'a, World> {
     world_in_mut(scope, realm(scope))
+}
+
+/// Change the document, and have those told who hear of attributes: a
+/// custom element at once, the observers when the script is done.
+pub fn change<R>(
+    scope: &mut PinScope<'_, '_>,
+    change: impl FnOnce(&mut stint_dom::Document) -> R,
+) -> R {
+    let (result, noted, reactions) = world_mut(scope).with_document_mut(|document| {
+        let before = document.has_noted();
+        let result = change(document);
+        (
+            result,
+            !before && document.has_noted(),
+            document.take_reactions(),
+        )
+    });
+    if noted {
+        crate::hooks::observed(scope);
+    }
+    if !reactions.is_empty() {
+        crate::hooks::react(scope, reactions);
+    }
+    result
+}
+
+/// Parse more of a document that a script writes, and tell who watches it.
+pub(crate) fn feed(scope: &mut PinScope<'_, '_>, text: &str) {
+    let before = world_mut(scope).with_document(stint_dom::Document::has_noted);
+    world_mut(scope).feed(text.as_bytes());
+    let (noted, reactions) = world_mut(scope)
+        .with_document_mut(|document| (!before && document.has_noted(), document.take_reactions()));
+    if noted {
+        crate::hooks::observed(scope);
+    }
+    if !reactions.is_empty() {
+        crate::hooks::react(scope, reactions);
+    }
 }
 
 /// Throw a `TypeError`.

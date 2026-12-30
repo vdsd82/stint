@@ -46,6 +46,10 @@ pub struct Options {
     /// waiting for what they do. Zero runs only what is due the moment the
     /// page has loaded.
     pub settle: Duration,
+    /// An expression to wait for once the page has loaded: its timers and
+    /// requests go on until it is true, the page has nothing left to do or
+    /// the budget is spent.
+    pub wait_for: Option<String>,
     /// Whether scripts may make dedicated workers. Without it, a page sees
     /// no `Worker` at all, as a browser without them.
     pub workers: bool,
@@ -76,6 +80,7 @@ impl Default for Options {
             storage: None,
             timers: true,
             settle: Duration::ZERO,
+            wait_for: None,
             workers: true,
             service_workers: Some(Default::default()),
             frames: false,

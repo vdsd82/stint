@@ -11,7 +11,7 @@ pub fn evaluate(tab: &Tab, script: String) -> Result<Value, String> {
     decode(value)
 }
 
-fn decode(value: JsValue) -> Result<Value, String> {
+pub fn decode(value: JsValue) -> Result<Value, String> {
     match value {
         JsValue::String(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
         JsValue::Undefined => Ok(Value::Null),
@@ -43,15 +43,33 @@ pub fn extract(
         .run(move |page| {
             // Found in the same job, so that the page cannot change between.
             let hidden = parsed.unwrap_or_else(|| page.hidden());
-            let source = format!(
-                "((document)=>((shown)=>({script})({arguments}))(({})(document,{})))({document})",
-                include_str!("hidden.js"),
-                json!([hidden.removed, hidden.invisible]),
-            );
-            page.evaluate(&source, true, true)
+            page.evaluate(&reading(&hidden, document, script, &arguments), true, true)
         })?
         .map_err(|e| e.describe())?;
     decode(value)
+}
+
+/// The source that calls `script` on `document`, for the elements hidden.
+fn reading(hidden: &stint_dom::Hidden, document: &str, script: &str, arguments: &str) -> String {
+    format!(
+        "((document)=>((shown)=>({script})({arguments}))(({})(document,{})))({document})",
+        include_str!("hidden.js"),
+        json!([hidden.removed, hidden.invisible]),
+    )
+}
+
+/// What a loaded page says in one of the formats, or of what `selector`
+/// matches.
+pub fn ask(
+    page: &mut stint_core::loader::LivePage<'_>,
+    format: &str,
+    selector: Option<&str>,
+) -> Result<Value, String> {
+    let hidden = page.hidden();
+    let arguments = format!("{}, {}", json!(format), json!(selector));
+    let source = reading(&hidden, "document", include_str!("query.js"), &arguments);
+    let value = page.evaluate(&source, true, true);
+    decode(value.map_err(|error| error.describe())?)
 }
 
 pub fn read(tab: &Tab, format: &str, selector: Option<&str>) -> Result<String, String> {

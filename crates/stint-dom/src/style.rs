@@ -7,11 +7,14 @@
 //! document itself, as an external stylesheet or a rule a script added, the
 //! caller provides through [`Sources`].
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap as HashMap;
+
+use crate::computed::{Declared, declare};
 use crate::query::{RuleKey, SelectorList};
-use crate::{Document, NodeKey, Step};
+use crate::{Document, Mark, NodeKey, Step};
 
 /// How deep blocks may nest, and how long a selector may grow by nesting.
 /// What goes past either is skipped.
@@ -22,7 +25,7 @@ const MAX_IMPORTS: usize = 256;
 
 /// What a declaration wins by, most telling first: importance, being inline,
 /// the rank of its cascade layer, specificity, and source order.
-type Priority = (bool, bool, u32, u32, u32);
+pub(crate) type Priority = (bool, bool, u32, u32, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Property {
@@ -97,7 +100,7 @@ impl Styles {
     pub fn in_document(document: &Document, viewport: (u32, u32)) -> Self {
         let sources = Sources {
             external: &|_, _| None,
-            owned: &HashMap::new(),
+            owned: &HashMap::default(),
             adopted: &[],
         };
         Self::of(document, viewport, &sources)
@@ -110,26 +113,12 @@ impl Styles {
         if sheet.rules.is_empty() {
             return styles;
         }
-        let index = Index::of(&sheet);
+        let index = Index::of(sheet.rules);
         elements(document, |key, name| {
             let mut winners = Winners::default();
-            index.each(document, key, name, |rule| {
+            index.each(document, key, name, &Around::ANY, |rule| {
                 for declaration in &rule.declarations {
-                    let rank = match (rule.layer, declaration.important) {
-                        (None, false) => u32::MAX,
-                        (None, true) => 0,
-                        (Some(layer), false) => layer,
-                        // Importance turns the order of the layers around.
-                        (Some(layer), true) => u32::MAX - layer,
-                    };
-                    let priority = (
-                        declaration.important,
-                        false,
-                        rank,
-                        rule.specificity,
-                        rule.order,
-                    );
-                    winners.apply(*declaration, priority);
+                    winners.apply(*declaration, rule.rank(declaration.important));
                 }
             });
             if winners.display.is_some() || winners.visibility.is_some() {
@@ -202,14 +191,35 @@ impl Styles {
             }
         }
         Shown {
-            // `hidden` is the browser's own `display: none`, which any
-            // `display` of the page's overrides.
-            removed: winners
-                .display
-                .map_or_else(|| document.has_attribute(key, "hidden"), |(_, none)| none),
+            removed: folded(document, key)
+                || winners
+                    .display
+                    .map_or_else(|| undisplayed(document, key), |(_, none)| none),
             visible: winners.visibility.and_then(|(_, shows)| shows),
         }
     }
+}
+
+/// Whether the browser's own styles leave an element out: one that is
+/// `hidden`, a dialog or a popover that is not open. Any `display` of the
+/// page's overrides these.
+pub(crate) fn undisplayed(document: &Document, key: NodeKey) -> bool {
+    document.has_attribute(key, "hidden")
+        || document.has_attribute(key, "popover") && !document.is_marked(key, Mark::Popover)
+        || document.is_html_element(key, "dialog") && !document.has_attribute(key, "open")
+}
+
+/// Whether an element is in a `details` that is closed, which shows its
+/// first `summary` alone.
+pub(crate) fn folded(document: &Document, key: NodeKey) -> bool {
+    document.parent(key).is_some_and(|parent| {
+        document.is_html_element(parent, "details")
+            && !document.has_attribute(parent, "open")
+            && document
+                .children(parent)
+                .find(|child| document.is_html_element(*child, "summary"))
+                != Some(key)
+    })
 }
 
 /// The elements whose text a visitor does not see, by their place among the
@@ -253,8 +263,12 @@ pub fn hidden_elements(document: &Document, styles: &Styles) -> Hidden {
 }
 
 /// Call `at` with each element and its name, in tree order.
-fn elements(document: &Document, mut at: impl FnMut(NodeKey, &str)) {
-    document.visit(document.document_node(), |step| {
+fn elements(document: &Document, at: impl FnMut(NodeKey, &str)) {
+    elements_in(document, document.document_node(), at);
+}
+
+fn elements_in(document: &Document, root: NodeKey, mut at: impl FnMut(NodeKey, &str)) {
+    document.visit(root, |step| {
         if let Step::Enter(key) = step
             && let Some(name) = document.local_name(key)
         {
@@ -264,13 +278,31 @@ fn elements(document: &Document, mut at: impl FnMut(NodeKey, &str)) {
     });
 }
 
-struct Rule {
+pub(crate) struct Rule {
     selector: SelectorList,
+    /// What has to be around an element for the rule to match.
+    around: Around,
     specificity: u32,
     order: u32,
     /// Which cascade layer the rule is in, by when it was first named.
     layer: Option<u32>,
     declarations: Vec<Declaration>,
+    /// Every declaration, where the sheet was read for them.
+    pub all: Arc<[Declared]>,
+}
+
+impl Rule {
+    /// What a declaration of the rule wins by.
+    pub fn rank(&self, important: bool) -> Priority {
+        let layer = match (self.layer, important) {
+            (None, false) => u32::MAX,
+            (None, true) => 0,
+            (Some(layer), false) => layer,
+            // Importance turns the order of the layers around.
+            (Some(layer), true) => u32::MAX - layer,
+        };
+        (important, false, layer, self.specificity, self.order)
+    }
 }
 
 /// The rules of one document that set `display` or `visibility`.
@@ -283,6 +315,8 @@ struct Sheet<'a> {
     /// The stylesheets being imported now, so that none imports itself.
     open: Vec<String>,
     imports: usize,
+    /// Whether to keep every declaration, and not only what hides.
+    whole: bool,
 }
 
 impl<'a> Sheet<'a> {
@@ -295,46 +329,31 @@ impl<'a> Sheet<'a> {
             external,
             open: Vec::new(),
             imports: 0,
+            whole: false,
         }
     }
 
     fn of(document: &Document, viewport: (u32, u32), sources: &Sources<'a>) -> Self {
         let mut sheet = Self::new(viewport, sources.external);
-        elements(document, |key, name| {
-            if !matches!(name, "style" | "link")
-                || document
-                    .attribute(key, "type")
-                    .is_some_and(|kind| !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css"))
-                || document
-                    .attribute(key, "media")
-                    .is_some_and(|media| !media_matches(media, viewport))
-            {
-                return;
-            }
+        sheet.add(document, document.document_node(), sources);
+        sheet
+    }
+
+    fn add(&mut self, document: &Document, root: NodeKey, sources: &Sources<'_>) {
+        let viewport = self.viewport;
+        each_sheet(document, root, viewport, |key, name| {
             if name == "style" {
                 match sources.owned.get(&key) {
-                    Some(css) => sheet.whole(css, None),
-                    None => sheet.whole(&document.text_content(key), None),
+                    Some(css) => self.whole(css, None),
+                    None => self.whole(&document.text_content(key), None),
                 }
-                return;
-            }
-            let rel = document.attribute(key, "rel").unwrap_or_default();
-            let is = |kind: &str| {
-                rel.split_ascii_whitespace()
-                    .any(|word| word.eq_ignore_ascii_case(kind))
-            };
-            if is("stylesheet")
-                && !is("alternate")
-                && !document.has_attribute(key, "disabled")
-                && let Some(href) = document.attribute(key, "href")
-            {
-                sheet.import(None, href.trim(), None);
+            } else if let Some(href) = document.attribute(key, "href") {
+                self.import(None, href.trim(), None);
             }
         });
         for css in sources.adopted {
-            sheet.whole(css, None);
+            self.whole(css, None);
         }
-        sheet
     }
 
     fn whole(&mut self, css: &str, layer: Option<u32>) {
@@ -422,6 +441,7 @@ impl<'a> Sheet<'a> {
         self.order += 1;
         let order = self.order;
         let mut declarations = Vec::new();
+        let mut all = Vec::new();
         let mut at = 0;
         while at < css.len() {
             let end = find(css, at, |byte| matches!(byte, b'{' | b';' | b'}'));
@@ -438,6 +458,9 @@ impl<'a> Sheet<'a> {
                     }
                 } else if parent.is_some() {
                     declarations.extend(declaration(head));
+                    if self.whole {
+                        declare(head, &mut all);
+                    }
                 }
                 continue;
             }
@@ -464,17 +487,24 @@ impl<'a> Sheet<'a> {
             };
             self.read(body, parent, layer, false, depth + 1);
         }
-        let Some(parent) = parent.filter(|_| !declarations.is_empty()) else {
+        let Some(parent) = parent.filter(|_| !declarations.is_empty() || !all.is_empty()) else {
             return;
         };
+        let all: Arc<[Declared]> = all.into();
         for selector in split(parent, b',') {
             if let Ok(selector) = SelectorList::parse(selector) {
                 self.rules.push(Rule {
                     specificity: selector.specificity(),
+                    around: if self.whole {
+                        Around::of(selector.around().iter())
+                    } else {
+                        Around::default()
+                    },
                     selector,
                     order,
                     layer,
                     declarations: declarations.clone(),
+                    all: all.clone(),
                 });
             }
         }
@@ -506,37 +536,236 @@ fn nested(selector: &str, parent: Option<&str>) -> Option<String> {
     Some(whole)
 }
 
-/// Rules by what the element they are for must have, so that each element
-/// is only held against the few that could match it.
-struct Index<'a> {
-    by_key: HashMap<RuleKey, Vec<&'a Rule>>,
+/// Call `at` with each `style` and stylesheet `link` below `root` that
+/// applies, and its name.
+fn each_sheet(
+    document: &Document,
+    root: NodeKey,
+    viewport: (u32, u32),
+    mut at: impl FnMut(NodeKey, &str),
+) {
+    elements_in(document, root, |key, name| {
+        if !matches!(name, "style" | "link")
+            || document
+                .attribute(key, "type")
+                .is_some_and(|kind| !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css"))
+            || document
+                .attribute(key, "media")
+                .is_some_and(|media| !media_matches(media, viewport))
+        {
+            return;
+        }
+        if name == "link" {
+            let rel = document.attribute(key, "rel").unwrap_or_default();
+            let is = |kind: &str| {
+                rel.split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case(kind))
+            };
+            if !is("stylesheet") || is("alternate") || document.has_attribute(key, "disabled") {
+                return;
+            }
+        }
+        at(key, name);
+    });
 }
 
-impl<'a> Index<'a> {
-    fn of(sheet: &'a Sheet<'_>) -> Self {
-        let mut by_key: HashMap<_, Vec<_>> = HashMap::new();
-        for rule in &sheet.rules {
-            by_key.entry(rule.selector.key()).or_default().push(rule);
+/// The text of each stylesheet below `root` in order, or `None` for one
+/// that is not in the document but is to be had.
+pub(crate) fn texts<'a>(
+    document: &'a Document,
+    root: NodeKey,
+    viewport: (u32, u32),
+    sources: &'a Sources<'_>,
+) -> Vec<Option<Cow<'a, str>>> {
+    let mut texts = Vec::new();
+    each_sheet(document, root, viewport, |key, name| {
+        if name == "style" {
+            texts.push(Some(match sources.owned.get(&key) {
+                Some(css) => Cow::Borrowed(css.as_str()),
+                None => Cow::Owned(document.text_content(key)),
+            }));
+        } else if let Some(href) = document.attribute(key, "href")
+            && (sources.external)(None, href.trim()).is_some()
+        {
+            texts.push(None);
         }
-        Self { by_key }
+    });
+    texts.extend(
+        sources
+            .adopted
+            .iter()
+            .map(|css| Some(Cow::Borrowed(css.as_str()))),
+    );
+    texts
+}
+
+/// A few bits of each id, class and tag, by which most of the rules that ask
+/// for one that is not there are passed over.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Around([u64; 4]);
+
+impl Around {
+    /// All bits, for when what is around is not known.
+    pub const ANY: Self = Self([u64::MAX; 4]);
+
+    fn of<'a>(keys: impl Iterator<Item = &'a RuleKey>) -> Self {
+        let mut bits = Self::default();
+        for key in keys {
+            match key {
+                RuleKey::Id(id) => bits.add(1, id),
+                RuleKey::Class(class) => bits.add(2, class),
+                RuleKey::Tag(tag) => bits.add(3, tag),
+                RuleKey::Any => {}
+            }
+        }
+        bits
     }
 
-    fn each(&self, document: &Document, key: NodeKey, name: &str, mut at: impl FnMut(&Rule)) {
-        let mut look = |by: RuleKey| {
-            for rule in self.by_key.get(&by).into_iter().flatten() {
-                if rule.selector.matches_element(document, key) {
+    fn add(&mut self, kind: u64, name: &str) {
+        let hash = name.bytes().fold(kind, |hash, byte| {
+            (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+        });
+        let hash = hash ^ (hash >> 29);
+        for bit in [hash & 255, (hash >> 8) & 255] {
+            self.0[(bit >> 6) as usize] |= 1 << (bit & 63);
+        }
+    }
+
+    /// With an element that is around too.
+    pub fn and(mut self, document: &Document, key: NodeKey) -> Self {
+        if let Some(name) = document.local_name(key) {
+            self.add(3, name);
+        }
+        if let Some(id) = document.attribute(key, "id") {
+            self.add(1, id);
+        }
+        for class in document.classes(key) {
+            self.add(2, class);
+        }
+        self
+    }
+
+    fn has(&self, needed: &Self) -> bool {
+        std::iter::zip(self.0, needed.0).all(|(has, needed)| has & needed == needed)
+    }
+}
+
+/// Rules by what the element they are for must have, so that each element
+/// is only held against the few that could match it.
+#[derive(Default)]
+pub(crate) struct Index {
+    rules: Vec<Rule>,
+    ids: HashMap<String, Vec<usize>>,
+    classes: HashMap<String, Vec<usize>>,
+    tags: HashMap<String, Vec<usize>>,
+    any: Vec<usize>,
+    /// The attributes named in brackets in the selectors, those the reader
+    /// cannot be sure of included.
+    attributes: Vec<String>,
+}
+
+impl Index {
+    fn of(rules: Vec<Rule>) -> Self {
+        let mut index = Self::default();
+        for (at, rule) in rules.iter().enumerate() {
+            match rule.selector.key() {
+                RuleKey::Id(id) => index.ids.entry(id).or_default(),
+                RuleKey::Class(class) => index.classes.entry(class).or_default(),
+                RuleKey::Tag(tag) => index.tags.entry(tag).or_default(),
+                RuleKey::Any => &mut index.any,
+            }
+            .push(at);
+        }
+        let mut attributes = Vec::new();
+        for selector in rules.iter().map(|rule| rule.selector.source()) {
+            for part in selector.split('[').skip(1) {
+                let name = part.trim_start().split(|c: char| {
+                    !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_') && c.is_ascii()
+                });
+                let name = name.map(str::to_ascii_lowercase).next().unwrap_or_default();
+                // One written with escapes could be any.
+                let escaped = part
+                    .split(']')
+                    .next()
+                    .is_some_and(|part| part.contains('\\'));
+                let name = if escaped { "*".to_owned() } else { name };
+                if !attributes.contains(&name) {
+                    attributes.push(name);
+                }
+            }
+        }
+        Self {
+            rules,
+            attributes,
+            ..index
+        }
+    }
+
+    /// Whether a selector may ask about the attribute.
+    pub fn asks_about(&self, name: &str) -> bool {
+        self.attributes
+            .iter()
+            .any(|known| known == "*" || known.eq_ignore_ascii_case(name))
+    }
+
+    /// Every declaration of one stylesheet.
+    pub fn whole(css: &str, viewport: (u32, u32)) -> Self {
+        let mut sheet = Sheet::new(viewport, &|_, _| None);
+        sheet.whole = true;
+        sheet.whole(css, None);
+        Self::of(sheet.rules)
+    }
+
+    /// Every declaration of all the stylesheets below `root`.
+    pub fn all(
+        document: &Document,
+        root: NodeKey,
+        viewport: (u32, u32),
+        sources: &Sources<'_>,
+    ) -> Self {
+        let mut sheet = Sheet::new(viewport, sources.external);
+        sheet.whole = true;
+        sheet.add(document, root, sources);
+        Self::of(sheet.rules)
+    }
+
+    pub fn each(
+        &self,
+        document: &Document,
+        key: NodeKey,
+        name: &str,
+        around: &Around,
+        mut at: impl FnMut(&Rule),
+    ) {
+        let mut look = |rules: Option<&Vec<usize>>| {
+            for rule in rules.into_iter().flatten() {
+                let rule = &self.rules[*rule];
+                if around.has(&rule.around) && rule.selector.matches_element(document, key) {
                     at(rule);
                 }
             }
         };
-        look(RuleKey::Any);
-        look(RuleKey::Tag(name.to_ascii_lowercase()));
-        if let Some(id) = document.attribute(key, "id") {
-            look(RuleKey::Id(id.to_ascii_lowercase()));
+        look(Some(&self.any));
+        look(self.tags.get(&*lower(name)));
+        if !self.ids.is_empty()
+            && let Some(id) = document.attribute(key, "id")
+        {
+            look(self.ids.get(&*lower(id)));
         }
-        for class in document.classes(key) {
-            look(RuleKey::Class(class.to_ascii_lowercase()));
+        if !self.classes.is_empty() {
+            for class in document.classes(key) {
+                look(self.classes.get(&*lower(class)));
+            }
         }
+    }
+}
+
+/// In lower case, which most names are in already.
+fn lower(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
     }
 }
 
@@ -579,7 +808,7 @@ fn declaration(text: &str) -> Option<Declaration> {
     })
 }
 
-fn is_display(word: &str) -> bool {
+pub(crate) fn is_display(word: &str) -> bool {
     word.starts_with("inline")
         || word.starts_with("table")
         || word.starts_with("ruby")
@@ -654,7 +883,7 @@ fn closing(css: &str, open: usize) -> usize {
 }
 
 /// The parts of `text` between separators, trimmed.
-fn split(text: &str, separator: u8) -> impl Iterator<Item = &str> {
+pub(crate) fn split(text: &str, separator: u8) -> impl Iterator<Item = &str> {
     let mut at = Some(0);
     std::iter::from_fn(move || {
         let from = at?;
@@ -877,7 +1106,7 @@ mod tests {
 
     #[test]
     fn external_sheets_are_asked_for_and_applied_in_place() {
-        let sheets = HashMap::from([
+        let sheets = HashMap::from_iter([
             (
                 "/a.css",
                 "@layer x; @import 'b.css' screen; @import url(p.css) print; .a { display: none } @import 'late.css';",
@@ -911,7 +1140,7 @@ mod tests {
         let adopted = [".o { display: none }".to_owned()];
         let sources = Sources {
             external: &external,
-            owned: &HashMap::new(),
+            owned: &HashMap::default(),
             adopted: &adopted,
         };
         let styles = Styles::of(&document, (1280, 720), &sources);

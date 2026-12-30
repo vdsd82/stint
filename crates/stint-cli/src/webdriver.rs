@@ -1,7 +1,10 @@
 //! Small W3C WebDriver subset. A session owns its page and element handles.
-use crate::{query, tab::Tab};
+use crate::{
+    http::{Sessions, lock},
+    query,
+    tab::Tab,
+};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 const ELEMENT: &str = "element-6066-11e4-a52e-4f735466cecf";
 pub struct Driver {
@@ -14,35 +17,37 @@ fn error(kind: &str, message: &str) -> Value {
 }
 pub fn dispatch(
     io: &tokio::runtime::Handle,
-    sessions: &mut HashMap<String, Driver>,
+    sessions: &Sessions<Driver>,
     method: &str,
     path: &str,
     body: &Value,
 ) -> (u16, Value) {
     let path = path.trim_matches('/').split('/').collect::<Vec<_>>();
     match (method, path.as_slice()) {
-        ("GET", ["status"]) => (200, json!({"ready":sessions.len()<32,"message":"Stint"})),
-        ("POST", ["session"]) if sessions.len() < 32 => {
-            let id = crate::http::session_id();
+        ("GET", ["status"]) => (200, json!({"ready":!sessions.full(),"message":"Stint"})),
+        ("POST", ["session"]) => {
             let mut tab = Tab::new(io, Default::default());
             if let Err(e) = tab.load("about:blank") {
                 return (500, error("session not created", &e));
             }
-            sessions.insert(id.clone(), Driver { tab, next: 0 });
+            let Some(id) = sessions.open(|| Driver { tab, next: 0 }) else {
+                return (500, error("session not created", "Close a session first"));
+            };
             (
                 200,
                 json!({"sessionId":id,"capabilities":{"browserName":"stint","browserVersion":stint_core::VERSION,"platformName":std::env::consts::OS,"acceptInsecureCerts":false}}),
             )
         }
         ("DELETE", ["session", id]) => {
-            sessions.remove(*id);
+            sessions.close(id);
             (200, Value::Null)
         }
         (_, ["session", id, command @ ..]) => {
-            let Some(driver) = sessions.get_mut(*id) else {
+            let Some(driver) = sessions.get(id) else {
                 return (404, error("invalid session id", "Session closed"));
             };
-            match driver.command(method, command, body) {
+            let result = lock(&driver).command(method, command, body);
+            match result {
                 Ok(value) => (200, value),
                 Err(e) if e == "no such element" || e == "unknown command" => (404, error(&e, &e)),
                 Err(e) if e.contains("released object") => {

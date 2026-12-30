@@ -14,4 +14,5 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
     // What the Web IDL describes. See `bindings.rs`.
     crate::bindings::install(scope, templates);
     crate::members::install(scope, templates);
+    crate::demand::install(scope, templates);
 }

@@ -134,6 +134,13 @@ use. Ordinary page loads do not start Chrome.
   Key pairs support PKCS#8 private and SPKI public keys. RSA uses a
   65537 exponent and 2048, 3072 or 4096 bits. Key generation is synchronous
   internally and can delay other page work. RSA-OAEP and JWK are unsupported.
+- **Computed styles**: `getComputedStyle` works out the cascade, with
+  `!important`, layers, inheritance, variables and shorthands. `fetch` does
+  not load external stylesheets for it, a width or height of `auto` stays
+  `auto`, `transform` is as written, and `:host` rules are not applied.
+- **Page interfaces** include popovers, modal dialogs, XPath, `EventSource`,
+  Web Locks, the Cookie Store, `DOMMatrix`, `URLPattern` and form-associated
+  custom elements.
 - **Layout** supports basic selectors, media queries, CSS variables, mixed
   grid tracks, box sizing and nested `calc()`, `min()`, `max()` and `clamp()`
   lengths. Controlled tabs use Taffy for grid spans, `minmax()`, flex wrapping,
@@ -153,6 +160,11 @@ stint eval https://example.com --script 'indexedDB.databases()'
 - Live sessions follow ordinary same-tab links and send forms, including
   multipart files. Downloads and opening new tabs are outside this flow.
   See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in).
+- A page that a script leaves (`location.href`, `assign`, `replace`,
+  `reload`) or that names another in a `refresh` within a second is
+  followed, up to ten times in a row and within the same time budget. As
+  with requests, it cannot lead deeper into a private network, or from
+  `https` to `http` elsewhere. `history.back()` does not load an earlier page.
 - Page WebSockets connect directly across origins with the page’s Origin header.
   Insecure downgrades and requests deeper into a private network are blocked.
   They have no cookie
@@ -202,6 +214,17 @@ stint fetch --frames --dump html https://example.com
 
 # Print the text without asking for the page's external stylesheets.
 stint fetch --no-stylesheets https://example.com
+
+# Markdown, or the page's title, metadata and JSON-LD as JSON.
+stint fetch --dump markdown https://example.com
+stint fetch --dump structured https://example.com
+
+# Wait for an element, then print only that.
+stint fetch --wait-selector '#results' --selector '#results' https://example.com
+
+# Keep cookies from one run to the next, and skip some requests.
+stint fetch --cookie-jar jar.json https://example.com
+stint fetch --cookie jar.json --block-urls '*.png' https://example.com
 ```
 
 Text output leaves out what the page's styles hide, from embedded and
@@ -212,11 +235,12 @@ and `--dump none` ask for no stylesheets. See
 `stint fetch --help` lists the rest: `--user-agent`, `--language`,
 `--header`, `--proxy`, `--timeout`, `--script-timeout`, `--max-bytes`,
 `--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
-`--frames`, `--no-cache`,
-`--obey-robots`, `--rate-limit`.
+`--frames`, `--no-cache`, `--obey-robots`, `--rate-limit`, `--wait-script`,
+`--inject-script`, `--inject-script-file` and `--fail-on-http-error`.
 
 The exit code is 0 when every page loaded, 1 when a load could not happen,
-2 for a wrong command line. A page that was cut short, or whose scripts
+a wait was in vain or nothing matched `--selector`, 2 for a wrong command
+line, and 22 for an HTTP error with `--fail-on-http-error`. A page that was cut short, or whose scripts
 were stopped, still loads and still says so. HTTP errors (400–599) keep the response body
 on stdout and report the status on stderr, or in the JSON report.
 
@@ -407,14 +431,23 @@ status, headers and body, title, page content, selectors, promises,
 clicks, keyboard typing, form logins, initialization scripts,
 object handles and storage across two tabs. Each tab has a V8 isolate.
 Tabs in a browser context share local storage. Automation worlds within a
-tab share its JavaScript realm. Commands drive the event loop. Network
-events describe the main document and are emitted after loading.
-Several setup commands for fonts, emulation, downloads and instrumentation
-are acknowledged without implementing their underlying behavior.
+tab share its JavaScript realm. The page goes on by itself between commands.
+
+These work as well: cookies and `storageState`, extra headers, the user
+agent and locale, `page.route` with `fulfill`, `abort` and `continue`, events
+for every request and its body, `console` and `pageerror` events,
+`exposeFunction`, `setContent`, `networkidle`, several CDP sessions for one
+page, and redirects made by scripts.
+
+A time zone set by the client is refused: start `stint cdp` with `TZ` set
+instead. Several setup commands for fonts, emulation, downloads and
+instrumentation are acknowledged without implementing their underlying
+behavior.
 Mouse clicks and keyboard input use DOM hit testing and event dispatch, and
 send forms as a browser would.
 Scrolling outside the viewport, complex gestures, native text editing,
-downloads, runtime bindings and full CDP coverage remain open.
+downloads, new tabs opened by a page, frames as targets of commands and
+full CDP coverage remain open.
 
 The same listener accepts standalone [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/)
 commands at `ws://127.0.0.1:9222/session`. The subset covers session
@@ -532,12 +565,13 @@ and can discard the state you just created. Treat page text as untrusted
 data and confirm consequential actions such as uploads and purchases.
 
 See the [MCP tool reference and recipes](EXAMPLES.md#8-connect-an-ai-agent-stint-mcp)
-for all 11 tools, file uploads, and compact snapshots.
+for all 23 tools, file uploads, and compact snapshots.
 
 #### MCP tool behavior
 
 `screenshot` first keeps the page running for up to two seconds, or for
-the milliseconds in its `settle` argument.
+the milliseconds in its `settle` argument. `fullPage` pictures all of it.
+`type` and `press` work a page key by key, and `console` tells what it said.
 `click` checks boxes, follows ordinary links and submits forms. After a
 navigation it returns the new URL and status. For a file input, pass
 `set_files` a selector and an array of files with a name, base64 data and
@@ -594,15 +628,21 @@ returns. Up to 16 sessions stay open, and 32 over MCP. Close one with
 `http://127.0.0.1:4444/mcp`, a JSON extraction endpoint at `POST /fetch`
 and a WebDriver subset at the server root. Selenium clients should request
 browser name `stint`. Tests cover CSS element lookup, text, script execution,
-form input, DOM clicks and form logins. HTTP requests are processed sequentially.
+form input, DOM clicks and form logins. The [versioned API](EXAMPLES.md#versioned-local-http-api)
+under `/v1` reads pages in many formats, crawls sites, keeps sessions and
+runs scripts, and describes itself at `/v1/openapi.json`. Requests are
+served side by side, those of one session in turn. As many pages load at
+once as there are two for each core, from 4 to 16. The rest wait.
 
 ```sh
 curl -H 'Content-Type: application/json' -d '{"url":"https://example.com/","format":"links"}' http://127.0.0.1:4444/fetch
 ```
 
 Both listeners bind to IPv4 loopback and reject browser Origin headers.
-Local processes can load URLs and execute page scripts. Keep ports private
-and use trusted clients. Stint has no built-in language model or autonomous
+Local processes can load URLs and execute page scripts. Start `serve` with
+`STINT_TOKEN` set, or with `--token`, which other processes can see, to
+answer only requests that carry it as `Authorization: Bearer`. Keep ports
+private and use trusted clients. Stint has no built-in language model or autonomous
 agent. An MCP client can supply that orchestration.
 
 ### Native snapshots
@@ -610,10 +650,11 @@ agent. An MCP client can supply that orchestration.
 ```sh
 stint screenshot https://example.com/ -o page.png
 stint screenshot https://example.com/ --format jpeg -o page.jpg
+stint screenshot --full-page https://example.com/ -o whole.png
 stint pdf https://example.com/ -o page.pdf
 ```
 
-Both commands keep running the page's timers for up to two seconds after
+A full-page picture is at most 16,384 pixels tall. Both commands keep running the page's timers for up to two seconds after
 load. Change that with `--settle <MS>`, after the subcommand. On macOS,
 if the page's scripts were told sizes that WebKit finds to be wrong, they
 get the real ones and a `resize` event before the picture is taken.
@@ -707,7 +748,8 @@ a script served as something other than JavaScript.
 
 - A parser script runs where it is, after its `</script>`, and holds the
   parser up until it has run. It sees what precedes it and nothing more.
-- `document.write` lands where the parser is.
+- `document.write` lands where the parser is. After the page has loaded, it
+  writes a new document in its place.
 - `defer` scripts, and `async` ones, run in document order once the
   document is parsed, before `DOMContentLoaded`.
 - A script a script inserted runs once the parser has moved on, as an

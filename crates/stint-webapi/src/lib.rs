@@ -21,6 +21,7 @@ mod canvas;
 mod collection;
 mod compression;
 pub mod cookies;
+pub mod demand;
 mod dom_exception;
 mod element_tag;
 pub mod evaluation;

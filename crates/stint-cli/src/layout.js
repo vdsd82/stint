@@ -364,26 +364,31 @@
     layout();
     const resolved=computedStyles.get(el);
     if(!resolved) return defaults;
-    const {s,vars,important}=resolved, box=byElement.get(el);
+    const {s,vars}=resolved, box=byElement.get(el);
     const camel=key=>key.replace(/-([a-z])/g,(_,ch)=>ch.toUpperCase());
-    const result=Object.assign(Object.create(null),defaults);
-    for(const [key,value] of Object.entries(s)) {
-      if(!key.startsWith('--')) result[camel(key)]=value;
-    }
+    // What the realm says, with the sizes there are here. Only the tab has
+    // the stylesheets that were fetched, so with those its styles count.
+    const known=Object.create(null);
+    if(sheets.size) for(const [key,value] of Object.entries(s)) if(!key.startsWith('--')) known[camel(key)]=value;
     if(box) {
-      result.width=box.w+'px';
-      result.height=box.h+'px';
-      result.fontSize=box.size+'px';
-      if(!s.color && box.color!=='black') result.color=box.color;
+      known.width=box.w+'px';
+      known.height=box.h+'px';
+      known.fontSize=box.size+'px';
+      if(sheets.size && !s.color && box.color!=='black') known.color=box.color;
     }
-    result.getPropertyValue=name=>{
+    known.getPropertyValue=name=>{
       const key=String(name);
-      if(key.startsWith('--')) return vars[key]??'';
-      const value=result[camel(key.toLowerCase())];
-      return typeof value==='string'?value:'';
+      if(key.startsWith('--') && sheets.size) return vars[key]??'';
+      return known[camel(key.toLowerCase())]??defaults.getPropertyValue(key);
     };
-    result.getPropertyPriority=name=>Object.hasOwn(important,name)?'important':'';
-    return result;
+    return new Proxy(defaults,{get(target,key){
+      if(typeof key==='string') {
+        const value=known[key]??known[camel(key)];
+        if(value!==undefined) return value;
+      }
+      const value=target[key];
+      return typeof value==='function'?value.bind(target):value;
+    }});
   });
   define(Element.prototype,'getBoundingClientRect',function(){return rect(this)});
   define(Element.prototype,'getClientRects',function(){return [rect(this)]});

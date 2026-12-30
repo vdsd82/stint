@@ -142,6 +142,48 @@ stint fetch --settle 1000 http://127.0.0.1:3000/
 The output now ends with `Fresh stock`. If a page looks incomplete, try
 `--settle` first.
 
+When you know what you are waiting for, say so, and the load ends as soon
+as it is there:
+
+```sh
+stint fetch --wait-selector '#results li' https://example.com/
+stint fetch --wait-script 'window.ready === true' https://example.com/
+```
+
+If it never comes, Stint prints the page as it is and exits with 1.
+
+### Markdown, data, or one part of the page
+
+```sh
+stint fetch --dump markdown http://127.0.0.1:3000/
+stint fetch --dump links http://127.0.0.1:3000/
+stint fetch --selector h1 http://127.0.0.1:3000/
+```
+
+`--dump` also takes `tables`, and `structured` for the title, metadata,
+Open Graph, JSON-LD and microdata as JSON.
+
+### Keep cookies between runs
+
+```sh
+stint fetch --cookie-jar jar.json https://example.com/
+stint fetch --cookie jar.json https://example.com/account
+```
+
+`--cookie` also reads the `cookies.txt` of curl and wget, and the JSON that
+Puppeteer and Playwright write. The jar can hold logins: only you can read
+the file Stint makes, and it should not be shared or committed.
+
+### Skip requests, and run a script first
+
+```sh
+stint fetch --block-urls '*://*.example.net/*' --block-urls '*.png' https://example.com/
+stint fetch --inject-script 'window.testing = true' https://example.com/
+```
+
+A blocked address is not asked for by the page or its scripts. A redirect
+to one, and a WebSocket, are not stopped.
+
 ### Frames
 
 An `iframe` stays empty unless you ask for what it shows:
@@ -323,8 +365,9 @@ script and 16 MiB for a document.
 | Exit code | Meaning |
 |---|---|
 | 0 | Every page loaded, including pages that answered 404 or 500 |
-| 1 | A page could not be loaded |
+| 1 | A page could not be loaded, a wait was in vain, or nothing matched `--selector` |
 | 2 | The command line is wrong |
+| 22 | A page answered 400 or more, with `--fail-on-http-error` |
 
 An HTTP error still prints the body, and is named on stderr. In a script,
 check `status` in the JSON too:
@@ -644,10 +687,12 @@ The trace shows paths as they were, identifiers included.
 stint screenshot http://127.0.0.1:3000/ -o shop.png
 stint screenshot http://127.0.0.1:3000/ --format jpeg -o shop.jpg
 stint screenshot --settle 6000 http://127.0.0.1:3000/ -o slow.png
+stint screenshot --full-page http://127.0.0.1:3000/ -o whole.png
 stint pdf http://127.0.0.1:3000/ -o shop.pdf
 ```
 
-Images are 1280 × 720, the first screen. The PDF has one page. Existing
+Images are 1280 × 720, the first screen, or the whole page with
+`--full-page`. The PDF has one page. Existing
 files are not overwritten: `File exists` means you need another name.
 
 Both keep running the page for up to two seconds after it loads, so late
@@ -699,12 +744,24 @@ Here is the sequence the agent can use.
 | `fetch` | `url`, `format`, `selector` | Opens a page and extracts from it |
 | `read` | `format`, `selector` | Extracts from the open page |
 | `snapshot` | `selector`, `interactive`, `limit`, `diff` | Returns a compact outline or changed controls |
-| `wait_for` | `selector`, `text`, `absent`, `timeout` | Waits for a DOM condition |
+| `wait_for` | `selector`, `text`, `absent`, `script`, `timeout` | Waits for a DOM condition, or until a script says something true |
+| `wait` | `time` | Keeps the page running for some milliseconds |
+| `reload` | | Opens the page again |
 | `click` | `selector` | Clicks the first match. If that sends a form, opens the page it leads to |
 | `fill` | `selector`, `value` | Sets a field |
+| `type` | `selector`, `text` | Types key by key, for fields that listen to keys |
+| `press` | `key`, `selector` | Presses a key such as `Enter`, `Escape` or `ArrowDown` |
+| `select` | `selector`, `value` or `label` | Chooses an option of a `select` |
+| `check` | `selector`, `checked` | Checks or unchecks a box |
+| `hover` | `selector` | Moves the pointer over an element |
+| `scroll` | `selector` or `y` | Scrolls to an element, a height or the end of the page |
 | `set_files` | `selector`, `files` | Selects inline files by name and base64 data. Pass an empty array to clear them |
 | `evaluate` | `script` | Runs JavaScript and returns its result |
-| `screenshot` | `settle` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
+| `console` | | What the page said since this was last asked, errors included |
+| `get_cookies` | | The session's cookies. They are the login |
+| `set_cookies` | `cookies` | Takes cookies as `get_cookies` lists them |
+| `clear_cookies` | | Forgets them |
+| `screenshot` | `settle`, `fullPage` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
 | `api` | `url`, `language` | Describes the page's endpoints, or writes a client |
 
 `format` takes the same values as `stint query`. For `api`, `language` is
@@ -781,7 +838,17 @@ Start it in one terminal. It listens on this machine only.
 stint serve --port 4444
 ```
 
-Use `127.0.0.1` in the examples below. `localhost` answers 403.
+`localhost` works in place of `127.0.0.1`. To answer only those who know a
+secret, set it before you start the server, and send it with every request:
+
+```sh
+export STINT_TOKEN=$(openssl rand -hex 16)
+stint serve --port 4444
+```
+
+```sh
+curl -H "Authorization: Bearer $STINT_TOKEN" http://127.0.0.1:4444/v1/health
+```
 
 ### Extract with curl
 
@@ -800,8 +867,8 @@ JSON, so parse it once more.
 ### Versioned local HTTP API
 
 Start `stint serve --port 4444` and the local tea shop from section 1.
-Use the loopback address exactly as shown. Keep the service private to your
-machine. It has no user authentication or tenant isolation. Requests with
+Keep the service private to your machine. Beside the one token, it has no
+user authentication or tenant isolation. Requests with
 a browser Origin header are rejected. The existing `/fetch`, WebDriver
 and MCP endpoints continue to work.
 
@@ -818,30 +885,89 @@ curl -s "$base/scrape" --json '{
 `status` is the HTTP status of the loaded document. `url` is its loaded
 address. `data` contains one value per requested format and, if requested,
 a `fields` object or array. JSON results are already decoded. A successful
-API call can still describe a page with a 404 status. Invalid requests
-return an error object. The server handles one request at a time.
+API call can still describe a page with a 404 status. What fails answers
+`{"error":"…","code":"…"}`, where `code` is `load_failed`, `wait_timeout`,
+`action_failed`, `script_failed`, `unknown_session`, `too_large`, `too_many`
+or another that names the reason. Requests are served side by side, those
+of one session in turn.
 
 | Method and path under `/v1` | Result |
 |---|---|
 | GET `/health` | Stint version, formats and batch limit |
+| GET `/openapi.json` | This API as an OpenAPI document, for client generators |
 | POST `/scrape` | Multiple formats from one rendered page. Defaults to Markdown when fields and formats are absent |
 | POST `/extract` | Named CSS fields, optionally repeated for each row |
 | POST `/batch/scrape` | Ordered results for 1–20 explicit URLs, one isolated tab per item |
 | POST `/parse` | Static extraction from an HTML string, without executing its scripts |
 | POST `/content`, `/markdown`, `/links` | Rendered HTML, Markdown or links |
-| POST `/map` | Unique same-origin HTTP(S) links on this page, with fragments removed. No recursive requests |
-| POST `/screenshot`, `/pdf` | Base64 PNG or PDF in the JSON response |
+| POST `/map` | Unique same-origin HTTP(S) links on this page, with fragments removed. `sitemap` (`include` or `only`) adds the site's sitemaps, and `search` keeps the addresses that hold a text |
+| POST `/evaluate` | What a `script` comes to in the page |
+| POST `/screenshot`, `/pdf` | Base64 PNG or PDF in the JSON response, or the file itself when `Accept` is `image/png`, `image/jpeg` or `application/pdf` |
+| POST `/crawl` | Start reading a site, page after page |
+| GET `/crawl`, `/crawl/{id}` | The crawls, or one with its results from `?offset=` up to `?limit=` |
+| DELETE `/crawl/{id}` | Stop one |
 | POST `/sessions` | A new tab and session ID |
+| GET `/sessions`, `/sessions/{id}` | The open sessions, or where one is |
+| GET, PUT, DELETE `/sessions/{id}/cookies` | A session's cookies, as Playwright writes them |
 | DELETE `/sessions/{id}` | Close a tab and release its state |
 
 Use `formats` on the general routes. Shortcuts such as `/content` already
 choose a format. The available keys are `text`, `html`, `markdown`, `links`,
 `metadata`, `tables`, `snapshot`, `images`, `headings`, `article`, `jsonld`,
-`products`, `map`, `png`, `jpeg` and `pdf`. Article extraction prefers
+`products`, `map`, `console`, `cookies`, `png`, `jpeg` and `pdf`. Article extraction prefers
 `article`, then `main`, then the body, removing common navigation and hidden
 elements. Products come from explicit JSON-LD Product records, including
 arrays and graphs. Invalid JSON-LD blocks are skipped. These are deterministic
 rules and cannot infer missing product details.
+
+#### How a page is asked for
+
+The routes that load a page take these too:
+
+| Key | Does |
+|---|---|
+| `headers`, `cookies`, `userAgent` | Go with the requests. A cookie without a domain is for the page's address |
+| `timeout` | Milliseconds the load may take, up to 120,000 |
+| `block` | Addresses not to ask for, `*` standing for anything |
+| `scripts` | `false` leaves the page's scripts out |
+| `initScript` | Runs before the page's own scripts |
+| `waitFor` | `{"selector":"…"}` or `{"script":"…"}`, with a `timeout` of its own |
+| `script` | Runs last. Its result is in `data` as `result` |
+| `bestAttempt` | Answers what there is when a wait or an action fails, with a `warning` |
+| `fullPage` | Pictures the whole page |
+
+```sh
+curl -s "$base/scrape" --json '{
+  "url":"http://127.0.0.1:3000/",
+  "headers":{"Accept-Language":"de"},
+  "block":["*.png"],
+  "waitFor":{"selector":"#late","timeout":3000},
+  "script":"document.title",
+  "formats":["text","console"]
+}'
+curl -s "$base/evaluate" --json '{"url":"http://127.0.0.1:3000/","script":"document.links.length"}'
+curl -s "$base/screenshot" -H 'Accept: image/png' --json '{"url":"http://127.0.0.1:3000/","fullPage":true}' -o shop.png
+```
+
+#### Crawl a site
+
+```sh
+crawl=$(curl -s "$base/crawl" --json '{
+  "url":"http://127.0.0.1:3000/",
+  "limit":20, "maxDepth":2, "exclude":["/cart*"], "delay":200,
+  "scrape":{"formats":["markdown","metadata"]}
+}' | jq -r .id)
+curl -s "$base/crawl/$crawl?offset=0&limit=20"
+curl -X DELETE "$base/crawl/$crawl"
+```
+
+A crawl stays on the site, follows its links and reads its sitemaps, and
+obeys `robots.txt` unless `obeyRobots` is `false`. `include` and `exclude`
+take patterns, those with a leading `/` for the path. `subdomains` widens
+it, `concurrency` (1–8, 2 unless given) says how many pages are read at
+once, and `scrape` holds what to read of each as `/scrape` has it. Results
+stay in memory: up to 8 crawls of 64 MiB each, an hour after they end.
+Ask again for more. Nothing calls you back.
 
 #### Rows and supplied HTML
 
@@ -908,10 +1034,10 @@ A session without a URL reuses its current page. Actions use the MCP
 arguments from section 8. They can submit forms. An error does not undo
 earlier actions. Close sessions explicitly. Up to 16 can remain open
 until the server exits. Keep IDs private. This service is intended for
-trusted local clients, with no remote access, proxy or hosted job queue.
+trusted local clients, with no remote access.
 
 Each viewport dimension accepts 1–4096 pixels. The settle budget is 0–5000 ms.
-Requests allow 64 fields, 10 actions and a 2 MiB JSON body. Keep output
+Requests allow 64 fields, 50 actions and a 2 MiB JSON body. Keep output
 below 16 MiB, including Base64 overhead. This size check happens after
 extraction and does not bound peak memory.
 
@@ -972,6 +1098,28 @@ await browser.close();
 ```
 
 It prints `[ 'Assam', 'Sencha' ]` and `1 found`.
+
+Requests can be watched, changed and answered, and a login kept:
+
+```js
+// more.mjs
+import {chromium} from 'playwright-core';
+
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
+const context = await browser.newContext({locale: 'de-DE'});
+await context.setExtraHTTPHeaders({'X-Shop': 'demo'});
+const page = await context.newPage();
+page.on('console', message => console.log('page:', message.text()));
+page.on('request', request => console.log(request.method(), request.url()));
+await page.route('**/*.png', route => route.abort());
+await page.goto('http://127.0.0.1:3000/', {waitUntil: 'networkidle'});
+await context.storageState({path: 'login.json'});
+await browser.close();
+```
+
+Known limits: `timezoneId` is refused (start Stint with `TZ=Europe/Berlin`
+instead), and a route handler that sends the same page other commands while
+its load is held waits for that load.
 
 ### Puppeteer
 
@@ -1240,11 +1388,10 @@ It prints `Account` and `Sign in`.
 
 ### What does not work yet
 
-- Logins that require a script to change `location` or open another tab.
-  Navigate to the address yourself.
+- Logins that open another tab. Navigate to the address yourself.
+- Forms that a page sends by script as it loads, under `stint fetch`. Use a
+  live session.
 - Opening a native file picker. Use the MCP `set_files` tool with inline base64 data.
-- Playwright's `addCookies`, `cookies`, `storageState` and
-  `setExtraHTTPHeaders`.
 - One-time codes, passkeys and robot checks. Do those in your browser.
 
 ### Keep it safe
@@ -1301,7 +1448,8 @@ cargo run --release -p stint-core --example read
   check page that has no text. Stint does not try to get past those.
 - WebSockets support same-origin and cross-origin connections. Use `--settle` to wait for messages
   and timer callbacks after the initial load.
-- `serve` and `cdp` have no password. Keep their ports on this machine.
+- `cdp` has no password, and `serve` has one only if you give it a token.
+  Keep their ports on this machine.
 - Load and automate only sites you are allowed to.
 
 The [README](README.md) has the details and limits of each part.

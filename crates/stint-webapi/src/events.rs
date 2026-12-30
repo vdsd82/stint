@@ -17,22 +17,33 @@ use crate::interop::{self, Args, PropArgs, Rv, Thrown, run, run_setter, world, w
 use crate::world::{EventData, Interface, Level, Listen, Listener, Target};
 
 /// The events every target has an `on*` property for.
-pub const HANDLED: [&str; 83] = [
+pub const HANDLED: [&str; 116] = [
     "abort",
+    "afterprint",
+    "animationcancel",
     "animationend",
     "animationiteration",
     "animationstart",
     "auxclick",
     "beforeinput",
+    "beforematch",
+    "beforeprint",
+    "beforetoggle",
     "beforeunload",
     "blur",
     "cancel",
     "canplay",
+    "canplaythrough",
     "change",
     "click",
     "close",
+    "command",
+    "contentvisibilityautostatechange",
+    "contextlost",
     "contextmenu",
+    "contextrestored",
     "copy",
+    "cuechange",
     "cut",
     "dblclick",
     "drag",
@@ -42,21 +53,28 @@ pub const HANDLED: [&str; 83] = [
     "dragover",
     "dragstart",
     "drop",
+    "durationchange",
+    "emptied",
     "ended",
     "error",
     "focus",
     "focusin",
     "focusout",
+    "formdata",
     "fullscreenchange",
+    "gotpointercapture",
     "hashchange",
     "input",
     "invalid",
     "keydown",
     "keypress",
     "keyup",
+    "languagechange",
     "load",
     "loadeddata",
     "loadedmetadata",
+    "loadstart",
+    "lostpointercapture",
     "message",
     "messageerror",
     "mousedown",
@@ -69,7 +87,9 @@ pub const HANDLED: [&str; 83] = [
     "offline",
     "online",
     "pagehide",
+    "pagereveal",
     "pageshow",
+    "pageswap",
     "paste",
     "pause",
     "play",
@@ -81,25 +101,38 @@ pub const HANDLED: [&str; 83] = [
     "pointermove",
     "pointerout",
     "pointerover",
+    "pointerrawupdate",
     "pointerup",
     "popstate",
+    "progress",
+    "ratechange",
     "rejectionhandled",
     "reset",
     "resize",
     "scroll",
+    "scrollend",
     "search",
+    "securitypolicyviolation",
+    "seeked",
+    "seeking",
     "select",
     "selectionchange",
+    "selectstart",
     "slotchange",
+    "stalled",
     "storage",
     "submit",
+    "suspend",
     "timeupdate",
     "toggle",
+    "transitioncancel",
     "transitionend",
+    "transitionrun",
     "transitionstart",
     "unhandledrejection",
     "unload",
     "volumechange",
+    "waiting",
     "wheel",
 ];
 
@@ -544,7 +577,7 @@ pub(crate) fn use_attribute_handlers(scope: &mut PinScope<'_, '_>, path: &[Targe
         let Some(source) = source else {
             continue;
         };
-        if let Some(function) = compile_handler(scope, &source)
+        if let Some(function) = compile_handler(scope, key, &source)
             && world(scope).with_document(|document| document.contains(key))
         {
             let original = interop::widen(scope, &function);
@@ -562,7 +595,29 @@ pub(crate) fn use_attribute_handlers(scope: &mut PinScope<'_, '_>, path: &[Targe
     }
 }
 
-/// An inline handler's body, wrapped as a function of `event`.
-fn compile_handler(scope: &mut PinScope<'_, '_>, source: &str) -> Option<Global<v8::Function>> {
-    compile_function(scope, source, "event")
+/// An inline handler's body, as a function of `event`. Beside the globals
+/// it sees what its element, that one's form and the document have.
+fn compile_handler(
+    scope: &mut PinScope<'_, '_>,
+    key: NodeKey,
+    source: &str,
+) -> Option<Global<v8::Function>> {
+    let sees = interop::wrap_node(scope, key)
+        .and_then(|element| crate::hooks::call(scope, "scope", &[element.cast()]));
+    let Some(sees) = sees else {
+        return compile_function(scope, source, "event");
+    };
+    // V8 takes no proxy as the scope of a function, and `with` does.
+    let outer = compile_function(
+        scope,
+        &format!("with (scope) return (function (event) {{\n{source}\n}})"),
+        "scope",
+    )?;
+    v8::tc_scope!(let tc, scope);
+    let undefined = interop::undefined(tc);
+    let function = interop::local(tc, &outer)
+        .call(tc, undefined, &[sees])?
+        .try_cast()
+        .ok()?;
+    Some(Global::new(tc, function))
 }

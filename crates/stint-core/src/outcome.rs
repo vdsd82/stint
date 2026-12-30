@@ -63,6 +63,9 @@ pub struct LoadOutcome {
     /// The addresses of the frames the page showed, in the order they were
     /// attached, when it showed any.
     pub frames: Vec<String>,
+    /// Why what [`Options::wait_for`](crate::Options::wait_for) says never
+    /// became true.
+    pub unmet: Option<String>,
     pub(crate) styles: Styles,
 }
 
@@ -85,6 +88,7 @@ impl LoadOutcome {
             timers: 0,
             pending_timers: 0,
             frames: Vec::new(),
+            unmet: None,
             styles: Styles::default(),
         }
     }

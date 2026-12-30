@@ -275,9 +275,33 @@ fn template_content<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv
 fn define_element<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
     interop::run(scope, &mut rv, |scope| {
         let name = args.get(0).to_rust_string_lossy(scope);
-        interop::world_mut(scope).with_document_mut(|document| document.define_element(name));
+        // No attribute's name has a space in it.
+        let observed = args.get(1).to_rust_string_lossy(scope);
+        let observed = observed.split(' ').map(str::to_owned).collect();
+        interop::world_mut(scope)
+            .with_document_mut(|document| document.define_element(name, observed));
         Ok(interop::undefined(scope))
     });
+}
+
+/// Say that an element has the focus, is a popover that is open or a dialog
+/// that is modal, or no longer is, which selectors ask about.
+fn mark<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, _rv: Rv<'s>) {
+    let node = args
+        .get(0)
+        .to_object(scope)
+        .filter(|_| args.get(0).is_object())
+        .and_then(|object| interop::node_of(scope, object));
+    let mark = match args.get(1).to_rust_string_lossy(scope).as_str() {
+        "focus" => stint_dom::Mark::Focus,
+        "popover" => stint_dom::Mark::Popover,
+        "modal" => stint_dom::Mark::Modal,
+        _ => return,
+    };
+    let on = args.get(2).boolean_value(scope);
+    if let Some(node) = node {
+        interop::world_mut(scope).with_document_mut(|document| document.mark(node, mark, on));
+    }
 }
 
 /// Note the host of a shadow root, for the events that cross it.
@@ -445,6 +469,16 @@ fn history_url<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>)
     });
 }
 
+/// Ask for the page to be left for another, or for itself again. Whoever
+/// loads the page does so, once the script is done.
+fn leave<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
+    interop::run(scope, &mut rv, |scope| {
+        let url = interop::string_arg(scope, &args, 0)?;
+        interop::world_mut(scope).leave_for(&url);
+        Ok(interop::undefined(scope))
+    });
+}
+
 pub(crate) fn bundled<'s>(
     scope: &mut PinScope<'s, '_>,
     js: &str,
@@ -487,6 +521,13 @@ fn load_extra<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) 
             "subtle" => script!("subtle"),
             "markup" => script!("markup"),
             "controls" => script!("controls"),
+            "ranges" => script!("ranges"),
+            "timing" => script!("timing"),
+            "geometry" => script!("geometry"),
+            "xpath" => script!("xpath"),
+            "extras" => script!("extras"),
+            "lists" => script!("lists"),
+            "rules" => script!("rules"),
             _ => return Err(interop::illegal(scope)),
         })
     });
@@ -640,6 +681,8 @@ fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
 
 pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
     let storage = v8::Function::new(scope, crate::storage::access).unwrap();
+    // What the scripts below share, each adding its own.
+    let mut shared = interop::undefined(scope);
     if !worker {
         // Keep the document wrapper, including its expandos, for the whole
         // realm, and the observers, which all watch a document.
@@ -653,10 +696,16 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
         );
         let observers = v8::Local::<v8::Function>::try_from(observers).unwrap();
         let defined = v8::Function::new(scope, define_element).unwrap();
-        let hooks = observers
-            .call(scope, interop::undefined(scope), &[defined.cast()])
+        let noted = v8::Function::new(scope, crate::hooks::attributes).unwrap();
+        let hooks: v8::Local<'_, v8::Value> = observers
+            .call(
+                scope,
+                interop::undefined(scope),
+                &[defined.cast(), noted.cast()],
+            )
             .expect("install observers");
         crate::hooks::keep(scope, hooks);
+        shared = hooks;
     }
     let factory = bundled(
         scope,
@@ -678,6 +727,7 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
                 platform.cast(),
                 retarget.cast(),
                 content.cast(),
+                shared,
             ],
         )
         .expect("install web APIs");
@@ -699,10 +749,11 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
         let init = v8::Local::<v8::Function>::try_from(init).unwrap();
         let parse = v8::Function::new(scope, parse_document).unwrap();
         let update = v8::Function::new(scope, history_url).unwrap();
+        let leave = v8::Function::new(scope, leave).unwrap();
         init.call(
             scope,
             interop::undefined(scope),
-            &[parse.cast(), update.cast()],
+            &[parse.cast(), update.cast(), made, leave.cast()],
         )
         .expect("install document APIs");
     }
@@ -721,12 +772,14 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
     } else {
         interop::undefined(scope)
     };
-    init.call(
-        scope,
-        interop::undefined(scope),
-        &[binary.cast(), database.cast(), load.cast(), caches],
-    )
-    .expect("install capabilities");
+    let hooks = init
+        .call(
+            scope,
+            interop::undefined(scope),
+            &[binary.cast(), database.cast(), load.cast(), caches, made],
+        )
+        .expect("install capabilities");
+    crate::hooks::keep(scope, hooks);
     if !worker {
         let init = bundled(
             scope,
@@ -734,6 +787,8 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
             include_bytes!(concat!(env!("OUT_DIR"), "/members.js.bin")),
         );
         let attached = v8::Function::new(scope, attached).unwrap();
+        let natives = v8::Function::new(scope, crate::members::natives).unwrap();
+        let marked = v8::Function::new(scope, mark).unwrap();
         // A build with checks compares the names with those `controls.js` has.
         let native = if cfg!(debug_assertions) {
             let names: Vec<_> = crate::members::names()
@@ -748,7 +803,14 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
             .call(
                 scope,
                 interop::undefined(scope),
-                &[load.cast(), attached.cast(), native],
+                &[
+                    load.cast(),
+                    attached.cast(),
+                    native,
+                    made,
+                    natives.cast(),
+                    marked.cast(),
+                ],
             )
             .expect("install members");
         crate::hooks::keep(scope, hooks);
@@ -782,6 +844,9 @@ impl crate::Realm {
             let name = interop::string(scope, "__stintLayout");
             let layout = v8::Function::new(scope, layout_boxes).unwrap();
             global.set(scope, name, layout.cast());
+            let name = interop::string(scope, "__stintMark");
+            let mark = v8::Function::new(scope, mark).unwrap();
+            global.set(scope, name, mark.cast());
         });
     }
 

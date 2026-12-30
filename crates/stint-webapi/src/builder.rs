@@ -8,7 +8,7 @@
 //! are its own properties, as a browser's are.
 
 use v8::{
-    AccessorConfiguration, FunctionTemplate, Local, Object, ObjectTemplate, PinScope,
+    AccessorConfiguration, FunctionTemplate, Global, Local, Object, ObjectTemplate, PinScope,
     PropertyAttribute, ReturnValue, Value,
 };
 
@@ -19,6 +19,16 @@ use crate::world::Interface;
 /// parents before children.
 pub struct Templates<'s> {
     templates: Vec<Local<'s, FunctionTemplate>>,
+    kept: std::cell::RefCell<Vec<Kept>>,
+}
+
+/// A member whose name on the prototype another has, which calls it: a
+/// method, or what reads an attribute and what writes it.
+#[derive(Clone)]
+pub struct Kept {
+    pub name: &'static str,
+    pub get: Global<FunctionTemplate>,
+    pub set: Option<Global<FunctionTemplate>>,
 }
 
 impl<'s> Templates<'s> {
@@ -34,11 +44,20 @@ impl<'s> Templates<'s> {
         }
         Self {
             templates: templates.into_iter().map(Option::unwrap).collect(),
+            kept: Default::default(),
         }
     }
 
     pub fn get(&self, interface: Interface) -> Local<'s, FunctionTemplate> {
         self.templates[interface.index()]
+    }
+
+    pub(crate) fn keep(&self, kept: Kept) {
+        self.kept.borrow_mut().push(kept);
+    }
+
+    pub(crate) fn kept(&self) -> Vec<Kept> {
+        self.kept.borrow().clone()
     }
 
     /// Where the methods go.
@@ -169,11 +188,11 @@ pub fn method<'s, F>(
     F: Copy + for<'a, 'b> Fn(&mut PinScope<'a, 'b>, Args<'a>, Rv<'a>),
 {
     let function = v8::FunctionTemplate::new(scope, interop::called(callback));
-    // As in a browser, an interface's members are not enumerable.
+    // As in a browser, an interface's members are enumerable.
     prototype.set_with_attr(
         interop::name(scope, name),
         function.cast(),
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
 }
 
@@ -195,7 +214,7 @@ pub fn method_taking<'s, F>(
     prototype.set_with_attr(
         interop::name(scope, name),
         function.cast(),
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
 }
 
@@ -229,7 +248,7 @@ pub fn accessor<'s, G, S>(
         interop::name(scope, name),
         AccessorConfiguration::new(interop::read(getter))
             .setter(interop::written(setter))
-            .property_attribute(PropertyAttribute::DONT_ENUM),
+            .property_attribute(PropertyAttribute::NONE),
     );
 }
 
@@ -252,7 +271,7 @@ pub fn readonly<'s, G>(
     instance.set_accessor_with_configuration(
         interop::name(scope, name),
         AccessorConfiguration::new(interop::read(getter))
-            .property_attribute(PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM),
+            .property_attribute(PropertyAttribute::READ_ONLY),
     );
 }
 
@@ -272,6 +291,6 @@ pub fn object_method<'s, F>(
         scope,
         interop::name(scope, name),
         function.cast(),
-        PropertyAttribute::DONT_ENUM,
+        PropertyAttribute::NONE,
     );
 }

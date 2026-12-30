@@ -70,7 +70,14 @@ pub fn get_dataset(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<Platform, T
 
 pub fn get_inner_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
     // Each block is a line, with none left over at the end.
-    let text = cx.read(|_, document| stint_dom::to_text(document, Some(this)));
+    let text = cx.read(|_, document| {
+        // What is not drawn has no lines, and is read as it was written.
+        if stint_dom::Styles::default().state(document, this).0 {
+            stint_dom::to_text(document, Some(this))
+        } else {
+            document.text_content(this)
+        }
+    });
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
@@ -270,10 +277,18 @@ fn write_boolean(
 ) -> Result<(), Thrown> {
     match of {
         Reflected::Bool(attribute) => {
-            if value {
-                cx.change(|document| document.set_attribute_html(this, attribute, ""));
+            let write = |document: &mut Document| {
+                if value {
+                    document.set_attribute_html(this, attribute, "");
+                } else {
+                    document.remove_attribute(this, attribute);
+                }
+            };
+            // Whether a field is ticked or chosen is a state, not markup.
+            if matches!(attribute, "checked" | "selected") {
+                cx.change(|document| document.quietly(write));
             } else {
-                cx.change(|document| document.remove_attribute(this, attribute));
+                cx.change(write);
             }
         }
         Reflected::Toggle {
@@ -345,6 +360,11 @@ reflected! {
     get_dir, set_dir: String = text / write_text (Reflected::Text("dir"));
     get_access_key, set_access_key: String = text / write_text (Reflected::Text("accesskey"));
     get_hidden, set_hidden: bool = boolean / write_boolean (Reflected::Bool("hidden"));
+    get_autofocus, set_autofocus: bool = boolean / write_boolean (Reflected::Bool("autofocus"));
+    get_autocapitalize, set_autocapitalize: String = text / write_text (Reflected::Text("autocapitalize"));
+    get_autocomplete, set_autocomplete: String = text / write_text (Reflected::Text("autocomplete"));
+    get_enter_key_hint, set_enter_key_hint: String = text / write_text (Reflected::Text("enterkeyhint"));
+    get_nonce, set_nonce: String = text / write_text (Reflected::Text("nonce"));
     get_inert, set_inert: bool = boolean / write_boolean (Reflected::Bool("inert"));
     get_translate, set_translate: bool = toggle_read / write_boolean (
         Reflected::Toggle { attribute: "translate", yes: "yes", no: "no", default: true }
@@ -525,18 +545,32 @@ pub fn get_value(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Throw
 }
 
 pub fn set_value(cx: &mut Cx<'_, '_, '_>, this: NodeKey, value: String) -> Result<(), Thrown> {
-    if !cx.read(|_, document| document.is_html_element(this, "select")) {
+    let is = |document: &Document, tag: &str| document.is_html_element(this, tag);
+    let (select, field) = cx.read(|_, document| {
+        let field = is(document, "input") || is(document, "textarea");
+        (is(document, "select"), field)
+    });
+    // What a field holds is a state, not markup.
+    if field {
+        cx.change(|document| {
+            document.quietly(|document| document.set_attribute_html(this, "value", &value));
+        });
+        return Ok(());
+    }
+    if !select {
         return write_text(cx, this, Reflected::Text("value"), value);
     }
     cx.change(|document| {
-        unmark(document, this);
-        let options = document.elements_by_tag_name(this, "option");
-        let found = options
-            .into_iter()
-            .find(|option| option_value(document, *option) == value);
-        if let Some(option) = found {
-            document.set_attribute_html(option, "selected", "");
-        }
+        document.quietly(|document| {
+            unmark(document, this);
+            let options = document.elements_by_tag_name(this, "option");
+            let found = options
+                .into_iter()
+                .find(|option| option_value(document, *option) == value);
+            if let Some(option) = found {
+                document.set_attribute_html(option, "selected", "");
+            }
+        });
     });
     Ok(())
 }
@@ -556,7 +590,7 @@ pub fn set_selected(cx: &mut Cx<'_, '_, '_>, this: NodeKey, value: bool) -> Resu
             if let Some(select) = select_of(document, this)
                 && !document.has_attribute(select, "multiple")
             {
-                unmark(document, select);
+                document.quietly(|document| unmark(document, select));
             }
         });
     }
@@ -605,19 +639,28 @@ macro_rules! handlers {
 
 handlers! {
     get_onabort, set_onabort, "abort";
+    get_onanimationcancel, set_onanimationcancel, "animationcancel";
     get_onanimationend, set_onanimationend, "animationend";
     get_onanimationiteration, set_onanimationiteration, "animationiteration";
     get_onanimationstart, set_onanimationstart, "animationstart";
     get_onauxclick, set_onauxclick, "auxclick";
     get_onbeforeinput, set_onbeforeinput, "beforeinput";
+    get_onbeforematch, set_onbeforematch, "beforematch";
+    get_onbeforetoggle, set_onbeforetoggle, "beforetoggle";
     get_onblur, set_onblur, "blur";
     get_oncancel, set_oncancel, "cancel";
     get_oncanplay, set_oncanplay, "canplay";
+    get_oncanplaythrough, set_oncanplaythrough, "canplaythrough";
     get_onchange, set_onchange, "change";
     get_onclick, set_onclick, "click";
     get_onclose, set_onclose, "close";
+    get_oncommand, set_oncommand, "command";
+    get_oncontentvisibilityautostatechange, set_oncontentvisibilityautostatechange, "contentvisibilityautostatechange";
+    get_oncontextlost, set_oncontextlost, "contextlost";
     get_oncontextmenu, set_oncontextmenu, "contextmenu";
+    get_oncontextrestored, set_oncontextrestored, "contextrestored";
     get_oncopy, set_oncopy, "copy";
+    get_oncuechange, set_oncuechange, "cuechange";
     get_oncut, set_oncut, "cut";
     get_ondblclick, set_ondblclick, "dblclick";
     get_ondrag, set_ondrag, "drag";
@@ -627,12 +670,16 @@ handlers! {
     get_ondragover, set_ondragover, "dragover";
     get_ondragstart, set_ondragstart, "dragstart";
     get_ondrop, set_ondrop, "drop";
+    get_ondurationchange, set_ondurationchange, "durationchange";
+    get_onemptied, set_onemptied, "emptied";
     get_onended, set_onended, "ended";
     get_onerror, set_onerror, "error";
     get_onfocus, set_onfocus, "focus";
     get_onfocusin, set_onfocusin, "focusin";
     get_onfocusout, set_onfocusout, "focusout";
+    get_onformdata, set_onformdata, "formdata";
     get_onfullscreenchange, set_onfullscreenchange, "fullscreenchange";
+    get_ongotpointercapture, set_ongotpointercapture, "gotpointercapture";
     get_oninput, set_oninput, "input";
     get_oninvalid, set_oninvalid, "invalid";
     get_onkeydown, set_onkeydown, "keydown";
@@ -641,6 +688,8 @@ handlers! {
     get_onload, set_onload, "load";
     get_onloadeddata, set_onloadeddata, "loadeddata";
     get_onloadedmetadata, set_onloadedmetadata, "loadedmetadata";
+    get_onloadstart, set_onloadstart, "loadstart";
+    get_onlostpointercapture, set_onlostpointercapture, "lostpointercapture";
     get_onmousedown, set_onmousedown, "mousedown";
     get_onmouseenter, set_onmouseenter, "mouseenter";
     get_onmouseleave, set_onmouseleave, "mouseleave";
@@ -659,18 +708,31 @@ handlers! {
     get_onpointermove, set_onpointermove, "pointermove";
     get_onpointerout, set_onpointerout, "pointerout";
     get_onpointerover, set_onpointerover, "pointerover";
+    get_onpointerrawupdate, set_onpointerrawupdate, "pointerrawupdate";
     get_onpointerup, set_onpointerup, "pointerup";
+    get_onprogress, set_onprogress, "progress";
+    get_onratechange, set_onratechange, "ratechange";
     get_onreset, set_onreset, "reset";
     get_onresize, set_onresize, "resize";
     get_onscroll, set_onscroll, "scroll";
+    get_onscrollend, set_onscrollend, "scrollend";
+    get_onsecuritypolicyviolation, set_onsecuritypolicyviolation, "securitypolicyviolation";
+    get_onseeked, set_onseeked, "seeked";
+    get_onseeking, set_onseeking, "seeking";
     get_onselect, set_onselect, "select";
     get_onselectionchange, set_onselectionchange, "selectionchange";
+    get_onselectstart, set_onselectstart, "selectstart";
     get_onslotchange, set_onslotchange, "slotchange";
+    get_onstalled, set_onstalled, "stalled";
     get_onsubmit, set_onsubmit, "submit";
+    get_onsuspend, set_onsuspend, "suspend";
     get_ontimeupdate, set_ontimeupdate, "timeupdate";
     get_ontoggle, set_ontoggle, "toggle";
+    get_ontransitioncancel, set_ontransitioncancel, "transitioncancel";
     get_ontransitionend, set_ontransitionend, "transitionend";
+    get_ontransitionrun, set_ontransitionrun, "transitionrun";
     get_ontransitionstart, set_ontransitionstart, "transitionstart";
     get_onvolumechange, set_onvolumechange, "volumechange";
+    get_onwaiting, set_onwaiting, "waiting";
     get_onwheel, set_onwheel, "wheel";
 }

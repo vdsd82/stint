@@ -5,7 +5,7 @@
 //! finalizer does is drop the entry. The wrapped thing lives in Rust (a
 //! document owns its nodes); JavaScript only ever borrows it.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::hash::Hash;
 
 use v8::{Local, PinScope};
@@ -38,7 +38,7 @@ pub(crate) fn drop_tables(isolate: &mut v8::Isolate) {
 impl<K> Default for WrapperTable<K> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
         }
     }
 }

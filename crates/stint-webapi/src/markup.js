@@ -22,6 +22,7 @@
         return out + `</${name}>`;
       }
       case 3: return text(node.data);
+      case 4: return `<![CDATA[${node.data}]]>`;
       case 7: return `<?${node.target} ${node.data}?>`;
       case 8: return `<!--${node.data}-->`;
       case 10: return `<!DOCTYPE ${node.name}${node.publicId ? ` PUBLIC "${node.publicId}"` : node.systemId ? ' SYSTEM' : ''}${node.systemId ? ` "${node.systemId}"` : ''}>`;
@@ -45,6 +46,15 @@
     if (name) { if (!(name in named)) throw new Error(`Unknown entity ${all}`); return named[name]; }
     return String.fromCodePoint(hex ? parseInt(hex, 16) : Number(decimal));
   });
+  // Text that says it is a CDATA section, and is kept so that it goes on
+  // saying so.
+  const sections = [];
+  function cdata(data) {
+    const section = document.createTextNode(data);
+    Object.defineProperties(section, {nodeType: {value: 4}, nodeName: {value: '#cdata-section'}, [Symbol.toStringTag]: {value: 'CDATASection'}});
+    sections.push(section);
+    return section;
+  }
   function build(source, root) {
     const token = /<!--([\s\S]*?)-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?([\s\S]*?)\?>|<!DOCTYPE(?:[^\[>]|\[[\s\S]*?\])*>|<\/([^\s>]+)\s*>|<([^\s/>!?]+)((?:\s+[^\s=/>]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))*)\s*(\/?)>|([^<]+)/gy;
     const open = [{node: root, spaces: {'': null, xml: XML, xmlns: XMLNS}}];
@@ -59,7 +69,7 @@
       const top = open.at(-1);
       if (comment !== undefined) top.node.appendChild(document.createComment(comment));
       else if (data !== undefined || words !== undefined) {
-        if (open.length > 1) top.node.appendChild(document.createTextNode(data ?? decode(words)));
+        if (open.length > 1) top.node.appendChild(data === undefined ? document.createTextNode(decode(words)) : cdata(data));
         else if ((data ?? words).trim()) throw new Error('Text outside the root element');
       } else if (end !== undefined) {
         if (top.name !== end) throw new Error(`Opening and ending tag mismatch: ${top.name} and ${end}`);

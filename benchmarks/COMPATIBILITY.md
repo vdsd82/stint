@@ -180,9 +180,9 @@ The local run used the pinned npm distribution of the native executable.
 |---|---|---|
 | HTML and text after scripts | Rust, V8, classic scripts and modules with anonymous CORS | Blood, including module support |
 | Visual output | Native text, boxes and external images, optional Chrome CSS snapshots or WeasyPrint | CSS layout, screenshots, PDF |
-| Automation | Playwright and Puppeteer navigation, pointer input, typing, selectors, response bodies, Selenium and standalone BiDi subsets | Playwright and Puppeteer integration, WebDriver and BiDi |
+| Automation | Playwright and Puppeteer navigation, pointer input, typing, selectors, cookies, headers, request routing, console and network events, Selenium and standalone BiDi subsets | Playwright and Puppeteer integration, WebDriver and BiDi |
 | Structured output | Markdown, links, metadata, tables, CSS extraction, JSON, GET client export | Markdown, links, tables, metadata, structured extraction |
-| Agent integration | CLI, Rust API, MCP over stdio and HTTP, local page scripts | MCP, HTTP service and local-model integrations |
+| Agent integration | CLI, Rust API, MCP over stdio and HTTP, HTTP API with sessions and crawls, local page scripts | MCP, HTTP service and local-model integrations |
 | Browser verification | Detect some explicit challenge headers, support offline extraction | Project documents that automated traffic can still be blocked |
 
 For text and HTML jobs, check required fields on representative URLs before

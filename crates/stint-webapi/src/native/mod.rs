@@ -6,6 +6,8 @@
 pub mod attr;
 pub mod character_data;
 pub mod child_node;
+pub mod comment;
+pub(crate) mod computed;
 pub mod css_style_declaration;
 pub mod custom_event;
 pub mod dedicated_worker_global_scope;

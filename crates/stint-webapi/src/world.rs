@@ -6,7 +6,7 @@
 //! or write what they need, never across a call into JavaScript, so a
 //! script can never catch the world half-done.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use stint_dom::{Arena, Document, HTML_NAMESPACE, HtmlParser, NodeKey, NodeKind};
@@ -698,10 +698,16 @@ impl Workers {
     }
 }
 
+/// A method, or what reads an attribute and what writes it.
+pub(crate) type KeptMember = (
+    Global<v8::FunctionTemplate>,
+    Option<Global<v8::FunctionTemplate>>,
+);
+
 /// Everything one realm's scripts can reach.
 pub struct World {
     pub sockets_allowed: bool,
-    pub(crate) sockets: std::collections::HashMap<usize, crate::socket::Socket>,
+    pub(crate) sockets: rustc_hash::FxHashMap<usize, crate::socket::Socket>,
     pub sync_request: Option<crate::resources::SyncRequest>,
     pub handles: HashMap<String, v8::Global<v8::Value>>,
     pub modules: crate::modules::Graph,
@@ -742,6 +748,10 @@ pub struct World {
     /// The same moment on the wall clock, for `performance.timeOrigin`.
     created: SystemTime,
     dom: Dom,
+    /// Whether a script writes the document anew, and has written it all.
+    rewriting: Option<bool>,
+    /// The address that a script wants to be shown in place of this page.
+    leaving: Option<String>,
     ready_state: ReadyState,
     /// `<script>` elements in document order, as the parser created them.
     scripts: Vec<NodeKey>,
@@ -764,8 +774,12 @@ pub struct World {
     /// Whether the realm is made, so that a name it has none of may be an
     /// element's.
     pub(crate) names_elements: std::cell::Cell<bool>,
+    /// The members `members.rs` stands before, by name.
+    pub(crate) kept: HashMap<&'static str, KeptMember>,
     /// The element each shadow root hangs off.
     shadow_hosts: HashMap<NodeKey, NodeKey>,
+    /// What the stylesheets come to, for `getComputedStyle`.
+    pub(crate) styles: crate::native::computed::Styles,
     /// The `on*` attributes made into handlers, each with its source.
     handler_sources: HashMap<NodeKey, Vec<(String, String)>>,
     /// The elements by `id` and by `name`, and the document version that
@@ -828,34 +842,38 @@ impl World {
             started_at: Instant::now(),
             created: SystemTime::now(),
             dom: Dom::Parsing(Box::new(HtmlParser::new())),
+            rewriting: None,
+            leaving: None,
             ready_state: ReadyState::Loading,
             scripts: Vec::new(),
             seen: 0,
-            started: HashSet::new(),
-            closed: HashSet::new(),
-            inert: HashSet::new(),
+            started: HashSet::default(),
+            closed: HashSet::default(),
+            inert: HashSet::default(),
             queued: Vec::new(),
             writes: Vec::new(),
             current_script: None,
             current_event: None,
-            handler_sources: HashMap::new(),
+            handler_sources: HashMap::default(),
             finding_field: std::cell::Cell::new(false),
             names_elements: std::cell::Cell::new(false),
-            shadow_hosts: HashMap::new(),
+            kept: HashMap::default(),
+            shadow_hosts: HashMap::default(),
+            styles: Default::default(),
             names: std::cell::RefCell::default(),
-            external: HashMap::new(),
-            listeners: HashMap::new(),
+            external: HashMap::default(),
+            listeners: HashMap::default(),
             next_listener: 1,
-            signals: HashMap::new(),
+            signals: HashMap::default(),
             blob_reader: None,
             timers: Vec::new(),
             next_timer: 1,
-            collections: std::cell::RefCell::new(HashMap::new()),
+            collections: std::cell::RefCell::new(HashMap::default()),
             events: Arena::new(),
             platform_objects: crate::platform::Store::default(),
             console: Vec::new(),
             interfaces: None,
-            objects: HashMap::new(),
+            objects: HashMap::default(),
         }
     }
 
@@ -967,6 +985,69 @@ impl World {
         matches!(self.dom, Dom::Parsing(_))
     }
 
+    /// Want `url` shown in place of this page, if a page may go there. The
+    /// last one wanted is the one that counts.
+    pub fn leave_for(&mut self, url: &str) {
+        let (Ok(from), Ok(to)) = (url::Url::parse(&self.url), url::Url::parse(url)) else {
+            return;
+        };
+        match crate::resources::refused(&from, &to) {
+            None => self.leaving = Some(to.into()),
+            Some(why) => self.log(Level::Error, format!("Not going to {url}: {why}")),
+        }
+    }
+
+    /// Whether the page is to be left for another.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// Where the page is to be left for, which is answered once.
+    pub fn take_leaving(&mut self) -> Option<String> {
+        self.leaving.take()
+    }
+
+    /// Whether a script writes the document anew, long after it was read.
+    pub fn is_rewriting(&self) -> bool {
+        self.rewriting.is_some()
+    }
+
+    /// Whether what a script writes now may take the place of the document:
+    /// not what comes from a script in a file, or before the document has
+    /// loaded, unless it is one of the document's own that writes it.
+    pub(crate) fn may_rewrite(&self) -> bool {
+        match self.current_script {
+            Some(script) => self.with_document(|document| !document.has_attribute(script, "src")),
+            None => self.ready_state == ReadyState::Complete,
+        }
+    }
+
+    /// Empty the document, for a script to write another.
+    pub(crate) fn rewrite(&mut self) {
+        if self.is_parsing() {
+            return;
+        }
+        let document = self.take_document();
+        self.dom = Dom::Parsing(Box::new(HtmlParser::again(document)));
+        self.scripts.clear();
+        self.queued.clear();
+        self.seen = 0;
+        self.rewriting = Some(false);
+        self.ready_state = ReadyState::Loading;
+    }
+
+    /// The script says that it has written all of the document.
+    pub(crate) fn rewritten(&mut self) {
+        if let Some(whole) = &mut self.rewriting {
+            *whole = true;
+        }
+    }
+
+    /// Whether a document written anew is whole, which is answered once.
+    pub fn take_rewritten(&mut self) -> bool {
+        self.rewriting.take_if(|whole| *whole).is_some()
+    }
+
     /// End parsing. The document stays where scripts can reach it.
     pub fn finish_parsing(&mut self) {
         let parser = match std::mem::replace(&mut self.dom, Dom::Loaded(Document::new())) {
@@ -1022,6 +1103,18 @@ impl World {
         Some(script)
     }
 
+    /// The scripts the parser has made that can run without asking for
+    /// anything, and have not.
+    pub(crate) fn inline_scripts(&self) -> Vec<NodeKey> {
+        let ready = |key: &NodeKey| {
+            self.is_closed(*key)
+                && self
+                    .script(*key)
+                    .is_some_and(|script| matches!(script.source, Source::Inline(_)))
+        };
+        self.scripts.iter().copied().filter(ready).collect()
+    }
+
     /// The first script element a script inserted that has not run. An
     /// external one, which a browser fetches while the parser goes on, is
     /// handed over only when `external` is set: an inline one runs as soon
@@ -1052,14 +1145,20 @@ impl World {
             if !document.is_html_element(key, "script") {
                 return None;
             }
-            let mime = document.attribute(key, "type").unwrap_or("").trim();
+            // One with no type may name its language in the old way.
+            let language = document.attribute(key, "language").unwrap_or("");
+            let spoken = format!("text/{language}");
+            let mime = match document.attribute(key, "type") {
+                None if !language.is_empty() => &spoken,
+                kind => kind.unwrap_or("").trim(),
+            };
             let kind = if mime.eq_ignore_ascii_case("module") {
                 ScriptKind::Module
             } else if mime.eq_ignore_ascii_case("importmap") && !document.has_attribute(key, "src")
             {
                 ScriptKind::ImportMap
             } else if !document.has_attribute(key, "nomodule")
-                && (mime.is_empty() || is_script_type(mime))
+                && (mime.is_empty() || !mime.contains(';') && is_script_type(mime))
             {
                 ScriptKind::Classic
             } else {
@@ -1178,6 +1277,24 @@ impl World {
 
     pub(crate) fn add_shadow_root(&mut self, root: NodeKey, host: NodeKey) {
         self.shadow_hosts.insert(root, host);
+    }
+
+    /// Whether a node is in the document, or in a shadow tree of one that
+    /// is.
+    pub(crate) fn is_connected(&self, key: NodeKey) -> bool {
+        self.with_document(|document| {
+            let mut at = key;
+            loop {
+                if document.is_connected(at) {
+                    return true;
+                }
+                let root = document.ancestors(at).last().unwrap_or(at);
+                match self.shadow_host(root) {
+                    Some(host) => at = host,
+                    None => return false,
+                }
+            }
+        })
     }
 
     pub(crate) fn shadow_host(&self, root: NodeKey) -> Option<NodeKey> {
@@ -1623,13 +1740,23 @@ impl World {
 /// Whether a `type` attribute names a script Stint runs. MIME types are
 /// case-insensitive.
 pub fn is_script_type(kind: &str) -> bool {
-    const RUNS: [&str; 6] = [
+    const RUNS: [&str; 16] = [
         "text/javascript",
         "application/javascript",
         "application/x-javascript",
         "application/ecmascript",
+        "application/x-ecmascript",
         "text/ecmascript",
+        "text/x-ecmascript",
+        "text/x-javascript",
         "text/jscript",
+        "text/livescript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
     ];
     let mime = kind.split(';').next().unwrap_or_default().trim();
     RUNS.iter().any(|runs| mime.eq_ignore_ascii_case(runs))
