@@ -20,7 +20,7 @@ use selectors::context::{
     QuirksMode as SelectorQuirks, SelectorCaches,
 };
 use selectors::matching::ElementSelectorFlags;
-use selectors::parser::{ParseRelative, SelectorImpl, SelectorParseErrorKind};
+use selectors::parser::{Component, ParseRelative, SelectorImpl, SelectorParseErrorKind};
 
 use crate::arena::NodeKey;
 use crate::document::Document;
@@ -161,6 +161,28 @@ impl SelectorList {
             .unwrap_or_default()
     }
 
+    /// What an element must have for a list of one selector to match it, in
+    /// lower case, as quirks mode takes ids and classes in either case.
+    pub(crate) fn key(&self) -> RuleKey {
+        let [selector] = self.selectors.slice() else {
+            return RuleKey::Any;
+        };
+        let mut key = RuleKey::Any;
+        for component in selector.iter() {
+            match component {
+                Component::ID(id) => return RuleKey::Id(id.0.to_ascii_lowercase().to_string()),
+                Component::Class(class) => {
+                    key = RuleKey::Class(class.0.to_ascii_lowercase().to_string())
+                }
+                Component::LocalName(tag) if key == RuleKey::Any => {
+                    key = RuleKey::Tag(tag.name.0.to_ascii_lowercase().to_string());
+                }
+                _ => {}
+            }
+        }
+        key
+    }
+
     /// Whether one element matches this list.
     pub fn matches_element(&self, document: &Document, node: NodeKey) -> bool {
         let mut caches = SelectorCaches::default();
@@ -202,6 +224,15 @@ impl SelectorList {
         };
         selectors::matching::matches_selector_list(&self.selectors, element, context)
     }
+}
+
+/// See [`SelectorList::key`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RuleKey {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Any,
 }
 
 /// `root` itself, then everything below it in tree order.

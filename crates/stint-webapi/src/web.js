@@ -178,11 +178,41 @@
       else [this.#data, type] = payload(this.body);
       if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
     }
-    clone() { return new Request(this); }
+    get destination() { return ''; }
+    get referrer() { return 'about:client'; }
+    get cache() { return 'default'; }
+    clone() {
+      if (this.#read) throw new TypeError('Body already consumed');
+      return new Request(this);
+    }
+    // The body is read as a response's is.
+    #read = false;
+    get bodyUsed() { return this.#read; }
+    #whole() {
+      if (this.#read) throw new TypeError('Body already consumed');
+      this.#read = this.#data != null;
+      return new Response(this.#data, {headers: this.headers});
+    }
+    async text() { return this.#whole().text(); }
+    async json() { return this.#whole().json(); }
+    async bytes() { return this.#whole().bytes(); }
+    async arrayBuffer() { return this.#whole().arrayBuffer(); }
+    async blob() { return this.#whole().blob(); }
   }
   expose('Request', Request);
 
   class Response {
+    static error() {
+      const response = new Response(null);
+      response.status = 0;
+      response.type = 'error';
+      return response;
+    }
+    static json(data, init = {}) {
+      const headers = new Headers(init.headers);
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+      return new Response(JSON.stringify(data), {...init, headers});
+    }
     #body;
     #used = false;
     constructor(body = '', init = {}) {

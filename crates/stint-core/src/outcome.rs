@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use stint_dom::{Document, to_html, to_text};
+use stint_dom::{Document, Styles, to_html, to_visible_text};
 use stint_webapi::ConsoleEntry;
 
 /// How a load ended.
@@ -57,9 +57,13 @@ pub struct LoadOutcome {
     pub challenge: bool,
     /// How many timer callbacks ran.
     pub timers: usize,
+    /// How many timers were still pending when the load ended, across
+    /// every frame. Each one may still run and change the page.
+    pub pending_timers: usize,
     /// The addresses of the frames the page showed, in the order they were
     /// attached, when it showed any.
     pub frames: Vec<String>,
+    pub(crate) styles: Styles,
 }
 
 impl LoadOutcome {
@@ -79,7 +83,9 @@ impl LoadOutcome {
             api_calls: Vec::new(),
             challenge: false,
             timers: 0,
+            pending_timers: 0,
             frames: Vec::new(),
+            styles: Styles::default(),
         }
     }
 
@@ -88,9 +94,10 @@ impl LoadOutcome {
         to_html(&self.document, None)
     }
 
-    /// The document's text, one line per block.
+    /// The document's text, one line per block, without what the
+    /// page's styles hide, as far as `Options::stylesheets` had them read.
     pub fn text(&self) -> String {
-        to_text(&self.document, None)
+        to_visible_text(&self.document, &self.styles)
     }
 
     /// What the page reported as an error: console errors and scripts
@@ -119,6 +126,7 @@ impl fmt::Debug for LoadOutcome {
             .field("timings", &self.timings)
             .field("scripts", &self.scripts)
             .field("timers", &self.timers)
+            .field("pending_timers", &self.pending_timers)
             .field("frames", &self.frames)
             .finish()
     }

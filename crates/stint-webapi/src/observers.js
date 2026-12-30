@@ -51,6 +51,10 @@
   const sheets = new WeakMap();
   const inline = () => document.getElementsByTagName('style');
   let revision = 0;
+  // The sheets of `style` elements whose rules are no longer their text.
+  // Held here, as nothing else may keep the element's wrapper.
+  const edited = new Set();
+  const written = sheet => sheet.cssRules.map(rule => rule.cssText).join('\n');
   Object.defineProperty(document,'adoptedStyleSheets',{value:[],configurable:true,writable:true});
   Object.defineProperty(document,'__stintCSSVersion',{get:()=>revision});
   class CSSStyleSheet {
@@ -66,12 +70,14 @@
     insertRule(rule, index = 0) {
       if (index < 0 || index > this.cssRules.length) throw new DOMException('Index out of range','IndexSizeError');
       revision++;
+      edited.add(this);
       this.cssRules.splice(index,0,{cssText:String(rule)});
       return index;
     }
     deleteRule(index) {
       if (index < 0 || index >= this.cssRules.length) throw new DOMException('Index out of range','IndexSizeError');
       revision++;
+      edited.add(this);
       this.cssRules.splice(index,1);
     }
   }
@@ -90,6 +96,16 @@
     }
     return sheet;
   }
+  // For the engine, which leaves what these hide out of the page's text.
+  Object.defineProperty(document,'__stintScriptedStyles',{get() {
+    const owned = [];
+    const adopted = Array.from(document.adoptedStyleSheets);
+    Array.from(inline()).forEach((owner,index) => {
+      const sheet = sheets.get(owner);
+      if (sheet && edited.has(sheet) && sheet.source === owner.textContent) owned.push([index,written(sheet)]);
+    });
+    return JSON.stringify([owned,adopted.map(written)]);
+  }});
   const list = new Proxy(document.styleSheets,{get(target,key) {
     if (key === 'length') return inline().length;
     if (key === 'item') return item;

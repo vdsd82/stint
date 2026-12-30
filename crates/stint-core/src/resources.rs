@@ -6,12 +6,13 @@ use stint_webapi::resources::{Kept, Pending};
 use tokio::task::JoinSet;
 
 use crate::budget::Budget;
-use crate::cors;
 use crate::page::Page;
 
 #[derive(Default)]
 pub(crate) struct Downloads {
     pub trace: bool,
+    /// The service workers that may answer instead of the network.
+    pub workers: Option<std::sync::Arc<crate::service::Shared>>,
     tasks: JoinSet<()>,
     events: Option<(Sender, tokio::sync::mpsc::Receiver<(usize, Reply)>)>,
     /// What was asked for, by task: the frame that asked, and its request.
@@ -166,6 +167,7 @@ impl Downloads {
             } else {
                 None
             };
+            let workers = self.workers.clone();
             let trace = self.trace && call.method == "GET";
             let events = self
                 .events
@@ -180,12 +182,15 @@ impl Downloads {
                         Some(kept) => answer(kept, &call.url),
                         None if call.cross_origin && outside.is_none() => Err(String::new()),
                         None => {
-                            cors::send(
+                            crate::service::send(
+                                workers.as_deref(),
                                 &client,
                                 outside.as_ref(),
                                 call,
-                                &page,
-                                &origin,
+                                crate::scripts::Site {
+                                    url: &page,
+                                    origin: &origin,
+                                },
                                 limit,
                                 Some((id, &events, trace)),
                             )
@@ -202,6 +207,10 @@ impl Downloads {
             );
         }
         true
+    }
+    /// Count from nothing again, for another load.
+    pub fn renew(&mut self) {
+        self.count = self.pending.len();
     }
     pub fn active(&self) -> bool {
         !self.pending.is_empty()

@@ -54,6 +54,8 @@ pub struct Call {
     pub redirect: String,
     pub mode: Mode,
     pub credentials: Include,
+    /// The page that asks, when a service worker may answer it.
+    pub client: Option<u64>,
     /// Set for a `blob:` URL, which never reaches the network.
     pub stored: Option<Kept>,
 }
@@ -233,6 +235,7 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             cross_origin,
             mode,
             credentials,
+            client: interop::world(scope).service.client,
             stored,
         };
         if xhr && args.get(9).is_true() {
@@ -442,7 +445,7 @@ fn history_url<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>)
     });
 }
 
-fn bundled<'s>(
+pub(crate) fn bundled<'s>(
     scope: &mut PinScope<'s, '_>,
     js: &str,
     data: &'static [u8],
@@ -501,7 +504,20 @@ fn load_database<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'
     }
 }
 
-fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
+fn load_caches<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
+    let init = bundled(
+        scope,
+        include_str!("caches.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/caches.js.bin")),
+    );
+    let init = v8::Local::<v8::Function>::try_from(init).unwrap();
+    let ask = v8::Function::new(scope, crate::caches::ask).unwrap();
+    if let Some(value) = init.call(scope, interop::undefined(scope), &[ask.cast()]) {
+        rv.set(value);
+    }
+}
+
+pub(crate) fn array<'s>(scope: &mut PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
     let len = bytes.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
@@ -698,10 +714,16 @@ pub(crate) fn install(scope: &mut PinScope<'_, '_>, worker: bool) {
     let binary = v8::Function::new(scope, binary).unwrap();
     let database = v8::Function::new(scope, load_database).unwrap();
     let load = v8::Function::new(scope, load_extra).unwrap();
+    let origin = interop::world(scope).origin();
+    let caches = if crate::caches::secure(&origin) {
+        v8::Function::new(scope, load_caches).unwrap().cast()
+    } else {
+        interop::undefined(scope)
+    };
     init.call(
         scope,
         interop::undefined(scope),
-        &[binary.cast(), database.cast(), load.cast()],
+        &[binary.cast(), database.cast(), load.cast(), caches],
     )
     .expect("install capabilities");
     if !worker {

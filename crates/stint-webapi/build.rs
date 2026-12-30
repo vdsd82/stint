@@ -25,6 +25,9 @@ fn cache_scripts() {
         "media.js",
         "animation.js",
         "subtle.js",
+        "container.js",
+        "service.js",
+        "caches.js",
     ] {
         println!("cargo:rerun-if-changed=src/{name}");
         let data = if native {

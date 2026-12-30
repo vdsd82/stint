@@ -163,8 +163,11 @@ stint eval https://example.com --script 'indexedDB.databases()'
   `--frames`, and then up to 24 frames, four deep. A frame does not move on
   to another document, and the DevTools protocols do not describe frames
   yet. See [frames](#frames).
-- Dedicated workers run, each on a thread of its own; shared and service
-  workers do not exist, and a worker ends when its load does.
+- Dedicated workers run, each on a thread of its own, and end when their
+  load does. Service workers answer a page's `fetch` and
+  `XMLHttpRequest` calls, but not its navigations, scripts, styles or
+  images. Shared workers do not exist. See
+  [service workers](#service-workers).
 - Layout is partial. The built-in renderer handles simple pages. For
   full CSS, screenshots use WebKit on macOS, or
   [Chrome](#full-css-snapshots-with-chrome) if you have it.
@@ -188,6 +191,7 @@ stint fetch --dump html https://example.com
 stint fetch --dump none --console https://example.com
 
 # One JSON object a page: status, state, timings, console, and the dump.
+# Its pending_timers field counts timers still waiting when the load ended.
 stint fetch --json --dump html https://example.com https://example.org
 
 # Present as a browser, and give a page a second to finish its timers.
@@ -195,11 +199,20 @@ stint fetch --browser chrome --platform windows --settle 1000 https://example.co
 
 # Show what the page's iframes show, where the page shows them.
 stint fetch --frames --dump html https://example.com
+
+# Print the text without asking for the page's external stylesheets.
+stint fetch --no-stylesheets https://example.com
 ```
+
+Text output leaves out what the page's styles hide, from embedded and
+external stylesheets, script-added rules and frames alike. `--dump html`
+and `--dump none` ask for no stylesheets. See
+[what the text output leaves out](EXAMPLES.md#what-the-text-output-leaves-out).
 
 `stint fetch --help` lists the rest: `--user-agent`, `--language`,
 `--header`, `--proxy`, `--timeout`, `--script-timeout`, `--max-bytes`,
-`--no-scripts`, `--no-timers`, `--no-workers`, `--frames`, `--no-cache`,
+`--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
+`--frames`, `--no-cache`,
 `--obey-robots`, `--rate-limit`.
 
 The exit code is 0 when every page loaded, 1 when a load could not happen,
@@ -267,7 +280,9 @@ session storage. Tabs of `mcp`, `serve` and `cdp` keep their cookies from
 page to page, and CDP tabs share them within a browser context. See
 [logins](EXAMPLES.md#11-log-in-and-stay-logged-in). Rust callers can
 provide `Options.storage` and use `Storage::new_tab()` to share local data
-while starting fresh session storage. Nothing is written to disk.
+while starting fresh session storage. Nothing is written to disk. To keep
+a tab across separate runs, see
+[Keep a session across runs](#keep-a-session-across-runs).
 
 ### JavaScript modules
 
@@ -532,6 +547,47 @@ optional MIME type. An empty array clears the selection.
 {"selector":"input[type=file]","files":[{"name":"hello.txt","type":"text/plain","base64":"aGVsbG8="}]}
 ```
 
+#### Keep a session across runs
+
+`stint mcp` keeps its tab until the client closes the process, so a login
+lasts from one tool call to the next, not from one run to the next. To
+keep a session across separate runs, run `stint serve` as its own process
+and let every run name a session. The tab, its cookies and its local
+storage stay in that process. Only the session ID needs to be saved.
+
+With `curl` and `jq`, the [demo login](EXAMPLES.md#the-demo-login) on port
+3001 and `stint serve --port 4444` running, one run signs in and saves the
+ID:
+
+```sh
+id=$(curl -s -X POST http://127.0.0.1:4444/v1/sessions --json '{}' | jq -r .session)
+echo "$id" > ~/.stint-session
+curl -s http://127.0.0.1:4444/v1/scrape --json "$(jq -n --arg id "$id" '{
+  session:$id, url:"http://127.0.0.1:3001/login", formats:["text"],
+  actions:[{name:"fill",arguments:{selector:"[name=user]",value:"tea-fan"}},
+           {name:"fill",arguments:{selector:"[name=password]",value:"demo-password"}},
+           {name:"click",arguments:{selector:"button"}}]}')"
+```
+
+A later run reads the file and opens the account page in the same tab:
+
+```sh
+curl -s http://127.0.0.1:4444/v1/scrape --json "$(jq -n --arg id "$(cat ~/.stint-session)" \
+  '{session:$id, url:"http://127.0.0.1:3001/account", formats:["text"]}')"
+```
+
+```json
+{"data":{"text":"Hello tea-fan\n1 orders\n"},"status":200,"url":"http://127.0.0.1:3001/account"}
+```
+
+Without `session`, a request gets a fresh tab and reads the sign-in page.
+With `session` and no `url`, it reads the page the tab is on. Tell the
+agent where the ID file is, and have it open a new session when the answer
+is `Unknown session`, which is what a restarted server says. An MCP client
+over HTTP does the same with the `Mcp-Session-Id` that `initialize`
+returns. Up to 16 sessions stay open, and 32 over MCP. Close one with
+`DELETE /v1/sessions/{id}`. The ID is the login: keep it private.
+
 ### HTTP and WebDriver
 
 `serve` provides JSON responses over Streamable HTTP MCP at
@@ -635,6 +691,10 @@ loads remote resources or executes scripts. Keep private page data local.
 ### What a load promises
 
 - It ends within `--timeout`, however slow the network is.
+- `loaded` means the load event fired, not that the page is complete. A
+  timer still pending at the end is counted in `pending_timers`, and a
+  `--timeout` that ends the `--settle` wait early is reported as
+  `truncated`, with the reason in `error`.
 - No script runs longer than `--script-timeout`; a script's timers and
   event handlers count as scripts.
 - The rest of the page is parsed even after a script is cut off.
@@ -666,9 +726,48 @@ a script served as something other than JavaScript.
 - What a worker says on its `console`, the page's console says. An error
   nothing catches in it fires `error` at its `Worker` object as an
   `ErrorEvent`, which a handler can cancel to keep it off the console.
-- `--no-workers` leaves a page with no `Worker` at all, as a browser
-  without them, so that a script which looks before it uses them goes its
-  other way.
+- `--no-workers` leaves a page with no `Worker` and no
+  `navigator.serviceWorker` at all, as a browser without them, so that a
+  script which looks before it uses them goes its other way.
+
+### Service workers
+
+A page served over `https`, or from this machine, has
+`navigator.serviceWorker`, so an app that adds or renews its token in a
+service worker stays signed in.
+
+- `register`, `ready`, `controller`, `getRegistration`, `update` and
+  `unregister` work, with `updatefound`, `statechange` and
+  `controllerchange`. The script and its scope are checked as in a browser,
+  `Service-Worker-Allowed` included.
+- The worker has a thread and an isolate of its own, with `install`,
+  `activate`, `fetch` and `message` events, `waitUntil`, `skipWaiting`,
+  `clients.claim`, `clients.matchAll` and `postMessage` both ways.
+- The `fetch` and `XMLHttpRequest` calls of a controlled page, synchronous
+  ones included, go to the worker's `fetch` event first. What it does not
+  answer with `respondWith` goes to the network. A frame shown with
+  `--frames` counts as a page.
+- The worker's own requests follow the same CORS, private address, script
+  and time limits as a page's. Its console is the page's.
+- A registration and what the worker holds in memory last as long as the
+  session: from page to page in a tab of `serve`, `mcp` or `cdp`, and
+  among the URLs of one `fetch`. Nothing is written to disk. A session
+  keeps up to 16 registrations.
+- `caches` is there for pages and workers alike: `open`, `match`, `has`,
+  `keys` and `delete`, and on a cache `add`, `addAll`, `put`, `match`,
+  `matchAll`, `keys` and `delete`, with `Vary` and the `ignore...` options.
+  Workbox's precaching works. Caches last as long as the session. An origin
+  may keep 64 MiB. A session may keep 256 MiB, past which the caches of the
+  origin used longest ago are dropped.
+- A load waits for a registration. It waits for `install` and `activate`
+  too when the page uses `ready` or listens for a change, but for no more
+  than 2 seconds. A longer install goes on for as long as `--settle` keeps
+  the load, and in the session's next load. Between loads a worker rests
+  once the `--timeout` of the last load is over.
+
+Not supported: answering navigations, scripts, styles, images or a dedicated
+worker's requests, transferring a `MessagePort`, push, background sync, and
+the update check a browser makes on navigation.
 
 ### Frames
 

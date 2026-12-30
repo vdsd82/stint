@@ -9,18 +9,20 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use stint_dom::{Document, NodeKey, split_at_script_end};
+use stint_dom::{Document, NodeKey, Styles, split_at_script_end};
 use stint_js::JsError;
 use stint_net::{Client, Destination, Request, Response};
-use stint_webapi::{Level, ReadyState, Target, WorkerError, WorkerEvent};
+use stint_webapi::{ConsoleEntry, Level, ReadyState, Target, WorkerError, WorkerEvent};
 
 use crate::frames::{MAX_DEPTH, MAX_FRAMES};
 use crate::page::{Asked, Page};
+use crate::service::{Making, News, Pages};
 use crate::worker::{Pool, Said, Start};
 
-use crate::options::Options;
+use crate::options::{DEFAULT_VIEWPORT, Options, Stylesheets};
 use crate::outcome::{LoadOutcome, LoadState, Timings};
 use crate::scripts::{Scripts, Stop, decode};
+use crate::styles::{Scripted, Sheets};
 
 /// What a frame is to show, as its `iframe` asks for it.
 enum ToLoad {
@@ -126,7 +128,7 @@ fn load_inner(
             Ok(page) => page,
             Err(e) => return LoadOutcome::failed(url, e.to_string()),
         };
-        configure(&mut page, options, &client, io, started);
+        let services = configure(&mut page, options, &client, io, started);
         page.world(|w| w.feed(b"<html><head></head><body></body></html>"));
         return LivePage {
             page,
@@ -141,6 +143,9 @@ fn load_inner(
             frames_changed: false,
             late_loads: Vec::new(),
             workers: Pool::default(),
+            services,
+            sheets: Sheets::default(),
+            live,
         }
         .finish(controller);
     }
@@ -176,7 +181,9 @@ fn load_inner(
             Some("challenge" | "captcha")
         ) || response.header("cf-mitigated") == Some("challenge"),
         timers: 0,
+        pending_timers: 0,
         frames: Vec::new(),
+        styles: Styles::default(),
     };
     // Skip isolate and binding setup only for complete, script-free documents.
     // Carry the first chunk forward unchanged on a miss, keeping parser order.
@@ -211,9 +218,32 @@ fn load_inner(
                         && started.elapsed() < options.budget.timeout
                     {
                         outcome.document = parsed.document;
+                        let interactive = started.elapsed();
                         outcome.bytes = bytes.len();
-                        outcome.timings.interactive = Some(started.elapsed());
-                        outcome.timings.load = Some(started.elapsed());
+                        outcome.timings.interactive = Some(interactive);
+                        outcome.timings.load = Some(interactive);
+                        if options.stylesheets != Stylesheets::Skip {
+                            let mut said = Vec::new();
+                            outcome.styles = Sheets::default().read(
+                                &outcome.document,
+                                &Scripted::default(),
+                                &crate::styles::Site {
+                                    base: &outcome.url,
+                                    viewport: options.viewport.unwrap_or(DEFAULT_VIEWPORT),
+                                    client: &client,
+                                    io,
+                                    left: options.budget.remaining(started.elapsed()),
+                                },
+                                options.stylesheets == Stylesheets::All,
+                                &mut said,
+                            );
+                            outcome
+                                .console
+                                .extend(said.into_iter().map(|text| ConsoleEntry {
+                                    level: Level::Error,
+                                    text,
+                                }));
+                        }
                         return outcome;
                     }
                 }
@@ -241,7 +271,7 @@ fn load_inner(
         Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()),
     };
     page.preload = preload;
-    configure(&mut page, options, &client, io, started);
+    let services = configure(&mut page, options, &client, io, started);
     if response.status() >= 400 {
         let status = response.status();
         page.log(
@@ -266,6 +296,9 @@ fn load_inner(
         frames_changed: false,
         late_loads: Vec::new(),
         workers: Pool::default(),
+        services,
+        sheets: Sheets::default(),
+        live,
     };
     // A document whose type the server left out says what it is itself.
     let (way, first) = match is_html(response.mime()) {
@@ -313,6 +346,7 @@ pub(crate) fn configure_network(
     io: &tokio::runtime::Handle,
     budget: crate::Budget,
     started: Instant,
+    workers: Option<std::sync::Arc<crate::service::Shared>>,
 ) {
     let settings = client.options();
     // A direct transport cannot honor a required proxy or host policy.
@@ -334,7 +368,18 @@ pub(crate) fn configure_network(
             runtime.block_on(async {
                 tokio::time::timeout(
                     timeout,
-                    crate::cors::send(&network, None, call, &page, &origin, budget.max_bytes, None),
+                    crate::service::send(
+                        workers.as_deref(),
+                        &network,
+                        None,
+                        call,
+                        crate::scripts::Site {
+                            url: &page,
+                            origin: &origin,
+                        },
+                        budget.max_bytes,
+                        None,
+                    ),
                 )
                 .await
                 .ok()?
@@ -350,8 +395,23 @@ fn configure(
     client: &Client,
     io: &tokio::runtime::Handle,
     started: Instant,
-) {
-    page.world(|world| configure_network(world, client, io, options.budget, started));
+) -> Pages {
+    let mut services = Pages::new(
+        options
+            .service_workers
+            .as_ref()
+            .filter(|_| options.scripts && options.workers),
+    );
+    page.world(|world| {
+        configure_network(
+            world,
+            client,
+            io,
+            options.budget,
+            started,
+            services.shared(),
+        );
+    });
     page.start_watchdog();
     page.world(|w| w.workers_allowed = options.workers);
     if let Some(jar) = client.cookies() {
@@ -365,6 +425,7 @@ fn configure(
         page.world(|w| w.viewport = viewport);
         page.expose_version();
     }
+    enter(page, &mut services, 0, options, client, io, started);
     if options.scripts {
         for source in &options.init_scripts {
             if let Err(e) = page.eval(source, "<init>") {
@@ -374,6 +435,33 @@ fn configure(
                 }
             }
         }
+    }
+    services
+}
+
+/// Give the document of a frame its place among the pages that service
+/// workers serve.
+fn enter(
+    page: &mut Page,
+    services: &mut Pages,
+    frame: usize,
+    options: &Options,
+    client: &Client,
+    io: &tokio::runtime::Handle,
+    started: Instant,
+) {
+    let making = Making {
+        options: page.said_of(frame),
+        budget: options.budget,
+        started,
+        timers: options.timers,
+        cookies: page.world_in(frame, |world| world.cookies.clone()),
+        storage: page.world_in(frame, |world| world.storage.clone()),
+        client: client.clone(),
+        io: io.clone(),
+    };
+    if let Some((id, container)) = services.enter(frame, making) {
+        page.serve(frame, id, container);
     }
 }
 
@@ -402,6 +490,9 @@ fn sniffs_html(bytes: &[u8]) -> bool {
         None => false,
     }
 }
+
+/// How long reading a live page's text may wait for its stylesheets.
+const MAX_STYLE_WAIT: Duration = Duration::from_secs(5);
 
 /// What to do with a document as it arrives.
 #[derive(Clone, Copy)]
@@ -439,6 +530,13 @@ pub struct LivePage<'a> {
     late_loads: Vec<(usize, NodeKey)>,
     /// The dedicated workers its scripts made, each on a thread of its own.
     workers: Pool,
+    /// Its frames among the pages of the session's service workers.
+    services: Pages,
+    /// The external stylesheets fetched for the page's text.
+    sheets: Sheets,
+    /// Whether a controller reads the page, which has its text made as it
+    /// asks for it.
+    live: bool,
 }
 
 impl LivePage<'_> {
@@ -516,15 +614,59 @@ impl LivePage<'_> {
     }
     /// The page's text, with what its frames show where it shows them.
     pub fn text(&mut self) -> String {
-        stint_dom::to_text(&self.shown_document(), None)
+        let (document, styles) = self.shown_document(true);
+        stint_dom::to_visible_text(&document, &styles)
+    }
+    /// The elements of the page's document that its styles hide.
+    pub fn hidden(&mut self) -> stint_dom::Hidden {
+        let styles = self.styles(0, MAX_STYLE_WAIT);
+        self.page
+            .world(|w| w.with_document(|d| stint_dom::hidden_elements(d, &styles)))
+    }
+    /// What the styles of a frame's document come to, as it stands. Its
+    /// external stylesheets are fetched for this, each once.
+    fn styles(&mut self, frame: usize, left: Duration) -> Styles {
+        let which = self.options.stylesheets;
+        if which == Stylesheets::Skip {
+            return Styles::default();
+        }
+        let scripted = self.page.scripted(frame);
+        // A frame is as its page sees it: how wide it is takes layout.
+        let viewport = self.page.world(|world| world.viewport);
+        let (sheets, client, io) = (&mut self.sheets, self.client, self.io);
+        let mut said = Vec::new();
+        let styles = self.page.world_in(frame, |world| {
+            let site = crate::styles::Site {
+                base: world.base(),
+                viewport,
+                client,
+                io,
+                left,
+            };
+            let fetch = which == Stylesheets::All;
+            world.with_document(|d| sheets.read(d, &scripted, &site, fetch, &mut said))
+        });
+        for text in said {
+            self.page.log_in(frame, Level::Error, text);
+        }
+        styles
     }
     /// The page's document as it stands, with what the frames show put
     /// where the page shows them, as the page hands it back when it is
-    /// done.
-    fn shown_document(&mut self) -> Document {
+    /// done, and what its styles come to when `styled`.
+    fn shown_document(&mut self, styled: bool) -> (Document, Styles) {
+        let styles_of = |page: &mut Self, frame| {
+            if styled {
+                page.styles(frame, MAX_STYLE_WAIT)
+            } else {
+                Styles::default()
+            }
+        };
+        let mut styles = styles_of(self, 0);
         let (mut whole, keys) = self.page.world(|w| w.with_document(crate::frames::copy_of));
+        styles = styles.moved(&keys);
         if !self.options.frames {
-            return whole;
+            return (whole, styles);
         }
         let mut shown = Vec::new();
         // Which node of each copy is which node of the original, the
@@ -533,6 +675,7 @@ impl LivePage<'_> {
         let mut copies = vec![keys];
         for frame in 1..self.page.frame_count() {
             let url = self.page.world_in(frame, |w| w.url.clone());
+            let own = styles_of(self, frame);
             let (document, keys) = self
                 .page
                 .world_in(frame, |w| w.with_document(crate::frames::copy_of));
@@ -542,15 +685,16 @@ impl LivePage<'_> {
                     .copied()
                     .map(|element| (over, element))
             });
-            copies.push(keys);
             shown.push(crate::page::Shown {
                 url,
                 shown_by,
                 document,
+                styles: own.moved(&keys),
             });
+            copies.push(keys);
         }
-        crate::frames::inline(&mut whole, &mut shown);
-        whole
+        crate::frames::inline(&mut whole, &mut styles, &mut shown);
+        (whole, styles)
     }
     /// Inspect a consistent DOM on its isolate thread.
     pub fn with_document<R>(&mut self, inspect: impl FnOnce(&Document) -> R) -> R {
@@ -570,7 +714,7 @@ impl LivePage<'_> {
     /// The page's document as HTML, with what its frames show where it
     /// shows them.
     pub fn html(&mut self) -> String {
-        stint_dom::to_html(&self.shown_document(), None)
+        stint_dom::to_html(&self.shown_document(false).0, None)
     }
     /// The document with its elements numbered, for a renderer to measure.
     pub fn marked_html(&mut self) -> String {
@@ -599,6 +743,7 @@ impl LivePage<'_> {
         }
         self.started = Instant::now();
         self.page.restart_watchdog(self.started);
+        self.services.lease(self.started);
         let result = self.page.begin_evaluation(source, arguments, wait);
         if matches!(&result,Err(e) if e.terminated) {
             self.stopped = Some(Stop::Terminated);
@@ -618,6 +763,7 @@ impl LivePage<'_> {
         }
         self.started = Instant::now();
         self.page.restart_watchdog(self.started);
+        self.services.lease(self.started);
         self.run_timers(None, time);
     }
     fn scripts(&mut self, frame: usize) -> Scripts<'_> {
@@ -956,6 +1102,15 @@ impl LivePage<'_> {
         if let Err(error) = self.page.move_frame_to(frame, response.url()) {
             return self.frame_failed(frame, &error.to_string());
         }
+        enter(
+            &mut self.page,
+            &mut self.services,
+            frame,
+            self.options,
+            self.client,
+            self.io,
+            self.started,
+        );
         let (way, first) = match is_html(response.mime()) {
             Some(html) => (if html { Way::Parse } else { Way::Show }, None),
             None => match self.read(&mut response) {
@@ -1094,7 +1249,27 @@ impl LivePage<'_> {
             .world(|world| world.set_ready_state(ReadyState::Complete));
         self.outcome.timings.load = Some(self.started.elapsed());
         self.settle();
+        let settled = Instant::now() + self.options.settle;
         self.run_timers(None, self.options.settle);
+        let budget = self.options.budget.timeout;
+        let pending = self.outcome.pending_timers;
+        if self.stopped.is_none()
+            && self.outcome.error.is_none()
+            && self.options.timers
+            && pending > 0
+            && self.started.elapsed() >= budget
+            && Instant::now() < settled
+        {
+            // The page was still at work, and would have been given longer.
+            let why = format!(
+                "The load ran out of its {} ms before it had settled for {} ms: {pending} timer{} still pending",
+                budget.as_millis(),
+                self.options.settle.as_millis(),
+                if pending == 1 { "" } else { "s" },
+            );
+            self.page.log(Level::Error, why.clone());
+            self.outcome.error = Some(why);
+        }
 
         self.outcome.state = match (self.stopped, self.outcome.error.is_some()) {
             (Some(_), _) => LoadState::ScriptLimit,
@@ -1103,12 +1278,33 @@ impl LivePage<'_> {
         };
         self.outcome.scripts = self.page.scripts;
         controller(&mut self);
+        // Nobody is left to ask a live page for its text.
+        let mut styles = Vec::new();
+        if !self.live && self.options.stylesheets != Stylesheets::Skip {
+            let frames = if self.options.frames {
+                self.page.frame_count()
+            } else {
+                1
+            };
+            for frame in 0..frames {
+                let left = self.options.budget.remaining(self.started.elapsed());
+                styles.push(self.styles(frame, left));
+            }
+        }
         let (document, console, mut shown) = self.page.into_all();
         self.outcome.frames = shown.iter().map(|frame| frame.url.clone()).collect();
         self.outcome.document = document;
+        let mut styles = styles.into_iter();
+        self.outcome.styles = styles.next().unwrap_or_default();
+        for (frame, styles) in shown.iter_mut().zip(styles) {
+            frame.styles = styles;
+        }
         if self.options.frames {
             // What the frames show goes where the page shows them.
-            crate::frames::inline(&mut self.outcome.document, &mut shown);
+            let LoadOutcome {
+                document, styles, ..
+            } = &mut self.outcome;
+            crate::frames::inline(document, styles, &mut shown);
         }
         self.outcome.console = console;
         tracing::debug!(
@@ -1200,6 +1396,7 @@ impl LivePage<'_> {
                 budget: self.options.budget,
                 started: self.started,
                 cookies: self.page.world_in(frame, |world| world.cookies.clone()),
+                storage: self.page.world_in(frame, |world| world.storage.clone()),
                 timers: self.options.timers,
                 client: self.client.clone(),
                 io: self.io.clone(),
@@ -1253,6 +1450,31 @@ impl LivePage<'_> {
         Ok(())
     }
 
+    /// What became of the service workers since this was last asked, for
+    /// each frame that uses them.
+    fn hear_services(&mut self) -> Result<(), Stop> {
+        for (frame, news) in self.services.news() {
+            match news {
+                News::Console(entry) => self.page.log_in(frame, entry.level, entry.text),
+                News::Event { kind, about, sent } => {
+                    let heard = self.page.service_event(frame, kind, &about, sent.as_ref());
+                    if let Err(error) = &heard
+                        && !error.terminated
+                    {
+                        self.page.log_in(frame, Level::Uncaught, error.describe());
+                    }
+                    self.note(heard);
+                    self.frames_changed = true;
+                    if self.stopped.is_some() {
+                        return Err(Stop::Terminated);
+                    }
+                    self.run_queued();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Run the timers that fall due, and what they queue, until the page is
     /// quiet, `settle` has passed, or the budget is spent. Every frame's
     /// timers, requests and messages count as the page's.
@@ -1267,15 +1489,20 @@ impl LivePage<'_> {
         let mut imports = 0;
         let mut downloads = crate::resources::Downloads::default();
         downloads.trace = self.options.trace_api;
+        downloads.workers = self.services.shared();
         while self.stopped.is_none() {
             if self.started.elapsed() >= budget.timeout {
-                if downloads.active() || self.workers.busy() {
+                if downloads.active() || self.workers.busy() || self.services.at_work().0 {
                     self.stopped = Some(Stop::Terminated);
                 }
                 break;
             }
             self.start_workers();
             if let Err(stop) = self.hear_workers() {
+                self.stopped = Some(stop);
+                break;
+            }
+            if let Err(stop) = self.hear_services() {
                 self.stopped = Some(stop);
                 break;
             }
@@ -1359,9 +1586,11 @@ impl LivePage<'_> {
             // worker asks for itself, its timers and fetches, waits as the
             // page's own timers do.
             let time_up = Instant::now() >= until && !awaited.is_some_and(|r| self.page.pending(r));
+            let (asked, serving) = self.services.at_work();
             if !downloads.active()
                 && !self.workers.waiting()
-                && !(self.workers.active() && !time_up)
+                && !asked
+                && !((self.workers.active() || serving) && !time_up)
                 && (!self.options.timers
                     || ran >= budget.max_timers
                     || time_up
@@ -1372,6 +1601,7 @@ impl LivePage<'_> {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.outcome.timers = ran;
+        self.outcome.pending_timers = self.page.pending_timers();
         self.settle();
     }
 }

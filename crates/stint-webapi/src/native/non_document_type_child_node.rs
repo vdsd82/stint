@@ -9,9 +9,9 @@ pub fn get_previous_element_sibling(
     this: NodeKey,
 ) -> Result<Option<NodeKey>, Thrown> {
     Ok(cx.read(|_, document| {
-        document
-            .prev_sibling(this)
-            .filter(|sibling| document.is_element(*sibling))
+        // Text and comments between the two are passed over.
+        std::iter::successors(document.prev_sibling(this), |at| document.prev_sibling(*at))
+            .find(|sibling| document.is_element(*sibling))
     }))
 }
 
@@ -20,8 +20,8 @@ pub fn get_next_element_sibling(
     this: NodeKey,
 ) -> Result<Option<NodeKey>, Thrown> {
     Ok(cx.read(|_, document| {
-        document
-            .next_sibling(this)
-            .filter(|sibling| document.is_element(*sibling))
+        // Text and comments between the two are passed over.
+        std::iter::successors(document.next_sibling(this), |at| document.next_sibling(*at))
+            .find(|sibling| document.is_element(*sibling))
     }))
 }

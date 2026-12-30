@@ -36,6 +36,8 @@ pub struct Shown {
     /// The frame whose document holds the `iframe`, and the element there.
     pub shown_by: Option<(usize, NodeKey)>,
     pub document: Document,
+    /// What its styles hide, when that was asked for.
+    pub styles: stint_dom::Styles,
 }
 
 /// A worker one of the frames asked for, as the pool is to start it.
@@ -381,6 +383,33 @@ impl Page {
         self.finish_task(frame, result)
     }
 
+    /// Give a frame its side of the session's service workers.
+    pub fn serve(
+        &mut self,
+        frame: usize,
+        client: u64,
+        container: Box<dyn stint_webapi::service::Container>,
+    ) {
+        self.frames[frame]
+            .realm
+            .serve_page(&mut self.engine, client, container);
+    }
+
+    /// Tell a frame what became of its service workers.
+    pub fn service_event(
+        &mut self,
+        frame: usize,
+        kind: &str,
+        about: &str,
+        sent: Option<&Sent>,
+    ) -> Result<(), JsError> {
+        self.enter_script();
+        let heard = self.frames[frame]
+            .realm
+            .service_event(&mut self.engine, kind, about, sent);
+        self.finish_task(frame, heard)
+    }
+
     pub fn describe(&mut self, id: &str) -> Option<(NodeKey, u8, String)> {
         stint_webapi::evaluation::describe(&self.frames[0].realm, &mut self.engine, id)
     }
@@ -568,6 +597,30 @@ impl Page {
         Ok(any)
     }
 
+    /// The styles a frame's scripts gave its document, which are not in it.
+    pub fn scripted(&mut self, frame: usize) -> crate::styles::Scripted {
+        let mut scripted = crate::styles::Scripted::default();
+        let Ok(JsValue::String(told)) =
+            self.eval_in(frame, "document.__stintScriptedStyles", "<styles>")
+        else {
+            return scripted;
+        };
+        let Ok((owned, adopted)) = serde_json::from_str::<(Vec<(usize, String)>, _)>(&told) else {
+            return scripted;
+        };
+        scripted.adopted = adopted;
+        scripted.owned = self.world_in(frame, |world| {
+            world.with_document(|document| {
+                let elements = document.elements_by_tag_name(document.document_node(), "style");
+                owned
+                    .into_iter()
+                    .filter_map(|(at, css)| Some((*elements.get(at)?, css)))
+                    .collect()
+            })
+        });
+        scripted
+    }
+
     pub fn log(&mut self, level: Level, text: impl Into<String>) {
         self.log_in(0, level, text);
     }
@@ -623,6 +676,7 @@ impl Page {
                 url,
                 shown_by: self.frames[frame].shown_by,
                 document,
+                styles: stint_dom::Styles::default(),
             });
         }
         (document, console, shown)

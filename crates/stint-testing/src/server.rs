@@ -50,6 +50,11 @@ pub enum Route {
         body: Vec<u8>,
         headers: Vec<(&'static str, String)>,
     },
+    /// What the handler answers: for a server that keeps state.
+    Answer {
+        content_type: &'static str,
+        handler: Handler,
+    },
     /// Wait, then answer 200 with an empty body.
     Delay { milliseconds: u64 },
     /// The file at the request's path under `root`, typed by its
@@ -57,7 +62,37 @@ pub enum Route {
     Directory { root: PathBuf },
 }
 
+/// Answers a request, given as `METHOD path`, its headers with their names in
+/// lower case, and its body, with a status and a text.
+#[derive(Clone)]
+pub struct Handler(Arc<Answers>);
+
+type Answers = dyn Fn(&str, &[(String, String)], &str) -> (u16, String) + Send + Sync;
+
+impl std::fmt::Debug for Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handler(..)")
+    }
+}
+
 impl Route {
+    pub fn answer(
+        handler: impl Fn(&str, &[(String, String)], &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
+        Self::Answer {
+            content_type: "text/plain",
+            handler: Handler(Arc::new(handler)),
+        }
+    }
+
+    /// The same answers, as another content type.
+    pub fn typed(mut self, as_type: &'static str) -> Self {
+        if let Self::Answer { content_type, .. } = &mut self {
+            *content_type = as_type;
+        }
+        self
+    }
+
     pub fn html(body: &str) -> Self {
         Self::Body {
             content_type: "text/html; charset=utf-8",
@@ -364,6 +399,18 @@ async fn serve_connection(mut stream: TcpStream, routes: Arc<HashMap<String, Rou
                         .map(|(name, value)| ((*name).to_owned(), value.clone())),
                 );
                 write(&mut stream, 200, &headers, body, false).await.is_ok()
+            }
+            Route::Answer {
+                content_type,
+                handler: Handler(answer),
+            } => {
+                let line = format!("{} {}", request.method, request.path);
+                let body = String::from_utf8_lossy(&request.body);
+                let (status, body) = answer(&line, &request.headers, &body);
+                let headers = [("content-type".to_owned(), (*content_type).to_owned())];
+                write(&mut stream, status, &headers, body.as_bytes(), false)
+                    .await
+                    .is_ok()
             }
             Route::Delay { milliseconds } => {
                 tokio::time::sleep(std::time::Duration::from_millis(*milliseconds)).await;

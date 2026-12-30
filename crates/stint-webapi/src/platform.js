@@ -136,6 +136,8 @@
     #pull() {
       if (!this.#started || this.#closing || this.#state !== 'readable' || !this.#source.pull) return;
       if (!this.#waiting.length && this.#queue.length >= this.#limit) return;
+      // A read that comes while the source is still at the last pull is not
+      // to be forgotten.
       if (this.#pulling) { this.#again = true; return; }
       this.#pulling = true;
       new Promise(done => done(this.#source.pull(this.#controller))).then(() => {
