@@ -96,6 +96,7 @@
     #reader = null;
     #started = false;
     #pulling = false;
+    #again = false;
     #limit;
     constructor(source = {}, {highWaterMark = 1} = {}) {
       this.#source = source ?? {};
@@ -132,13 +133,18 @@
       this.#reader?.settle(state, reason);
     }
     #pull() {
-      if (!this.#started || this.#pulling || this.#closing || this.#state !== 'readable' || !this.#source.pull) return;
+      if (!this.#started || this.#closing || this.#state !== 'readable' || !this.#source.pull) return;
       if (!this.#waiting.length && this.#queue.length >= this.#limit) return;
+      // A read that comes while the source is still at the last pull is not
+      // to be forgotten.
+      if (this.#pulling) { this.#again = true; return; }
       this.#pulling = true;
       const before = this.#queue.length + this.#waiting.length;
       new Promise(done => done(this.#source.pull(this.#controller))).then(() => {
         this.#pulling = false;
-        if (this.#queue.length + this.#waiting.length !== before) this.#pull();
+        const again = this.#again || this.#queue.length + this.#waiting.length !== before;
+        this.#again = false;
+        if (again) this.#pull();
       }, reason => this.#controller.error(reason));
     }
     #disturbed = false;
