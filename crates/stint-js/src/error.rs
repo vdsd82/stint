@@ -21,6 +21,9 @@ pub struct JsError {
     pub terminated: bool,
 }
 
+/// The value the last captured exception was.
+struct Thrown(v8::Global<v8::Value>);
+
 /// Collect whatever a `TryCatch` scope holds. Use it in place of a scope
 /// argument, so the TryCatch methods resolve:
 ///
@@ -73,8 +76,17 @@ impl JsError {
         }
         if let Some(exception) = exception {
             error.describe_value(scope, exception);
+            let kept = v8::Global::new(scope, exception);
+            scope.set_slot(Thrown(kept));
         }
         error
+    }
+
+    /// The value last captured on the isolate, which an `error` event
+    /// carries. Taken, so that it does not outlive its report.
+    pub fn take_thrown<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Value>> {
+        let Thrown(kept) = scope.remove_slot::<Thrown>()?;
+        Some(v8::Local::new(scope, &kept))
     }
 
     /// Fill `name` and `message` from an exception value.

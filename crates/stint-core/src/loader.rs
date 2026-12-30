@@ -1396,6 +1396,7 @@ impl LivePage<'_> {
                 budget: self.options.budget,
                 started: self.started,
                 cookies: self.page.world_in(frame, |world| world.cookies.clone()),
+                storage: self.page.world_in(frame, |world| world.storage.clone()),
                 timers: self.options.timers,
                 client: self.client.clone(),
                 io: self.io.clone(),

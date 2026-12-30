@@ -1894,6 +1894,7 @@ dependencies = [
  "base64",
  "btls",
  "cssparser",
+ "flate2",
  "fontdue",
  "html5ever",
  "png",

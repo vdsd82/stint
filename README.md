@@ -166,7 +166,7 @@ stint eval https://example.com --script 'indexedDB.databases()'
 - Dedicated workers run, each on a thread of its own, and end when their
   load does. Service workers answer a page's `fetch` and
   `XMLHttpRequest` calls, but not its navigations, scripts, styles or
-  images, and have no Cache API. Shared workers do not exist. See
+  images. Shared workers do not exist. See
   [service workers](#service-workers).
 - Layout is partial. The built-in renderer handles simple pages. For
   full CSS, screenshots use WebKit on macOS, or
@@ -753,15 +753,21 @@ service worker stays signed in.
   session: from page to page in a tab of `serve`, `mcp` or `cdp`, and
   among the URLs of one `fetch`. Nothing is written to disk. A session
   keeps up to 16 registrations.
+- `caches` is there for pages and workers alike: `open`, `match`, `has`,
+  `keys` and `delete`, and on a cache `add`, `addAll`, `put`, `match`,
+  `matchAll`, `keys` and `delete`, with `Vary` and the `ignore...` options.
+  Workbox's precaching works. Caches last as long as the session. An origin
+  may keep 64 MiB. A session may keep 256 MiB, past which the caches of the
+  origin used longest ago are dropped.
 - A load waits for a registration. It waits for `install` and `activate`
-  too when the page uses `ready` or listens for a change. Between loads a
-  worker rests once the `--timeout` of the last load is over.
+  too when the page uses `ready` or listens for a change, but for no more
+  than 2 seconds. A longer install goes on for as long as `--settle` keeps
+  the load, and in the session's next load. Between loads a worker rests
+  once the `--timeout` of the last load is over.
 
-Not supported: the Cache API (`caches` is undefined, so a worker that fills
-a cache in `install` fails to install), answering navigations, scripts,
-styles, images or a dedicated worker's requests, transferring a
-`MessagePort`, push, background sync, and the update check a browser makes
-on navigation.
+Not supported: answering navigations, scripts, styles, images or a dedicated
+worker's requests, transferring a `MessagePort`, push, background sync, and
+the update check a browser makes on navigation.
 
 ### Frames
 

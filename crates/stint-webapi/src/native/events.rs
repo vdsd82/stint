@@ -21,6 +21,7 @@ pub fn handler_at<'s>(
     target: Target,
     kind: &str,
 ) -> Result<Js<'s>, Thrown> {
+    crate::events::use_attribute_handlers(cx.scope_mut(), &[target], kind);
     let kept = cx.world().handler(target, kind);
     let scope = cx.scope_mut();
     let value = match kept {
@@ -51,6 +52,7 @@ pub fn set_handler_at<'s>(
 ) -> Result<(), Thrown> {
     let property = format!("on{kind}");
     let handler = interop::handler(cx.scope_mut(), value.0, &property, interface)?;
+    crate::events::use_attribute_handlers(cx.scope_mut(), &[target], kind);
     let mut world = cx.world_mut();
     let ids = world.handler_ids(target, kind);
     world.remove_listeners(target, kind, &ids);

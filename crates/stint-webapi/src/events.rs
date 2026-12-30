@@ -17,9 +17,10 @@ use crate::interop::{self, Args, PropArgs, Rv, Thrown, run, run_setter, world, w
 use crate::world::{EventData, Interface, Level, Listen, Listener, Target};
 
 /// The events every target has an `on*` property for.
-pub const HANDLED: [&str; 51] = [
+pub const HANDLED: [&str; 57] = [
     "abort",
     "auxclick",
+    "beforeunload",
     "blur",
     "change",
     "click",
@@ -48,6 +49,7 @@ pub const HANDLED: [&str; 51] = [
     "keyup",
     "load",
     "message",
+    "messageerror",
     "mousedown",
     "mouseenter",
     "mouseleave",
@@ -55,10 +57,13 @@ pub const HANDLED: [&str; 51] = [
     "mouseout",
     "mouseover",
     "mouseup",
+    "offline",
+    "online",
     "pagehide",
     "pageshow",
     "paste",
     "popstate",
+    "rejectionhandled",
     "reset",
     "resize",
     "scroll",
@@ -67,6 +72,7 @@ pub const HANDLED: [&str; 51] = [
     "storage",
     "submit",
     "toggle",
+    "unhandledrejection",
     "unload",
     "wheel",
 ];
@@ -107,7 +113,9 @@ fn on_getter<'s, 'i, 'a, 'r>(
         rv.set_null();
         return;
     };
-    match world(scope).handler(holder_target(scope, &args), kind) {
+    let target = holder_target(scope, &args);
+    use_attribute_handlers(scope, &[target], kind);
+    match world(scope).handler(target, kind) {
         Some(handler) => rv.set(interop::local(scope, &handler).cast()),
         None => rv.set_null(),
     }
@@ -131,6 +139,7 @@ fn on_setter<'s, 'i, 'a>(
             .as_ref()
             .map(|handler| interop::widen(scope, handler));
         let target = holder_target(scope, &args);
+        use_attribute_handlers(scope, &[target], kind);
         let mut world = world_mut(scope);
         let ids = world.handler_ids(target, kind);
         world.remove_listeners(target, kind, &ids);
@@ -287,6 +296,8 @@ pub fn retarget<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>
 /// One target's turn: which listeners, in which phase.
 struct Step {
     target: Target,
+    /// What `event.target` is here: the host, for what is in its shadow tree.
+    seen: Target,
     phase: u8,
     listeners: Vec<Listener>,
 }
@@ -298,7 +309,11 @@ pub fn dispatch(
     target: Target,
     event: NodeKey,
 ) -> Result<bool, Thrown> {
-    let path = path(scope, target);
+    let composed = world_mut(scope)
+        .event_mut(event)
+        .is_some_and(|data| data.composed);
+    let (path, seen): (Vec<Target>, Vec<Target>) =
+        path(scope, target, composed).into_iter().unzip();
     let (kind, bubbles) = {
         let mut world = world_mut(scope);
         let data = world
@@ -323,33 +338,26 @@ pub fn dispatch(
 
     use_attribute_handlers(scope, &path, &kind);
 
-    // Capturing goes down from the window to just above the target, the
-    // target's own listeners run, and bubbling goes back up when the event
-    // bubbles.
-    let ancestors = &path[1..];
+    // Capturing goes down from the window to the target, and bubbling goes
+    // back up when the event bubbles. A shadow tree's host is a target too,
+    // so its listeners run either way.
     let mut steps = Vec::with_capacity(path.len() * 2);
-    for step_target in ancestors.iter().rev() {
+    let turns = path.iter().zip(&seen);
+    for (target, seen) in turns.clone().rev() {
         steps.push(Step {
-            target: *step_target,
-            phase: 1,
-            listeners: world(scope).listeners(*step_target, &kind, true),
+            target: *target,
+            seen: *seen,
+            phase: if target == seen { 2 } else { 1 },
+            listeners: world(scope).listeners(*target, &kind, true),
         });
     }
-    // At the target, the order they were registered in decides, whatever
-    // their capture flag.
-    steps.push(Step {
-        target,
-        phase: 2,
-        listeners: world(scope).listeners_in_order(target, &kind),
-    });
-    if bubbles {
-        for step_target in ancestors {
-            steps.push(Step {
-                target: *step_target,
-                phase: 3,
-                listeners: world(scope).listeners(*step_target, &kind, false),
-            });
-        }
+    for (target, seen) in turns.filter(|(target, seen)| bubbles || target == seen) {
+        steps.push(Step {
+            target: *target,
+            seen: *seen,
+            phase: if target == seen { 2 } else { 3 },
+            listeners: world(scope).listeners(*target, &kind, false),
+        });
     }
 
     let mut stopped = false;
@@ -373,15 +381,32 @@ pub fn dispatch(
                 continue;
             }
             if let Some(data) = world_mut(scope).event_mut(event) {
+                data.target = Some(step.seen);
                 data.current_target = Some(step.target);
                 data.phase = step.phase;
                 data.in_passive_listener = listener.how.passive;
             }
-            let failed =
-                interop::call_listener(scope, &listener.callback, this.cast(), &[wrapper.cast()]);
+            let before = world_mut(scope).set_current_event(Some(event));
+            // `window.onerror` is given the parts of the event, and says
+            // `true` when it has dealt with the error.
+            let parts = (listener.how.handler && kind == "error" && step.target == Target::Window)
+                .then(|| error_parts(scope, wrapper))
+                .flatten();
+            let answer = interop::call_listener(
+                scope,
+                &listener.callback,
+                this.cast(),
+                parts.as_deref().unwrap_or(&[wrapper.cast()]),
+            );
+            world_mut(scope).set_current_event(before);
+            let cancels = matches!(
+                (&answer, parts.is_some()),
+                (Ok(Some(true)), true) | (Ok(Some(false)), false)
+            );
+            let failed = answer.map(|_| ());
             // A handler that returns `false` cancels the event, as setting
             // `returnValue` to `false` would.
-            if listener.how.handler && matches!(failed, Ok(true)) {
+            if listener.how.handler && cancels {
                 world_mut(scope).event_mut(event).map(EventData::cancel);
             }
             let terminated = failed.as_ref().is_err_and(|error| error.terminated);
@@ -390,7 +415,7 @@ pub fn dispatch(
             if let Err(error) = failed
                 && !terminated
             {
-                world_mut(scope).log(Level::Uncaught, format!("Uncaught {}", error.describe()));
+                crate::hooks::uncaught(scope, &error);
             }
             if let Some(data) = world_mut(scope).event_mut(event) {
                 data.in_passive_listener = false;
@@ -424,6 +449,21 @@ pub fn dispatch(
     Ok(prevented)
 }
 
+/// What `window.onerror` is called with: the message, script, line, column
+/// and error of an `ErrorEvent`. `None` for an event of another class.
+fn error_parts<'s>(
+    scope: &PinScope<'s, '_>,
+    event: Local<'s, v8::Object>,
+) -> Option<Vec<Local<'s, Value>>> {
+    if event.has(scope, interop::name(scope, "lineno").cast()) != Some(true) {
+        return None;
+    }
+    ["message", "filename", "lineno", "colno", "error"]
+        .into_iter()
+        .map(|part| event.get(scope, interop::name(scope, part).cast()))
+        .collect()
+}
+
 /// `(stopped, stopped immediately)`.
 fn flags(scope: &PinScope<'_, '_>, event: NodeKey) -> (bool, bool) {
     world(scope)
@@ -432,37 +472,49 @@ fn flags(scope: &PinScope<'_, '_>, event: NodeKey) -> (bool, bool) {
         .unwrap_or_default()
 }
 
-/// From the target up to the window. Every event has the whole path; one
-/// that does not bubble only skips the last phase.
-fn path(scope: &PinScope<'_, '_>, target: Target) -> Vec<Target> {
-    let mut path = vec![target];
-    if let Target::Node(key) = target {
-        let above: Vec<NodeKey> =
-            world(scope).with_document(|document| document.ancestors(key).collect());
-        path.extend(above.into_iter().map(Target::Node));
-        path.push(Target::Window);
+/// From the target up to the window, each with what the event's target is
+/// there. Every event has the whole path; one that does not bubble only
+/// skips the last phase. A composed event leaves a shadow tree by its host.
+fn path(scope: &PinScope<'_, '_>, target: Target, composed: bool) -> Vec<(Target, Target)> {
+    let mut path = vec![(target, target)];
+    let Target::Node(mut key) = target else {
+        return path;
+    };
+    let mut seen = target;
+    let world = world(scope);
+    let document = world.document_node();
+    loop {
+        let above: Vec<NodeKey> = world.with_document(|document| document.ancestors(key).collect());
+        path.extend(above.iter().map(|key| (Target::Node(*key), seen)));
+        let root = above.last().copied().unwrap_or(key);
+        // Only a node in the document has the window over it.
+        if root == document {
+            path.push((Target::Window, seen));
+            return path;
+        }
+        let Some(host) = world.shadow_host(root).filter(|_| composed) else {
+            return path;
+        };
+        key = host;
+        seen = Target::Node(host);
+        path.push((seen, seen));
     }
-    path
 }
 
 /// Compile and register `on*` attributes along the path, the first time an
-/// event of this kind arrives.
-fn use_attribute_handlers(scope: &mut PinScope<'_, '_>, path: &[Target], kind: &str) {
+/// event of this kind arrives or a script asks for the handler. One a
+/// script has since replaced or cleared stays so until the attribute changes.
+pub(crate) fn use_attribute_handlers(scope: &mut PinScope<'_, '_>, path: &[Target], kind: &str) {
+    let attribute = format!("on{kind}");
     for target in path.iter().copied() {
         let Target::Node(key) = target else {
             continue;
         };
-        let attribute = format!("on{kind}");
-        let source = {
-            let world = world(scope);
-            if world.handler_ids(target, kind).is_empty() {
-                world.with_document(|document| {
-                    document.attribute(key, &attribute).map(str::to_owned)
-                })
-            } else {
-                None
-            }
+        let Some(source) = world_mut(scope).changed_handler(key, &attribute) else {
+            continue;
         };
+        let ids = world(scope).handler_ids(target, kind);
+        world_mut(scope).remove_listeners(target, kind, &ids);
         let Some(source) = source else {
             continue;
         };

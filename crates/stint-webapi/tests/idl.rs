@@ -210,7 +210,13 @@ fn audit() -> String {
                         check(threw === 'TypeError: Illegal invocation', where + ' read on the prototype ' + (threw === '' ? 'did not throw' : 'threw ' + threw));
                     }}
                 }}
+                // What `controls.js` and `document.js` add prints as script: it is no binding of the IDL's.
+                const scripted = own => {{
+                    const {{value, get, set}} = Object.getOwnPropertyDescriptor(proto, own);
+                    return [value, get, set].some(fn => typeof fn === 'function' && !Function.prototype.toString.call(fn).includes('[native code]'));
+                }};
                 for (const own of Object.getOwnPropertyNames(proto)) {{
+                    if (scripted(own)) continue;
                     check(documented.has(own), info.name + '.prototype.' + own + ' is not in the IDL');
                 }}
                 // An iterable interface iterates as an array does.
@@ -445,7 +451,7 @@ fn accessors_are_where_a_browser_has_them() {
                 return JSON.stringify(out);
             })()"#
         ),
-        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
+        r#"[true,["function","get data",0,"function","set data",1],[false,true],["function",null,false,true],[false,true,0],"substringData","splitText,constructor,wholeText,ELEMENT_NODE,ATTRIBUTE_NODE,TEXT_NODE,CDATA_SECTION_NODE,ENTITY_REFERENCE_NODE,ENTITY_NODE,PROCESSING_INSTRUCTION_NODE,COMMENT_NODE,DOCUMENT_NODE,DOCUMENT_TYPE_NODE,DOCUMENT_FRAGMENT_NODE,NOTATION_NODE,DOCUMENT_POSITION_DISCONNECTED,DOCUMENT_POSITION_PRECEDING,DOCUMENT_POSITION_FOLLOWING,DOCUMENT_POSITION_CONTAINS,DOCUMENT_POSITION_CONTAINED_BY,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,assignedSlot","CharacterData","Text","Comment","ProcessingInstruction","DocumentType"]"#
     );
 }
 
@@ -1095,6 +1101,54 @@ fn the_mixins_reach_every_node_that_includes_them() {
 }
 
 #[test]
+fn a_node_that_moves_next_to_itself_is_not_lost() {
+    let mut page = Page::new("<html><body></body></html>");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const run = move => {
+                    const d = document.createElement('div');
+                    d.innerHTML = '<a></a><b></b><i></i>';
+                    move(d, ...d.children);
+                    return [...d.childNodes].map(n => n.localName || n.data).join('');
+                };
+                return JSON.stringify([
+                    run((d, a) => d.prepend(a)),
+                    run((d, a, b) => d.prepend(b, a)),
+                    run((d, a, b, i) => d.prepend(i, 'x', a)),
+                    run((d, a, b) => b.before(b)),
+                    run((d, a, b) => b.before('x', b, a)),
+                    run((d, a, b) => a.after(b)),
+                    run((d, a, b, i) => a.after(i, b)),
+                    run((d, a) => a.after(a)),
+                    run((d, a) => a.replaceWith(a)),
+                    run((d, a, b) => a.replaceWith(b)),
+                    run((d, a, b) => a.replaceWith(b, 'x', a)),
+                    run((d, a, b) => d.replaceChild(b, a)),
+                    run((d, a) => d.replaceChild(a, a)),
+                    run((d, a) => d.insertBefore(a, a)),
+                    run((d, a) => d.insertAdjacentElement('afterbegin', a)),
+                    run((d, a, b) => a.insertAdjacentElement('afterend', b)),
+                ]);
+            })()"#
+        ),
+        concat!(
+            r#"["abi","bai","ixab","abi","xbai","abi","aib","abi","abi","bi","bxai","#,
+            r#""bi","abi","abi","abi","abi"]"#
+        )
+    );
+}
+
+#[test]
+fn the_body_set_to_itself_stays() {
+    let mut page = Page::new("<html><head></head><body><p>x</p></body></html>");
+    assert_eq!(
+        page.json("document.body = document.body; document.documentElement.outerHTML"),
+        "<html><head></head><body><p>x</p></body></html>"
+    );
+}
+
+#[test]
 fn markup_is_read_and_written_as_a_whole() {
     let mut page = Page::new("<html><body><div id='d'><span>a</span>t</div></body></html>");
     assert_eq!(
@@ -1487,8 +1541,8 @@ fn a_listener_is_what_the_script_registered() {
             r#"EventListener'.","nothing was thrown: undefined","TypeError: Failed to exe"#,
             r#"cute 'addEventListener' on 'EventTarget': 2 arguments required, but only 1"#,
             r#" present.","TypeError: Failed to execute 'removeEventListener' on 'EventTa"#,
-            r#"rget': parameter 2 is not of type 'EventListener'."],"body-capture el-1 el"#,
-            r#"-capture el-2 el-once body-bubble","body-capture el-1 el-capture el-2",[tr"#,
+            r#"rget': parameter 2 is not of type 'EventListener'."],"body-capture el"#,
+            r#"-capture el-1 el-2 el-once body-bubble","body-capture el-capture el-1 el-2",[tr"#,
             r#"ue,false,false,true],1,0,[true,true],["TypeError: Failed to set the 'oncli"#,
             r#"ck' property on 'HTMLElement': The provided value is not of type 'Function"#,
             r#"'.","function","object","TypeError: Failed to set the 'onload' property on"#,

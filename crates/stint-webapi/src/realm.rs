@@ -209,23 +209,40 @@ impl Realm {
 
     /// Run every queued microtask, then say what promises were left
     /// rejected with nobody to catch them, as a browser does at the end of
-    /// its microtasks.
+    /// its microtasks. What the window's listeners for those then queue
+    /// runs too, but listeners that never stop failing wait their turn.
     pub fn run_microtasks(&self, engine: &mut Engine) {
+        for _ in 0..16 {
+            if !self.checkpoint(engine) {
+                break;
+            }
+        }
+    }
+
+    /// One round of it. Whether anything was reported.
+    fn checkpoint(&self, engine: &mut Engine) -> bool {
         engine.run_microtasks();
         let uncaught = engine.uncaught_errors();
-        if !uncaught.is_empty() {
+        let reported = !uncaught.is_empty();
+        if reported {
             self.with(engine, |scope| {
-                for text in uncaught {
-                    crate::interop::world_mut(scope).log(crate::world::Level::Uncaught, text);
+                for (text, value) in uncaught {
+                    let value = v8::Local::new(scope, &value);
+                    if !crate::hooks::error(scope, &text, None, Some(value)) {
+                        crate::interop::world_mut(scope).log(crate::world::Level::Uncaught, text);
+                    }
                 }
             });
         }
         let unhandled = engine.unhandled_rejections();
         if unhandled.is_empty() {
-            return;
+            return reported;
         }
         self.with(engine, |scope| {
             for rejection in unhandled {
+                if crate::hooks::rejection(scope, &rejection) {
+                    continue;
+                }
                 let mut error = stint_js::JsError::message("unknown reason");
                 if let Some(reason) = rejection.reason(scope) {
                     error.describe_value(scope, reason);
@@ -236,6 +253,13 @@ impl Realm {
                 );
             }
         });
+        true
+    }
+
+    /// Report an error no script caught: an `error` event at the window,
+    /// and the console unless a listener cancelled it.
+    pub fn report(&self, engine: &mut Engine, error: &JsError) {
+        self.with(engine, |scope| crate::hooks::uncaught(scope, error));
     }
 
     /// Fire an event the engine itself makes. `Ok(false)` when a listener
@@ -436,8 +460,8 @@ impl Realm {
                 let error = stint_js::caught!(tc);
                 stopped = error.terminated;
                 if !stopped {
-                    let text = format!("Uncaught {}", error.describe());
-                    crate::interop::world_mut(tc).log(crate::world::Level::Uncaught, text);
+                    tc.reset();
+                    crate::hooks::uncaught(tc, &error);
                 }
             }
         });
@@ -607,11 +631,9 @@ fn publish(scope: &mut PinScope<'_, '_>, templates: &Templates<'_>, worker: bool
         prototypes.push(Global::new(scope, prototype));
         instances.push(Global::new(scope, template.instance_template(scope)));
     }
-    crate::interop::world_mut(scope).install_interfaces(Interfaces::new(
-        prototypes,
-        constructors,
-        instances,
-    ));
+    let form = Global::new(scope, crate::builder::form_template(scope, templates));
+    crate::interop::world_mut(scope)
+        .install_interfaces(Interfaces::new(prototypes, constructors, instances).with_form(form));
     crate::bindings::publish(scope, templates);
     crate::dom_exception::publish(scope, templates);
     if worker {

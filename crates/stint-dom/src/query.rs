@@ -127,6 +127,7 @@ impl SelectorList {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.scope_element = scope(document, root);
         candidates(document, root)
             .find(|node| document.is_element(*node) && self.matches(document, *node, &mut context))
     }
@@ -142,6 +143,7 @@ impl SelectorList {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.scope_element = scope(document, root);
         candidates(document, root)
             .filter(|node| {
                 document.is_element(*node) && self.matches(document, *node, &mut context)
@@ -195,6 +197,21 @@ impl SelectorList {
         document.is_element(node) && self.matches(document, node, &mut context)
     }
 
+    /// The same, where `:scope` is the element a script asked on.
+    pub fn matches_in(&self, document: &Document, node: NodeKey, asked: NodeKey) -> bool {
+        let mut caches = SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            selector_quirks(document),
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        context.scope_element = scope(document, asked);
+        document.is_element(node) && self.matches(document, node, &mut context)
+    }
+
     fn matches(
         &self,
         document: &Document,
@@ -221,6 +238,15 @@ pub(crate) enum RuleKey {
 /// `root` itself, then everything below it in tree order.
 fn candidates(document: &Document, root: NodeKey) -> impl Iterator<Item = NodeKey> + '_ {
     std::iter::once(root).chain(document.subtree(root))
+}
+
+/// What `:scope` stands for: the element asked, or for a document the root
+/// element, which is what no scope means.
+fn scope(document: &Document, key: NodeKey) -> Option<OpaqueElement> {
+    let element = Elem { document, key };
+    document
+        .is_element(key)
+        .then(|| selectors::Element::opaque(&element))
 }
 
 fn selector_quirks(document: &Document) -> SelectorQuirks {

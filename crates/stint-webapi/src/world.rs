@@ -549,12 +549,18 @@ impl Interface {
     }
 }
 
+/// Elements by a name, each with whether that is its `name`, not its `id`.
+type Names = HashMap<String, Vec<(NodeKey, bool)>>;
+
 /// The prototypes and templates a realm built, kept for making wrappers.
 pub struct Interfaces {
     prototypes: Vec<Global<Object>>,
     constructors: Vec<Global<Function>>,
     /// The instance templates, which carry each interface's property handlers.
     instances: Vec<Global<ObjectTemplate>>,
+    /// The instance template of a form or a select, which answers to its
+    /// fields' names and positions.
+    form: Option<Global<ObjectTemplate>>,
 }
 
 impl Interfaces {
@@ -571,7 +577,18 @@ impl Interfaces {
             prototypes,
             constructors,
             instances,
+            form: None,
         }
+    }
+
+    /// Note the template a form or a select is made from.
+    pub(crate) fn with_form(mut self, form: Global<ObjectTemplate>) -> Self {
+        self.form = Some(form);
+        self
+    }
+
+    pub(crate) fn form(&self) -> Option<Global<ObjectTemplate>> {
+        self.form.clone()
     }
 
     pub fn prototype(&self, interface: Interface) -> Global<Object> {
@@ -689,6 +706,8 @@ pub struct World {
     pub handles: HashMap<String, v8::Global<v8::Value>>,
     pub modules: crate::modules::Graph,
     pub storage: crate::storage::Storage,
+    /// The caches its scripts have open, by the number they know each by.
+    pub(crate) open_caches: Vec<crate::caches::Kept>,
     /// The session's cookies, if it keeps any.
     pub cookies: Option<std::sync::Arc<dyn crate::cookies::Cookies>>,
     pub requests: std::collections::VecDeque<crate::resources::Pending>,
@@ -737,6 +756,18 @@ pub struct World {
     /// `document.write` output waiting for the parser.
     writes: Vec<String>,
     current_script: Option<NodeKey>,
+    /// The event a listener is being run for, for `window.event`.
+    current_event: Option<NodeKey>,
+    /// Whether a form's fields are being looked up, by script that must see
+    /// the form's own members.
+    pub(crate) finding_field: std::cell::Cell<bool>,
+    /// The element each shadow root hangs off.
+    shadow_hosts: HashMap<NodeKey, NodeKey>,
+    /// The `on*` attributes made into handlers, each with its source.
+    handler_sources: HashMap<NodeKey, Vec<(String, String)>>,
+    /// The elements by `id` and by `name`, and the document version that
+    /// was true of. A page asks for globals that are not there often.
+    names: std::cell::RefCell<Option<(u64, Names)>>,
     external: HashMap<NodeKey, String>,
     listeners: HashMap<(Target, String), Vec<Listener>>,
     next_listener: u64,
@@ -779,6 +810,7 @@ impl World {
             service: Default::default(),
             workers_allowed: true,
             storage: Default::default(),
+            open_caches: Vec::new(),
             cookies: None,
             referrer: options.referrer.clone(),
             user_agent: options.user_agent.clone(),
@@ -802,6 +834,11 @@ impl World {
             queued: Vec::new(),
             writes: Vec::new(),
             current_script: None,
+            current_event: None,
+            handler_sources: HashMap::new(),
+            finding_field: std::cell::Cell::new(false),
+            shadow_hosts: HashMap::new(),
+            names: std::cell::RefCell::default(),
             external: HashMap::new(),
             listeners: HashMap::new(),
             next_listener: 1,
@@ -1084,6 +1121,142 @@ impl World {
 
     pub fn set_current_script(&mut self, key: Option<NodeKey>) {
         self.current_script = key;
+    }
+
+    /// The code of an inline classic script a script inserted, which is
+    /// then taken to have run. `None` for any other: an external one, a
+    /// module, and one with no code yet, which waits for some.
+    pub(crate) fn take_inline_script(&mut self, key: NodeKey) -> Option<String> {
+        let script = self.script(key)?;
+        let Source::Inline(code) = script.source else {
+            return None;
+        };
+        if script.kind != ScriptKind::Classic || code.is_empty() {
+            return None;
+        }
+        self.queued.retain(|queued| *queued != key);
+        self.started.insert(key);
+        Some(code)
+    }
+
+    /// Take the scripts at and below `root` to have run: those that came
+    /// as markup, which a browser never runs.
+    pub(crate) fn silence_scripts(&mut self, root: NodeKey) {
+        let scripts = self.with_document(|document| document.elements_by_tag_name(root, "script"));
+        self.started.extend(scripts);
+    }
+
+    /// Whether a field of the form `form` may be called `name`. The fields
+    /// are those inside it, and any that name it, which are looked for only
+    /// when it can be named.
+    pub(crate) fn has_field(&self, form: NodeKey, name: &str) -> bool {
+        const FIELDS: [&str; 8] = [
+            "button", "fieldset", "img", "input", "object", "output", "select", "textarea",
+        ];
+        self.with_document(|document| {
+            if name.is_empty() || !document.is_html_element(form, "form") {
+                return false;
+            }
+            let called = |key: &NodeKey| {
+                ["name", "id"]
+                    .iter()
+                    .any(|attribute| document.attribute(*key, attribute) == Some(name))
+                    && FIELDS.iter().any(|tag| document.is_html_element(*key, tag))
+            };
+            document.subtree(form).any(|key| called(&key))
+                || document.attribute(form, "id").is_some_and(|id| {
+                    document
+                        .subtree(document.document_node())
+                        .any(|key| document.attribute(key, "form") == Some(id) && called(&key))
+                })
+        })
+    }
+
+    pub(crate) fn add_shadow_root(&mut self, root: NodeKey, host: NodeKey) {
+        self.shadow_hosts.insert(root, host);
+    }
+
+    pub(crate) fn shadow_host(&self, root: NodeKey) -> Option<NodeKey> {
+        self.shadow_hosts.get(&root).copied()
+    }
+
+    /// The source of the `on*` attribute, if it is not the one last asked
+    /// for here: `Some(None)` when the attribute has gone.
+    pub(crate) fn changed_handler(
+        &mut self,
+        key: NodeKey,
+        attribute: &str,
+    ) -> Option<Option<String>> {
+        let now =
+            self.with_document(|document| document.attribute(key, attribute).map(str::to_owned));
+        let known = self
+            .handler_sources
+            .get(&key)
+            .and_then(|known| known.iter().find(|(name, _)| name == attribute));
+        if known.map(|(_, source)| source) == now.as_ref() {
+            return None;
+        }
+        let sources = self.handler_sources.entry(key).or_default();
+        sources.retain(|(name, _)| name != attribute);
+        if let Some(source) = &now {
+            sources.push((attribute.to_owned(), source.clone()));
+        }
+        Some(now)
+    }
+
+    /// The event a listener is being run for. The answer is the one before.
+    pub(crate) fn set_current_event(&mut self, event: Option<NodeKey>) -> Option<NodeKey> {
+        std::mem::replace(&mut self.current_event, event)
+    }
+
+    pub(crate) fn current_event(&self) -> Option<NodeKey> {
+        self.current_event
+    }
+
+    /// The elements a script may call by `name` alone, in document order:
+    /// on the window, those with that `id` and the forms, images and
+    /// embeds with that `name`; on the document, only the latter.
+    pub(crate) fn named_elements(&self, name: &str, of_document: bool) -> Vec<NodeKey> {
+        self.with_document(|document| {
+            let mut names = self.names.borrow_mut();
+            let version = document.version();
+            if names.as_ref().is_none_or(|(seen, _)| *seen != version) {
+                let mut found = Names::default();
+                for key in document.subtree(document.document_node()) {
+                    if !document.is_element(key) {
+                        continue;
+                    }
+                    let id = document.attribute(key, "id").filter(|id| !id.is_empty());
+                    let called = document.attribute(key, "name").filter(|name| {
+                        !name.is_empty()
+                            && ["form", "img", "embed", "object"]
+                                .iter()
+                                .any(|tag| document.is_html_element(key, tag))
+                    });
+                    if let Some(called) = called {
+                        found
+                            .entry(called.to_owned())
+                            .or_default()
+                            .push((key, true));
+                    }
+                    if let Some(id) = id.filter(|id| called != Some(id)) {
+                        found.entry(id.to_owned()).or_default().push((key, false));
+                    }
+                }
+                *names = Some((version, found));
+            }
+            names
+                .as_ref()
+                .and_then(|(_, names)| names.get(name))
+                .map(|found| {
+                    found
+                        .iter()
+                        .filter(|(_, called)| *called || !of_document)
+                        .map(|(key, _)| *key)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Queue text for the parser's input, as `document.write` does.

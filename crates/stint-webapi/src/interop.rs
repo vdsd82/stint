@@ -1003,12 +1003,25 @@ fn wrap<'s>(
     if let Some(wrapper) = WrapperTable::<Tagged>::get(scope, (tag, key)) {
         return Some(wrapper);
     }
-    let template = {
+    let (template, prototype) = {
         let world = world(scope);
         let set = world.interfaces()?;
-        set.instance(interface)
+        // A form answers to the names of its fields, and a select to the
+        // positions of its options. They have a template of their own, so
+        // that no other element pays for the asking.
+        let fields = interface == Interface::HtmlElement
+            && world.with_document(|document| {
+                document.is_html_element(key, "form") || document.is_html_element(key, "select")
+            });
+        match set.form().filter(|_| fields) {
+            Some(form) => (form, Some(set.prototype(interface))),
+            None => (set.instance(interface), None),
+        }
     };
     let wrapper = instance(scope, &template)?;
+    if let Some(prototype) = prototype {
+        wrapper.set_prototype(scope, local(scope, &prototype).cast())?;
+    }
     if !store(wrapper, scope, tag, key) {
         return None;
     }
@@ -1102,16 +1115,16 @@ pub fn call<'s>(
 }
 
 /// Call a listener and hold on to an exception instead of letting it loose.
-/// Whether it returned `false`, which is how an `on*` handler says no.
+/// The boolean it returned, if it did, which is how an `on*` handler says no.
 pub fn call_listener<'s>(
     scope: &mut PinScope<'s, '_>,
     function: &Global<v8::Function>,
     this: Local<'s, Value>,
     args: &[Local<'s, Value>],
-) -> Result<bool, JsError> {
+) -> Result<Option<bool>, JsError> {
     v8::tc_scope!(let tc, scope);
     match call(tc, function, this, args) {
-        Some(value) => Ok(value.is_false()),
+        Some(value) => Ok(value.is_boolean().then(|| value.is_true())),
         None => Err(stint_js::caught!(tc)),
     }
 }

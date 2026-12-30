@@ -561,3 +561,193 @@ say(await get('/x'));"
         ["200 v0 true 200 v0", "200 v1"]
     );
 }
+
+#[test]
+fn a_cache_keeps_what_a_browser_keeps() {
+    let pages = Pages::new();
+    let server = pages.server(vec![("/", page(include_str!("caches.js")))]);
+    assert_eq!(
+        pages.lines(&server.url("/")),
+        [
+            "true [object CacheStorage] TypeError",
+            "true true false",
+            "201 Made 1 default first",
+            "201 first | nothing | 201 first",
+            "/b /a?x=1 | 200 second | 2",
+            "TypeError nothing 200 b",
+            "200 bonjour nothing 200 hello 2 en,fr",
+            "TypeError TypeError TypeError TypeError TypeError gave undefined",
+            "true  true false",
+            "0,255,10,13",
+            "one,two 200 b 200 two 200 from two nothing",
+            "true false 200 b nothing 0",
+        ]
+    );
+}
+
+/// What Workbox does: everything put by in `install`, old caches dropped in
+/// `activate`, and requests answered from the cache first.
+#[test]
+fn a_worker_that_fills_a_cache_installs_and_answers_from_it() {
+    let pages = Pages::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let counted = |text: &'static str| {
+        let asked = Arc::clone(&asked);
+        Route::answer(move |line, _, _| {
+            asked.lock().unwrap().push(line.to_owned());
+            (200, text.to_owned())
+        })
+    };
+    let server = pages.server(vec![
+        (
+            "/",
+            page(&format!(
+                "await (await caches.open('v0')).put('/old', new Response('old'));
+{CONTROLLED}
+say(await get('/a'), await get('/b'), await get('/a'), await get('/c'), await get('/c'));
+say(await caches.keys(), await caches.match('/old'));"
+            )),
+        ),
+        (
+            "/next",
+            page("say(await get('/a'), await get('/c'), await caches.match('/b').then(r => r.text()));"),
+        ),
+        ("/a", counted("a")),
+        ("/b", counted("b")),
+        ("/c", counted("c")),
+        (
+            "/sw.js",
+            Route::script(
+                "oninstall = e => e.waitUntil(caches.open('v1').then(c => c.addAll(['/a', '/b'])).then(skipWaiting));
+onactivate = e => e.waitUntil((async () => {
+  for (const name of await caches.keys()) if (name !== 'v1') await caches.delete(name);
+  await clients.claim();
+})());
+onfetch = e => e.respondWith((async () => {
+  const kept = await caches.match(e.request);
+  if (kept) return kept;
+  const answer = await fetch(e.request);
+  const cache = await caches.open('v1');
+  e.waitUntil(cache.put(e.request, answer.clone()));
+  return answer;
+})());",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        pages.lines(&server.url("/")),
+        ["200 a 200 b 200 a 200 c 200 c", "v1 "]
+    );
+    assert_eq!(pages.lines(&server.url("/next")), ["200 a 200 c b"]);
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, ["GET /a", "GET /b", "GET /c"]);
+    // Another session has none of it.
+    let other = Pages::new();
+    assert_eq!(
+        other.lines(&server.url("/next")),
+        ["threw TypeError: Cannot read properties of undefined (reading 'text')"]
+    );
+}
+
+#[test]
+fn add_all_keeps_every_answer_or_none() {
+    let pages = Pages::new();
+    let other = pages.server(vec![("/open", Route::text("text/plain", "not for you"))]);
+    let server = pages.server(vec![
+        (
+            "/",
+            page(&format!(
+                "const cache = await caches.open('one');
+const name = promise => promise.then(value => 'gave ' + value, error => error.name);
+say(await name(cache.addAll(['/a', '/gone'])), (await cache.keys()).length);
+say(await name(cache.addAll(['/a', '/a'])), (await cache.keys()).length);
+say(await name(cache.add(new Request('/a', {{method: 'POST'}}))), await name(cache.add('{0}/open')));
+say(await name(cache.add(new Request('{0}/open', {{mode: 'no-cors'}}))), (await cache.keys()).length);
+await cache.put('{0}/open', await fetch('{0}/open', {{mode: 'no-cors'}}));
+const opaque = await cache.match('{0}/open');
+say(opaque.type, opaque.status, await opaque.text() === '');
+window.fetch = () => {{ throw new Error('not this one'); }};
+say(await name(cache.addAll(['/a', '/b'])), (await cache.keys()).length);
+const worker = new Worker('/worker.js');
+say(await new Promise(done => {{ worker.onmessage = e => done(e.data); }}));",
+                other.base()
+            )),
+        ),
+        ("/a", Route::text("text/plain", "a")),
+        ("/b", Route::text("text/plain", "b")),
+        (
+            "/worker.js",
+            Route::script("caches.match('/b').then(r => r.text()).then(postMessage);"),
+        ),
+    ]);
+    assert_eq!(
+        pages.lines(&server.url("/")),
+        [
+            "TypeError 0",
+            "InvalidStateError 0",
+            "TypeError TypeError",
+            "TypeError 0",
+            "opaque 0 true",
+            "gave undefined 3",
+            "b",
+        ]
+    );
+}
+
+/// As with a site of hundreds of files to put by: the page is done long
+/// before they are.
+#[test]
+fn a_long_install_holds_up_no_page_and_goes_on_in_the_next() {
+    let mut pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/",
+            page(
+                "sw.ready.then(() => say('ready')); await sw.register('/sw.js'); say('registered');",
+            ),
+        ),
+        (
+            "/next",
+            page("await sw.ready; say(await caches.match('/slow').then(r => r.text()));"),
+        ),
+        (
+            "/slow",
+            Route::answer(|_, _, _| {
+                std::thread::sleep(Duration::from_secs(4));
+                (200, "at last".to_owned())
+            }),
+        ),
+        (
+            "/sw.js",
+            Route::script(
+                "oninstall = e => e.waitUntil(caches.open('all').then(cache => cache.add('/slow')));",
+            ),
+        ),
+    ]);
+    let began = Instant::now();
+    assert_eq!(pages.lines(&server.url("/")), ["registered"]);
+    assert!(began.elapsed() < Duration::from_secs(4));
+    pages.options.settle = Duration::from_secs(20);
+    assert_eq!(pages.lines(&server.url("/next")), ["at last"]);
+    // The settle time is a limit: the load was over once the worker was.
+    assert!(began.elapsed() < Duration::from_secs(12));
+}
+
+#[test]
+fn a_worker_the_page_has_not_looked_at_yet_is_as_far_as_it_has_got() {
+    let mut pages = Pages::new();
+    let server = pages.server(vec![
+        (
+            "/",
+            page(
+                "const r = await sw.register('/sw.js');
+await new Promise(done => setTimeout(done, 300));
+say(r.active.state, (await sw.ready) === r);",
+            ),
+        ),
+        ("/sw.js", Route::script("oninstall = () => {};")),
+    ]);
+    pages.options.settle = Duration::from_secs(10);
+    assert_eq!(pages.lines(&server.url("/")), ["activated true"]);
+}

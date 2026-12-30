@@ -272,11 +272,11 @@ fn an_inline_script_a_script_inserts_runs_at_once() {
     )]);
     let outcome = pages.load(&server.url("/page"), Options::default());
     assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
-    // Once the script that inserted it is done, and before the parser has
+    // Before the call that inserted it returns, and before the parser has
     // moved on: the paragraph after it is not there yet.
     assert_eq!(
         said(&outcome),
-        ["after inserting", "from the inserted script 2"]
+        ["from the inserted script 2", "after inserting"]
     );
 }
 
@@ -1622,4 +1622,40 @@ fn native_canvas_paths_animations_and_webcrypto() {
             "{expected} missing from {lines:?}"
         );
     }
+}
+
+#[test]
+fn a_clone_of_a_long_response_is_read_to_its_end() {
+    let pages = Pages::new();
+    let long = "0123456789".repeat(100_000);
+    let server = pages.server(vec![
+        (
+            "/",
+            Route::html(
+                "<script>(async () => {
+  const size = async response => (await response.arrayBuffer()).byteLength;
+  const first = await fetch('/long');
+  console.log(await size(first.clone()), await size(first));
+  const second = await fetch('/long');
+  second.clone();
+  console.log(await size(second));
+  const third = await fetch('/long');
+  console.log(...await Promise.all([third.clone(), third.clone(), third].map(size)));
+})();</script>",
+            ),
+        ),
+        ("/long", Route::text("text/plain", &long)),
+    ]);
+    let outcome = pages.load(
+        &server.url("/"),
+        Options {
+            settle: Duration::from_secs(5),
+            ..Options::default()
+        },
+    );
+    assert_eq!(outcome.state, LoadState::Loaded, "{:?}", outcome.error);
+    assert_eq!(
+        said(&outcome),
+        ["1000000 1000000", "1000000", "1000000 1000000 1000000"]
+    );
 }

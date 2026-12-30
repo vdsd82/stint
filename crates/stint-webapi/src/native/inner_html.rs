@@ -12,6 +12,7 @@ pub fn set_inner_html(cx: &mut Cx<'_, '_, '_>, this: NodeKey, html: String) -> R
     // Scripts inserted as markup remain inert.
     let parsed = fragment(cx, this, &html);
     let children = fragment_children(&parsed);
+    let mut scripts = Vec::new();
     cx.change(|document| {
         // A template's markup is its contents, not its children.
         let this = document.ensure_template_contents(this).unwrap_or(this);
@@ -19,10 +20,19 @@ pub fn set_inner_html(cx: &mut Cx<'_, '_, '_>, this: NodeKey, html: String) -> R
         for child in &children {
             if let Some(copy) = import_subtree(document, &parsed, *child) {
                 document.append_child(this, copy);
+                scripts.push(copy);
             }
         }
     });
+    silence(cx, &scripts);
     Ok(())
+}
+
+/// Take the scripts of the markup to have run: they never do.
+pub(crate) fn silence(cx: &mut Cx<'_, '_, '_>, roots: &[NodeKey]) {
+    for root in roots {
+        cx.world_mut().silence_scripts(*root);
+    }
 }
 
 pub(crate) fn fragment(cx: &mut Cx<'_, '_, '_>, parent: NodeKey, html: &str) -> Document {

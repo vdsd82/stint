@@ -65,6 +65,23 @@ pub fn install(scope: &PinScope<'_, '_, ()>, templates: &Templates<'_>) {
     window.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new().getter(interop::item(frame_at)),
     );
+    // `window.menu` is the element whose `id` that is, as long as nothing
+    // else is called so.
+    window.set_named_property_handler(
+        v8::NamedPropertyHandlerConfiguration::new()
+            .getter(interop::asked(element_named))
+            .flags(
+                v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
+                    | v8::PropertyHandlerFlags::NON_MASKING,
+            ),
+    );
+    accessor(
+        scope,
+        window,
+        "event",
+        crate::hooks::current_event,
+        event_set,
+    );
     readonly(scope, window, "origin", origin_get);
     readonly(scope, window, "status", status_get);
 
@@ -427,6 +444,42 @@ fn frame_at<'s, 'i, 'a, 'r>(
     };
     rv.set(frames::reach(scope, frame.realm).cast());
     v8::Intercepted::kYes
+}
+
+/// `window.menu`: the window of the frame of that name, or the elements
+/// the page gave it to.
+fn element_named<'s, 'i, 'a, 'r>(
+    scope: &mut PinScope<'s, 'i>,
+    name: Local<'a, v8::Name>,
+    _args: PropArgs<'a>,
+    mut rv: ReturnValue<'r, v8::Value>,
+) -> v8::Intercepted {
+    // Nothing of the page is there while the realm is being made.
+    if interop::world(scope).interfaces().is_none() {
+        return v8::Intercepted::kNo;
+    }
+    let name = name.to_rust_string_lossy(scope);
+    match crate::hooks::named(scope, &name, false) {
+        Some(value) => {
+            rv.set(value);
+            v8::Intercepted::kYes
+        }
+        None => v8::Intercepted::kNo,
+    }
+}
+
+/// `event` may be written over, as a page's own `var event` does.
+fn event_set<'s, 'i, 'a>(
+    scope: &mut PinScope<'s, 'i>,
+    name: Local<'a, v8::Name>,
+    value: Local<'a, Value>,
+    _args: PropArgs<'a>,
+    _rv: ReturnValue<()>,
+) {
+    let global = interop::window(scope);
+    let name = interop::name(scope, &name.to_rust_string_lossy(scope));
+    let value = Local::new(scope, value);
+    let _ = global.define_own_property(scope, name, value, v8::PropertyAttribute::NONE);
 }
 
 // ---- Timers ----

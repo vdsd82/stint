@@ -110,6 +110,7 @@
           const next = stream.#waiting.shift();
           if (next) next.resolve({value, done: false});
           else stream.#queue.push(value);
+          stream.#pull();
         },
         close() {
           if (stream.#state !== 'readable' || stream.#closing) throw new TypeError('The stream is closed');
@@ -123,6 +124,7 @@
         reason => this.#controller.error(reason));
     }
     #closing = false;
+    #again = false;
     #finish(state, reason) {
       this.#state = state;
       this.#error = reason;
@@ -132,13 +134,15 @@
       this.#reader?.settle(state, reason);
     }
     #pull() {
-      if (!this.#started || this.#pulling || this.#closing || this.#state !== 'readable' || !this.#source.pull) return;
+      if (!this.#started || this.#closing || this.#state !== 'readable' || !this.#source.pull) return;
       if (!this.#waiting.length && this.#queue.length >= this.#limit) return;
+      // A read that comes while the source is still at the last pull is not
+      // to be forgotten.
+      if (this.#pulling) { this.#again = true; return; }
       this.#pulling = true;
-      const before = this.#queue.length + this.#waiting.length;
       new Promise(done => done(this.#source.pull(this.#controller))).then(() => {
         this.#pulling = false;
-        if (this.#queue.length + this.#waiting.length !== before) this.#pull();
+        if (this.#again) { this.#again = false; this.#pull(); }
       }, reason => this.#controller.error(reason));
     }
     #disturbed = false;
@@ -192,15 +196,14 @@
     tee() {
       const reader = this.getReader();
       const controllers = [];
-      let reading = false;
-      const pull = async () => {
-        if (reading) return;
-        reading = true;
+      let reading = null;
+      const pull = () => reading ??= read();
+      const read = async () => {
         try {
           const {value, done} = await reader.read();
           for (const c of controllers) if (c.live) done ? c.close() : c.enqueue(value);
         } catch (reason) { for (const c of controllers) c.error(reason); }
-        reading = false;
+        reading = null;
       };
       const branch = () => new ReadableStream({
         start(c) { this.c = {live: true, close: () => c.close(), enqueue: v => c.enqueue(v), error: e => c.error(e)}; controllers.push(this.c); },
@@ -308,7 +311,10 @@
           try { await (transformer.transform ? transformer.transform(chunk, controller) : out.enqueue(chunk)); }
           catch (reason) { out.error(reason); throw reason; }
         },
-        close: async () => { await transformer.flush?.(controller); out.close(); },
+        close: async () => {
+          try { await transformer.flush?.(controller); } catch (reason) { out.error(reason); throw reason; }
+          out.close();
+        },
         abort: reason => out.error(reason),
       });
     }
@@ -594,6 +600,28 @@
     port2 = new MessagePort();
     constructor() { MessagePort.link(this.port1, this.port2); }
   }
+  // The channels of one name in this realm. Other tabs are other pages.
+  const channels = new Map();
+  class BroadcastChannel extends EventTarget {
+    onmessage = null;
+    onmessageerror = null;
+    #closed = false;
+    constructor(name) {
+      super();
+      this.name = String(name);
+      if (!channels.has(this.name)) channels.set(this.name, new Set());
+      channels.get(this.name).add(this);
+    }
+    postMessage(data) {
+      if (this.#closed) throw new DOMException('The channel is closed', 'InvalidStateError');
+      for (const other of channels.get(this.name)) {
+        if (other === this) continue;
+        const copy = structuredClone(data);
+        setTimeout(() => { if (!other.#closed) other.dispatchEvent(new eventClasses.MessageEvent('message', {data: copy, origin: globalThis.origin ?? location.origin})); }, 0);
+      }
+    }
+    close() { this.#closed = true; channels.get(this.name).delete(this); }
+  }
   let blobBytes;
   class Blob {
     #bytes;
@@ -619,7 +647,10 @@
   // What `URL.createObjectURL` keeps of a `Blob`: its bytes and its type,
   // or nothing for what is not one. The native `URL` asks with it.
   const blobOf = blob => blob instanceof Blob ? [blobBytes(blob), blob.type] : null;
+  for (const [name, made] of Object.entries({Blob}))
+    Object.defineProperty(made.prototype, Symbol.toStringTag, {value: name, configurable: true});
   class File extends Blob {
+    get [Symbol.toStringTag]() { return 'File'; }
     constructor(parts, name, options = {}) {
       super(parts, options);
       this.name = String(name);
@@ -661,7 +692,16 @@
   }
   class DataTransfer {
     #files = [];
+    #kept = new Map();
+    dropEffect = 'none';
+    effectAllowed = 'none';
     get files() { return new FileList(fileToken, this.#files); }
+    get types() { return [...this.#kept.keys(), ...this.#files.length ? ['Files'] : []]; }
+    #name(type) { type = String(type).toLowerCase(); return type === 'text' ? 'text/plain' : type === 'url' ? 'text/uri-list' : type; }
+    setData(type, data) { this.#kept.set(this.#name(type), String(data)); }
+    getData(type) { return this.#kept.get(this.#name(type)) ?? ''; }
+    clearData(type) { if (type === undefined) this.#kept.clear(); else this.#kept.delete(this.#name(type)); }
+    setDragImage() {}
     constructor() {
       const files = this.#files;
       this.items = {
@@ -787,7 +827,7 @@
 
   return {
     bodyOf, blobOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
-    AbortController, AbortSignal, MessageChannel, MessagePort, structuredClone, reportError,
+    AbortController, AbortSignal, MessageChannel, MessagePort, BroadcastChannel, structuredClone, reportError,
     Blob, File, FileReader, FileList, DataTransfer, FormData, ResizeObserver, WebSocket, Worker, Image, Option, ...eventClasses,
   };
 })

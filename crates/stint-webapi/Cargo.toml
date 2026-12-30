@@ -12,6 +12,7 @@ tempfile = "3"
 fontdue = { version = "0.9", default-features = false, features = ["std"] }
 base64 = "0.22"
 png = "0.18"
+flate2 = "1.1"
 ring = "0.17"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 btls = "0.5.6"

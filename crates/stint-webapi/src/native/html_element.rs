@@ -75,7 +75,21 @@ pub fn get_inner_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, 
 }
 
 pub fn set_inner_text(cx: &mut Cx<'_, '_, '_>, this: NodeKey, value: String) -> Result<(), Thrown> {
-    cx.change(|document| document.set_text_content(this, &value));
+    // Each line break of the text is a `br`.
+    let value = value.replace("\r\n", "\n").replace('\r', "\n");
+    cx.change(|document| {
+        document.clear_children(this);
+        for (index, line) in value.split('\n').enumerate() {
+            if index > 0 {
+                let br = document.create_element(stint_dom::html_name("br"));
+                document.append_child(this, br);
+            }
+            if !line.is_empty() {
+                let text = document.create_text_node(line);
+                document.append_child(this, text);
+            }
+        }
+    });
     Ok(())
 }
 
@@ -377,7 +391,7 @@ reflected! {
     get_start, set_start: String = text / write_text (Reflected::Text("start"));
     get_step, set_step: String = text / write_text (Reflected::Text("step"));
     get_target, set_target: String = text / write_text (Reflected::Text("target"));
-    get_type, set_type: String = text / write_text (Reflected::Text("type"));
+    get_type_attribute, set_type: String = text / write_text (Reflected::Text("type"));
     get_use_map, set_use_map: String = text / write_text (Reflected::Text("usemap"));
     get_width, set_width: String = text / write_text (Reflected::Text("width"));
     get_async, set_async: bool = boolean / write_boolean (Reflected::Bool("async"));
@@ -394,6 +408,59 @@ reflected! {
     get_read_only, set_read_only: bool = boolean / write_boolean (Reflected::Bool("readonly"));
     get_required, set_required: bool = boolean / write_boolean (Reflected::Bool("required"));
     get_reversed, set_reversed: bool = boolean / write_boolean (Reflected::Bool("reversed"));
+}
+
+/// `type`, which a control has whatever its attribute says.
+pub fn get_type(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<String, Thrown> {
+    const INPUTS: [&str; 22] = [
+        "button",
+        "checkbox",
+        "color",
+        "date",
+        "datetime-local",
+        "email",
+        "file",
+        "hidden",
+        "image",
+        "month",
+        "number",
+        "password",
+        "radio",
+        "range",
+        "reset",
+        "search",
+        "submit",
+        "tel",
+        "text",
+        "time",
+        "url",
+        "week",
+    ];
+    let written = get_type_attribute(cx, this)?;
+    Ok(cx.read(|_, document| {
+        let is = |tag: &str| document.is_html_element(this, tag);
+        let known = |kinds: &[&str], missing: &str| {
+            kinds
+                .iter()
+                .find(|kind| written.eq_ignore_ascii_case(kind))
+                .map_or_else(|| missing.to_owned(), |kind| (*kind).to_owned())
+        };
+        if is("input") {
+            known(&INPUTS, "text")
+        } else if is("button") {
+            known(&["reset", "button"], "submit")
+        } else if is("select") {
+            let many = document.has_attribute(this, "multiple");
+            format!("select-{}", if many { "multiple" } else { "one" })
+        } else if let Some(tag) = ["textarea", "fieldset", "output"]
+            .iter()
+            .find(|tag| is(tag))
+        {
+            (*tag).to_owned()
+        } else {
+            written
+        }
+    }))
 }
 
 // ---- What a control holds ----

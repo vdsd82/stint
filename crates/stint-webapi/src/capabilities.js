@@ -1,5 +1,5 @@
 // One timeline per global scope. The host handles digests and PNG compression.
-((binary,loadDatabase,load) => {
+((binary,loadDatabase,load,loadCaches) => {
   'use strict';
   const define = (object,key,value) => Object.defineProperty(object,key,{value,writable:true,configurable:true});
   const expose = ctor => define(globalThis,ctor.name,ctor);
@@ -12,21 +12,52 @@
   let database;
   for(const key of ['indexedDB','IDBCursor','IDBCursorWithValue','IDBFactory','IDBDatabase','IDBTransaction','IDBObjectStore','IDBIndex','IDBRequest','IDBOpenDBRequest','IDBKeyRange'])
     lazy(globalThis,key,()=>(database??=loadDatabase())[key]);
+  // Only a secure context has these. `add` is to fetch as the scope itself
+  // does, whatever a page later puts in the place of its `fetch`.
+  if(loadCaches){
+    const {fetch,Request,Response}=globalThis;
+    let caches;
+    for(const key of ['caches','Cache','CacheStorage'])
+      lazy(globalThis,key,()=>(caches??=loadCaches()(fetch,Request,Response))[key]);
+  }
   let subtle;
   for(const key of ['SubtleCrypto','CryptoKey']) lazy(globalThis,key,()=>(subtle??=makeCrypto())[key]);
   lazy(crypto,'subtle',()=>(subtle??=makeCrypto()).instance);
   const random=crypto.getRandomValues.bind(crypto);
   const makeCrypto=()=>load('subtle')(binary,decode,random);
 
+  // All of the stream is worked on at its end, as one piece.
+  for(const [name,op] of [['CompressionStream','compress'],['DecompressionStream','decompress']])
+    lazy(globalThis,name,()=>({[name]:class extends TransformStream {
+      constructor(format) {
+        if(!/^(gzip|deflate|deflate-raw)$/.test(format)) throw new TypeError('Unsupported compression format');
+        const parts=[];
+        super({
+          transform(chunk) { parts.push(ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer,chunk.byteOffset,chunk.byteLength).slice() : new Uint8Array(chunk).slice()); },
+          flush(controller) {
+            const whole=new Uint8Array(parts.reduce((size,part)=>size+part.length,0));
+            let at=0;
+            for(const part of parts) { whole.set(part,at); at+=part.length; }
+            const out=binary(op,whole,format);
+            if(out.byteLength) controller.enqueue(new Uint8Array(out));
+          },
+        });
+      }
+    }})[name]);
+
   const observers=new Set();
-  let timeline=[];
+  // A page's own load comes first. It is all at once, when the page began.
+  let timeline=typeof document==='undefined'?[]:[Object.assign({name:document.URL,entryType:'navigation',type:'navigate',initiatorType:'navigation',
+    startTime:0,duration:0,redirectCount:0,transferSize:0,encodedBodySize:0,decodedBodySize:0,nextHopProtocol:'',toJSON(){return {...this};}},
+    Object.fromEntries(['fetchStart','domainLookupStart','domainLookupEnd','connectStart','connectEnd','secureConnectionStart','requestStart','responseStart',
+      'responseEnd','domInteractive','domContentLoadedEventStart','domContentLoadedEventEnd','domComplete','loadEventStart','loadEventEnd','redirectStart','redirectEnd'].map(key=>[key,0])))];
   const list=entries=>({
     getEntries:()=>entries.slice().sort((a,b)=>a.startTime-b.startTime),
     getEntriesByType:type=>entries.filter(e=>e.entryType===type),
     getEntriesByName:(name,type)=>entries.filter(e=>e.name===name && (!type||type===e.entryType)),
   });
   class PerformanceObserver {
-    static supportedEntryTypes=Object.freeze(['mark','measure']);
+    static supportedEntryTypes=Object.freeze(['mark','measure','navigation']);
     #pending=[];
     #types=new Set();
     #callback;

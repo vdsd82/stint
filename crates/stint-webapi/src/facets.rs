@@ -41,6 +41,15 @@ pub fn decorate(interface: Interface, template: Local<'_, ObjectTemplate>) {
             dataset_named_delete,
             dataset_enumerate,
         ),
+        // `document.login` is the form of that name, after its members.
+        Interface::Document | Interface::HtmlDocument => template.set_named_property_handler(
+            NamedPropertyHandlerConfiguration::new()
+                .getter(interop::asked(crate::hooks::document_named))
+                .flags(
+                    v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
+                        | v8::PropertyHandlerFlags::NON_MASKING,
+                ),
+        ),
         // `length` and `value` are members; the tokens are by index.
         Interface::DomTokenList => {
             template.set_indexed_property_handler(

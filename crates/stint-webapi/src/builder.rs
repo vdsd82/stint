@@ -132,6 +132,32 @@ fn bare<'s>(
     template
 }
 
+/// The instance template of a form or a select: an element's, that also
+/// answers to its fields. It inherits from the element's, whose accessors
+/// take no other receiver; whoever makes one gives it its prototype.
+pub(crate) fn form_template<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    templates: &Templates<'s>,
+) -> Local<'s, ObjectTemplate> {
+    let element = v8::FunctionTemplate::builder(refuse_construction)
+        .data(interop::text(scope, "HTMLElement").cast())
+        .build(scope);
+    element.inherit(templates.get(Interface::HtmlElement));
+    let instance = element.instance_template(scope);
+    instance.set_internal_field_count(FIELDS);
+    crate::element_tag::tag_instance(scope, instance);
+    instance.set_named_property_handler(
+        v8::NamedPropertyHandlerConfiguration::new()
+            .getter(interop::asked(crate::hooks::field))
+            // A field comes before the form's own member of that name.
+            .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
+    );
+    instance.set_indexed_property_handler(
+        v8::IndexedPropertyHandlerConfiguration::new().getter(interop::item(crate::hooks::item)),
+    );
+    instance
+}
+
 /// Add a method to a prototype. It answers for the window it was called
 /// on, which may be another frame's.
 pub fn method<'s, F>(
