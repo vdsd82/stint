@@ -466,7 +466,7 @@ fn load_one(
     // Skip isolate and binding setup only for complete, script-free documents.
     // Carry the first chunk forward unchanged on a miss, keeping parser order.
     let mut prefetched = None;
-    let mut preload = None;
+    let mut ahead = crate::ahead::Ahead::default();
     if !live
         && !asked
         && options.init_scripts.is_empty()
@@ -533,9 +533,12 @@ fn load_one(
                     && options.budget.max_scripts > 0
                     && bytes.len() as u64 == len
                     && started.elapsed() < options.budget.timeout
-                    && bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"module"))
                 {
-                    preload = crate::scripts::Preload::start(&bytes, &outcome.url, client, io);
+                    // These may come while the isolate is made.
+                    let page = &outcome.url;
+                    for (url, module) in crate::ahead::Scan::new(page).read(&bytes) {
+                        ahead.ask(client, io, options.budget, page, &url, module);
+                    }
                 }
                 prefetched = Some(Read::Data(bytes));
             }
@@ -552,7 +555,7 @@ fn load_one(
         Ok(page) => page,
         Err(error) => return LoadOutcome::failed(&outcome.url, error.to_string()).into(),
     };
-    page.preload = preload;
+    page.ahead = ahead;
     if let Some(referer) = request.referer() {
         page.world(|world| world.referrer = referer);
     }
@@ -1446,6 +1449,7 @@ impl LivePage<'_> {
     ) {
         let max_bytes = self.options.budget.max_bytes;
         let mut pending = Vec::new();
+        let mut scan = crate::ahead::Scan::new(&self.page.url_in(frame));
         let mut first = first;
         let mut eof = false;
         loop {
@@ -1480,6 +1484,10 @@ impl LivePage<'_> {
                             body.extend_from_slice(&bytes[..fits]);
                         }
                         pending.extend_from_slice(&bytes[..fits]);
+                        if matches!(way, Way::Parse) && self.options.scripts {
+                            let named = scan.read(&bytes[..fits]);
+                            self.scripts(frame).ask(named);
+                        }
                         self.outcome.bytes += fits;
                         if fits < bytes.len() {
                             self.cut_short_in(
@@ -2301,7 +2309,11 @@ impl LivePage<'_> {
     /// held up by it; only what the page holds, under a blob URL, is read
     /// here, where the store is.
     fn start_workers(&mut self) {
-        let (starts, posted, ended) = self.page.take_workers();
+        let (mut starts, posted, ended) = self.page.take_workers();
+        // A page that was stopped starts nothing more.
+        if self.stopped.is_some() || self.page.out_of_memory() {
+            starts.clear();
+        }
         for Asked { id, frame, start } in starts {
             let origin = self.page.world_in(frame, |world| world.origin());
             let address = url::Url::parse(&start.url).ok();
@@ -2499,6 +2511,8 @@ impl LivePage<'_> {
                     break;
                 }
                 let source = stint_webapi::Source::External(request.url.clone());
+                let others = self.page.world_in(frame, |world| world.modules.wanted());
+                self.scripts(frame).ask(others);
                 self.run(frame, |scripts| {
                     scripts.module(source, Some(request)).map(|_| ())
                 });

@@ -19,6 +19,9 @@ pub struct Budget {
     pub max_scripts: usize,
     /// The most timer callbacks to run once the document has loaded.
     pub max_timers: usize,
+    /// The most bytes a page may hold while its scripts run, and as much
+    /// again in array buffers. Each of its workers may hold a quarter.
+    pub max_memory: usize,
 }
 
 impl Default for Budget {
@@ -29,6 +32,7 @@ impl Default for Budget {
             max_bytes: 16 << 20,
             max_scripts: 10_000,
             max_timers: 1_000,
+            max_memory: 1 << 30,
         }
     }
 }
@@ -43,7 +47,13 @@ impl Budget {
             max_bytes: usize::MAX,
             max_scripts: usize::MAX,
             max_timers: usize::MAX,
+            max_memory: usize::MAX,
         }
+    }
+
+    /// The memory of a page's engine. V8's own limit when there is none.
+    pub(crate) fn memory(self) -> Option<usize> {
+        (self.max_memory != usize::MAX).then_some(self.max_memory)
     }
 
     /// How much of the timeout is left after `spent`.

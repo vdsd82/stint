@@ -16,6 +16,9 @@ use crate::Stopper;
 /// How often the watchdog looks at the clock.
 const TICK: Duration = Duration::from_millis(2);
 
+/// How often a script that keeps running has its memory looked at.
+const LOOK: Duration = Duration::from_millis(16);
+
 /// What the watched thread tells the watchdog, and what it is told.
 ///
 /// Before each script, it stores when the script began, and after the
@@ -104,6 +107,7 @@ fn spawn(
     let thread = std::thread::Builder::new()
         .name("stint-watchdog".to_owned())
         .spawn(move || {
+            let mut looked = Instant::now();
             while !done.load(Ordering::Relaxed) {
                 std::thread::park_timeout(TICK);
                 let running = script_started.load(Ordering::Relaxed);
@@ -116,6 +120,11 @@ fn spawn(
                     // It is told to run again once the load has taken
                     // note, and stopped again here if it must be.
                     stopper.stop();
+                } else if running == 0 {
+                    looked = Instant::now();
+                } else if looked.elapsed() >= LOOK {
+                    looked = Instant::now();
+                    stopper.check_memory();
                 }
             }
         })

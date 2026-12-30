@@ -38,6 +38,10 @@ mod tab;
 mod watch;
 mod webdriver;
 
+/// Counts what each page holds, for `--max-memory`.
+#[global_allocator]
+static ALLOCATOR: stint_js::Counting = stint_js::Counting;
+
 /// The version, with the V8 it runs pages on. The command's name goes
 /// before it.
 static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {

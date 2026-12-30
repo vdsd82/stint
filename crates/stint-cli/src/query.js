@@ -91,6 +91,8 @@
         if(/^h[1-6]$/.test(tag)) return content.trim() ? '\n\n'+'#'.repeat(+tag[1])+' '+content.trim().replace(/\s*\n\s*/g,' ')+'\n\n' : '';
         if(tag==='a' && node.hasAttribute('href')) return content.trim() ? '['+content.trim().replace(/\s*\n\s*/g,' ')+']('+url(node)+')' : '';
         if(tag==='li') {
+          // An item with nothing to read, as pages use for spacing, is no item.
+          if(!content.trim()) return '';
           const list=node.parentElement;
           const mark=list?.localName==='ol' ? (Number(list.getAttribute('start') ?? 1)+Array.from(list.children).filter(el => el.localName==='li').indexOf(node))+'. ' : '- ';
           return '\n'+inset(mark, content.trim().replace(/\n{2,}/g,'\n'));

@@ -121,6 +121,12 @@ pub struct Fetch {
     #[arg(long, default_value_t = 16 << 20)]
     pub max_bytes: usize,
 
+    /// The most memory a page may hold while its scripts run. They are
+    /// stopped if it needs more. Each worker may hold a quarter.
+    #[arg(long, value_name = "MB", default_value_t = 1024,
+          value_parser = clap::value_parser!(u32).range(128..=16384))]
+    pub max_memory: u32,
+
     /// Keep running the page's timers for this long after it has loaded.
     #[arg(long, value_name = "MS", default_value_t = 0)]
     pub settle: u64,
@@ -277,6 +283,7 @@ impl Fetch {
                 timeout: Duration::from_secs_f64(self.timeout),
                 script_time: Duration::from_secs_f64(self.script_timeout),
                 max_bytes: self.max_bytes,
+                max_memory: (self.max_memory as usize) << 20,
                 ..Budget::default()
             },
             scripts: !self.no_scripts,

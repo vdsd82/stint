@@ -79,7 +79,8 @@ pub(crate) struct Page {
     /// How many scripts began to run in any frame, the ones cut off
     /// included: one budget for the whole page.
     pub scripts: usize,
-    pub preload: Option<crate::scripts::Preload>,
+    /// The scripts asked for before their turn.
+    pub ahead: crate::ahead::Ahead,
     /// The workers the frames made, by the id the pool knows them under:
     /// which frame, and the id its own script gave it.
     workers: HashMap<u64, (usize, u64)>,
@@ -107,7 +108,7 @@ impl Page {
         let options = realm_options(url, identity);
         let mut engine = Engine::new(&EngineOptions {
             platform: stint_js::platform::headless_defaults(),
-            ..Default::default()
+            memory: budget.memory(),
         });
         let realm = Realm::create(&mut engine, &options)?;
         Ok(Self {
@@ -130,7 +131,7 @@ impl Page {
             watched: Watched::default(),
             watchdog: None,
             scripts: 0,
-            preload: None,
+            ahead: Default::default(),
             workers: HashMap::new(),
             next_worker: 1,
             next_document: 1,

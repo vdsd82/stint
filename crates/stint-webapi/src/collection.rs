@@ -80,7 +80,7 @@ pub fn node_list<'s>(
     scope: &mut PinScope<'s, '_>,
     nodes: Vec<stint_dom::NodeKey>,
 ) -> Option<Local<'s, Object>> {
-    let object = Platform::NodeList(Collection::Fixed(nodes));
+    let object = Platform::NodeList(Collection::Fixed(nodes.into()));
     let interface = object.interface();
     let key = interop::world_mut(scope).platform_objects.insert(object);
     interop::wrap_platform(scope, key, interface)
@@ -91,7 +91,7 @@ pub fn elements<'s>(
     scope: &mut PinScope<'s, '_>,
     nodes: Vec<NodeKey>,
 ) -> Option<Local<'s, Object>> {
-    let object = Platform::HtmlCollection(Collection::Fixed(nodes));
+    let object = Platform::HtmlCollection(Collection::Fixed(nodes.into()));
     let interface = object.interface();
     let key = interop::world_mut(scope).platform_objects.insert(object);
     interop::wrap_platform(scope, key, interface)

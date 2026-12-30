@@ -10,6 +10,7 @@ use stint_webapi::blobs::Blob;
 use stint_webapi::world::ScriptKind;
 use stint_webapi::{Level, Script, Source, Target};
 
+use crate::ahead::{Ahead, crosses};
 use crate::budget::Budget;
 use crate::page::Page;
 
@@ -22,51 +23,72 @@ pub(crate) enum Stop {
     Terminated,
 }
 
-/// One entry request may overlap isolate creation. The normal module
-/// loader consumes the result and still validates status and MIME type.
-pub(crate) struct Preload {
-    url: String,
-    response: tokio::task::JoinHandle<Result<stint_net::Response, stint_net::NetError>>,
-}
+/// What asking for a script brings: its code, or what the console is to say
+/// of why there is none.
+pub(crate) type Code = Result<String, Vec<String>>;
 
-impl Drop for Preload {
-    fn drop(&mut self) {
-        self.response.abort();
+/// Ask for the script at `url` by `transport`, for the document or worker at
+/// `page`, and see whether it may run.
+pub(crate) async fn download(
+    transport: &Client,
+    url: &str,
+    module: bool,
+    page: &str,
+    origin: &str,
+    max_bytes: usize,
+) -> Code {
+    // A module from another origin is asked for as a CORS fetch.
+    let cross = module && crosses(url, origin);
+    let destination = if module {
+        Destination::Fetch
+    } else {
+        Destination::Script
+    };
+    let mut request = Request::new(url, destination).with_referrer(page);
+    if cross {
+        request = request.with_header("Origin", origin);
     }
-}
-
-impl Preload {
-    pub fn start(
-        bytes: &[u8],
-        document: &str,
-        client: &Client,
-        io: &tokio::runtime::Handle,
-    ) -> Option<Self> {
-        // Only the first script can be known before any script mutates the DOM.
-        let parsed = stint_dom::parse_html(bytes);
-        let key = *parsed.scripts.first()?;
-        let doc = &parsed.document;
-        if parsed.started.contains(&key)
-            || parsed.inert.contains(&key)
-            || !doc.is_html_element(key, "script")
-            || !doc
-                .attribute(key, "type")?
-                .trim()
-                .eq_ignore_ascii_case("module")
+    let response = transport
+        .send(&request)
+        .await
+        .map_err(|error| vec![format!("net::ERR_FAILED fetching {url}: {error}")])?;
+    if cross {
+        let mut allow = response
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"));
+        if !allow
+            .next()
+            .is_some_and(|(_, v)| v.trim() == "*" || v.trim() == origin)
+            || allow.next().is_some()
         {
-            return None;
+            return Err(vec![format!("CORS blocked module {url}")]);
         }
-        let base = url::Url::parse(document).ok()?;
-        let src = doc.attribute(key, "src")?.trim();
-        let target = base.join(src).ok()?;
-        if src.is_empty() || target.origin() != base.origin() {
-            return None;
-        }
-        let url = stint_webapi::modules::resolve_url(document, document, target.as_str())?;
-        let request = Request::new(&url, Destination::Fetch).with_referrer(document);
-        let client = client.clone();
-        let response = io.spawn(async move { client.send(&request).await });
-        Some(Self { url, response })
+    }
+    let status = response.status();
+    let mut wrong = Vec::new();
+    if !(200..300).contains(&status) {
+        wrong.push(format!(
+            "Failed to load resource: the server responded with a status of {status} {}",
+            status_text(status)
+        ));
+    }
+    let mime = response.mime();
+    if module && !mime.is_some_and(stint_webapi::world::is_script_type) {
+        wrong.push(format!("Expected JavaScript MIME type for module {url}"));
+    } else if let Some(mime) = mime
+        && !executable(mime)
+    {
+        wrong.push(format!(
+            "refused to execute {url}: its MIME type ({mime}) is not executable"
+        ));
+    }
+    if !wrong.is_empty() {
+        return Err(wrong);
+    }
+    match response.bytes(Some(max_bytes)).await {
+        Ok(bytes) => Ok(decode(&bytes)),
+        Err(error) => Err(vec![format!("could not read {url}: {error}")]),
     }
 }
 
@@ -97,6 +119,16 @@ impl<'a> Scripts<'a> {
         }
     }
 
+    /// Ask for scripts before their turn, so that they come side by side.
+    pub fn ask(&mut self, scripts: impl IntoIterator<Item = (String, bool)>) {
+        let page = self.page.url_in(self.frame);
+        for (url, module) in scripts {
+            self.page
+                .ahead
+                .ask(self.client, self.io, self.budget, &page, &url, module);
+        }
+    }
+
     /// Run every script the parser has ready, and whatever they wrote into
     /// the document, until there is nothing more to run now.
     pub fn parser(&mut self) -> Result<(), Stop> {
@@ -118,6 +150,12 @@ impl<'a> Scripts<'a> {
     /// runs it once fetched, never where it was inserted.
     pub fn queued(&mut self, external: bool) -> Result<(), Stop> {
         loop {
+            let waiting = self
+                .page
+                .world_in(self.frame, |world| world.queued_addresses());
+            if waiting.len() > 1 {
+                self.ask(waiting);
+            }
             let next = self
                 .page
                 .world_in(self.frame, |world| world.next_queued_script(external));
@@ -224,6 +262,14 @@ impl<'a> Scripts<'a> {
                     }
                 }
             };
+            let missing: Vec<_> = self.page.world_in(self.frame, |world| {
+                let missing = |url: &&String| world.modules.dependencies(url).is_none();
+                let missing = dependencies.iter().filter(missing);
+                missing.map(|url| (url.clone(), true)).collect()
+            });
+            if missing.len() > 1 {
+                self.ask(missing);
+            }
             stack.extend(dependencies.into_iter().rev().map(|url| (url, None)));
         }
         if let Err(e) = self.page.run_module_in(self.frame, &root, request, failed) {
@@ -291,19 +337,7 @@ impl<'a> Scripts<'a> {
                     .world_in(self.frame, |w| w.blobs.resolve(url).cloned())
             })
             .flatten();
-        // One module's fetch may have begun before the isolate did.
-        let preload = if module
-            && self.frame == 0
-            && self
-                .page
-                .preload
-                .as_ref()
-                .is_some_and(|entry| entry.url == url)
-        {
-            self.page.preload.take()
-        } else {
-            None
-        };
+        let mut ahead = std::mem::take(&mut self.page.ahead);
         let mut fetcher = Fetcher {
             client: self.client,
             io: self.io,
@@ -316,9 +350,10 @@ impl<'a> Scripts<'a> {
             url: &page_url,
             origin: &origin,
         };
-        let code = fetcher.script(url, module, site, kept, preload);
+        let code = fetcher.script(url, module, site, kept, Some(&mut ahead));
         let said = std::mem::take(&mut fetcher.said);
         drop(fetcher);
+        self.page.ahead = ahead;
         for (level, text) in said {
             self.page.log_in(self.frame, level, text);
         }
@@ -361,124 +396,48 @@ pub(crate) struct Fetcher<'a> {
 impl Fetcher<'_> {
     /// The code of the script at `url`, or `Err(())` once the console has
     /// been told why not. `kept` is what a `blob:` URL holds, if the caller
-    /// keeps the store it is under. `preload` is a fetch begun earlier for
-    /// this very module, which is used when it was for this one.
+    /// keeps the store it is under. `ahead` is what was asked for before,
+    /// this script perhaps among it.
     pub fn script(
         &mut self,
         url: &str,
         module: bool,
         site: Site<'_>,
         kept: Option<Blob>,
-        preload: Option<Preload>,
+        ahead: Option<&mut Ahead>,
     ) -> Result<String, ()> {
         if url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "blob") {
             return self.held(url, module, kept);
         }
-        // A module from another origin is asked for as a CORS fetch.
-        let cross = module
-            && url::Url::parse(url).is_ok_and(|u| u.origin().ascii_serialization() != site.origin);
-        let mut request = Request::new(
-            url,
-            if module {
-                Destination::Fetch
-            } else {
-                Destination::Script
-            },
-        )
-        .with_referrer(site.url);
-        let anonymous;
-        let transport = if cross {
-            request = request.with_header("Origin", site.origin);
-            anonymous = match self.client.anonymous() {
-                Ok(client) => client,
-                Err(error) => {
-                    self.say(Level::Error, error.to_string());
-                    return Err(());
-                }
-            };
-            &anonymous
-        } else {
-            self.client
-        };
-        let mut preload = if module && !cross { preload } else { None };
-        let response = self.wait(async {
-            if let Some(entry) = &mut preload
-                && let Ok(response) = (&mut entry.response).await
-            {
-                return response;
+        let mut own = Ahead::default();
+        let ahead = ahead.unwrap_or(&mut own);
+        let mut coming = ahead.take(site.url, url, module);
+        let transport = match ahead.transport(self.client, site.origin, url, module) {
+            Ok(transport) => transport,
+            Err(error) => {
+                self.say(Level::Error, error.to_string());
+                return Err(());
             }
-            transport.send(&request).await
+        };
+        let max_bytes = self.budget.max_bytes;
+        let code = self.wait(async {
+            if let Some(coming) = &mut coming
+                && let Ok(code) = (&mut coming.task).await
+            {
+                return code;
+            }
+            download(&transport, url, module, site.url, site.origin, max_bytes).await
         });
-        let response = match response {
-            None => {
-                self.say(Level::Error, format!("net::ERR_TIMED_OUT fetching {url}"));
-                return Err(());
-            }
-            Some(Err(error)) => {
-                self.say(
-                    Level::Error,
-                    format!("net::ERR_FAILED fetching {url}: {error}"),
-                );
-                return Err(());
-            }
-            Some(Ok(response)) => response,
-        };
-        if cross {
-            let mut allow = response
-                .headers()
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"));
-            if !allow
-                .next()
-                .is_some_and(|(_, v)| v.trim() == "*" || v.trim() == site.origin)
-                || allow.next().is_some()
-            {
-                self.say(Level::Error, format!("CORS blocked module {url}"));
-                return Err(());
-            }
-        }
-        let status = response.status();
-        let unsuccessful = !(200..300).contains(&status);
-        if unsuccessful {
-            self.say(
-                Level::Error,
-                format!(
-                    "Failed to load resource: the server responded with a status of {status} {}",
-                    status_text(status)
-                ),
-            );
-        }
-        if module
-            && !response
-                .mime()
-                .is_some_and(stint_webapi::world::is_script_type)
-        {
-            self.say(
-                Level::Error,
-                format!("Expected JavaScript MIME type for module {url}"),
-            );
-            return Err(());
-        }
-        if let Some(mime) = response.mime()
-            && !executable(mime)
-        {
-            self.say(
-                Level::Error,
-                format!("refused to execute {url}: its MIME type ({mime}) is not executable"),
-            );
-            return Err(());
-        }
-        if unsuccessful {
-            return Err(());
-        }
-        match self.wait(response.bytes(Some(self.budget.max_bytes))) {
-            Some(Ok(bytes)) => Ok(decode(&bytes)),
-            Some(Err(error)) => {
-                self.say(Level::Error, format!("could not read {url}: {error}"));
+        match code {
+            Some(Ok(code)) => Ok(code),
+            Some(Err(wrong)) => {
+                for text in wrong {
+                    self.say(Level::Error, text);
+                }
                 Err(())
             }
             None => {
-                self.say(Level::Error, format!("net::ERR_TIMED_OUT reading {url}"));
+                self.say(Level::Error, format!("net::ERR_TIMED_OUT fetching {url}"));
                 Err(())
             }
         }

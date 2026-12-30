@@ -92,10 +92,18 @@ pub(crate) enum Told {
     Stop,
 }
 
+/// The most workers of one page that run at once. Any more wait until one is
+/// done: each has a thread and an engine of its own.
+const AT_ONCE: usize = 16;
+
 /// The workers a page has running, and what they have said.
 #[derive(Default)]
 pub(crate) struct Pool {
     running: Vec<Spawned>,
+    /// How many of them have a thread.
+    threads: usize,
+    /// Whether any waits for one.
+    queued: bool,
 }
 
 struct Spawned {
@@ -118,24 +126,23 @@ struct Spawned {
     /// The worker said it is done, and its thread has been joined.
     done: bool,
     thread: Option<JoinHandle<()>>,
+    /// What its thread is to be started with, until there is room for it.
+    held: Option<Box<Held>>,
 }
 
+/// A worker that has not begun: what it is, what the page posts to it, and
+/// where it will say things.
+type Held = (Start, Receiver<Told>, Sender<Said>);
+
 impl Pool {
-    /// Start a worker's thread. What it says comes back under its id.
+    /// Start a worker's thread, as soon as there is room for one more. What
+    /// it says comes back under its id.
     pub fn spawn(&mut self, start: Start) -> u64 {
         let id = start.id;
         let (told, inbox) = std::sync::mpsc::channel();
         let (outbox, said) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(true));
-        let thread = std::thread::Builder::new()
-            .name(format!("stint-worker-{id}"))
-            .spawn({
-                let stop = Arc::clone(&stop);
-                let busy = Arc::clone(&busy);
-                move || run(start, inbox, outbox, stop, busy)
-            })
-            .expect("a worker's thread");
         self.running.push(Spawned {
             id,
             told,
@@ -146,9 +153,45 @@ impl Pool {
             waiting: true,
             ended: false,
             done: false,
-            thread: Some(thread),
+            thread: None,
+            held: Some(Box::new((start, inbox, outbox))),
         });
+        self.queued = true;
+        self.begin();
         id
+    }
+
+    /// Start those that wait, as far as there is room.
+    fn begin(&mut self) {
+        if !self.queued || self.threads >= AT_ONCE {
+            return;
+        }
+        for worker in &mut self.running {
+            if self.threads >= AT_ONCE {
+                return;
+            }
+            let Some(held) = worker.held.take() else {
+                continue;
+            };
+            self.threads += 1;
+            let (stop, busy) = (Arc::clone(&worker.stop), Arc::clone(&worker.busy));
+            let thread = std::thread::Builder::new()
+                .name(format!("stint-worker-{}", worker.id))
+                .spawn(move || {
+                    let (start, inbox, outbox) = *held;
+                    run(start, inbox, outbox, stop, busy);
+                })
+                .expect("a worker's thread");
+            worker.thread = Some(thread);
+        }
+        self.queued = false;
+    }
+
+    /// Those with a thread.
+    fn begun(&self) -> impl Iterator<Item = &Spawned> {
+        self.running
+            .iter()
+            .filter(|worker| !worker.done && worker.held.is_none())
     }
 
     /// Post a message to a worker. `false` when the page has no such
@@ -174,6 +217,7 @@ impl Pool {
             worker.ended = true;
             quiet(worker);
         }
+        self.begin();
     }
 
     /// What the workers have said since they were last asked.
@@ -188,6 +232,7 @@ impl Pool {
                     Ok(Said::Exited) | Err(TryRecvError::Disconnected) => {
                         worker.done = true;
                         if let Some(thread) = worker.thread.take() {
+                            self.threads -= 1;
                             let _ = thread.join();
                         }
                         break;
@@ -202,23 +247,23 @@ impl Pool {
                 }
             }
         }
+        self.running.retain(|worker| !worker.done);
+        self.begin();
         heard
     }
 
     /// Whether an answer from a worker is pending. A load always waits
-    /// for that: it is what the page asked of the worker.
+    /// for that: it is what the page asked of the worker. One that has not
+    /// begun gives none while the others only idle.
     pub fn waiting(&self) -> bool {
-        self.running
-            .iter()
-            .any(|worker| !worker.done && !worker.ended && worker.waiting)
+        self.begun().any(|worker| !worker.ended && worker.waiting)
     }
 
     /// Whether a worker is at something it asked for itself, as a page's
     /// timers are left to run for as long as the load settles.
     pub fn active(&self) -> bool {
-        self.running
-            .iter()
-            .any(|worker| !worker.done && !worker.ended && worker.busy.load(Ordering::Acquire))
+        self.begun()
+            .any(|worker| !worker.ended && worker.busy.load(Ordering::Acquire))
     }
 
     /// Whether any worker is still at anything.
@@ -230,6 +275,8 @@ impl Pool {
     pub fn end_all(&mut self) {
         for worker in &mut self.running {
             worker.ended = true;
+            // One that has not begun never will.
+            worker.done |= worker.held.take().is_some();
         }
         while self.running.iter().any(|worker| !worker.done) {
             self.heard();
@@ -252,7 +299,12 @@ impl Drop for Pool {
 /// Tell a worker it is over. Its isolate is not touched from here: the
 /// worker's own watchdog, which is on the thread the isolate lives on,
 /// stops whatever script is running once it sees the flag.
-fn quiet(worker: &Spawned) {
+fn quiet(worker: &mut Spawned) {
+    // One that has not begun never will.
+    if worker.held.take().is_some() {
+        worker.done = true;
+        return;
+    }
     worker.stop.store(true, Ordering::Release);
     let _ = worker.told.send(Told::Stop);
 }
@@ -374,6 +426,20 @@ fn run(
         }
     }
     worker.flush();
+    // Its page hears of no error, as in a browser. Whoever reads the console
+    // does, unless the worker was ended or the load is over anyway.
+    if worker.interrupted() && !stop.load(Ordering::Acquire) && started.elapsed() < budget.timeout {
+        let why = if worker.engine.out_of_memory() {
+            "used more memory than one may".to_owned()
+        } else {
+            let most = budget.script_time.as_millis();
+            format!("ran a script past the {most} ms one may take")
+        };
+        let _ = said.send(Said::Console(ConsoleEntry {
+            level: Level::Error,
+            text: format!("Stopped a worker: it {why} ({url})"),
+        }));
+    }
     let _ = said.send(Said::Exited);
 }
 
@@ -480,7 +546,7 @@ impl<'a> Worker<'a> {
         options.module_worker = setup.module;
         let mut engine = Engine::new(&EngineOptions {
             platform: stint_js::platform::headless_defaults(),
-            ..Default::default()
+            memory: setup.budget.memory().map(|most| most / 4),
         });
         let realm = Realm::create(&mut engine, &options)?;
         let watched = Watched {

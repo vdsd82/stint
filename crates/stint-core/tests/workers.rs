@@ -380,8 +380,15 @@ fn a_runaway_worker_is_stopped_by_its_budget() {
         started.elapsed()
     );
     assert_eq!(out(&outcome), "made");
-    // A stopped script is not an error the page hears.
-    assert!(said(&outcome).is_empty(), "{:?}", said(&outcome));
+    // A stopped script is not an error the page hears, but it is on the
+    // console.
+    let worker = server.url("/forever.js");
+    assert_eq!(
+        said(&outcome),
+        [format!(
+            "Stopped a worker: it ran a script past the 200 ms one may take ({worker})"
+        )]
+    );
 }
 
 #[test]
