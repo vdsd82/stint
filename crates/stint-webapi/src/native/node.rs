@@ -245,7 +245,11 @@ pub fn replace_child(
             if document.parent(child) != Some(this) {
                 return Err(());
             }
-            let before = document.next_sibling(child).filter(|next| *next != node);
+            // The node that moves in cannot mark its own place.
+            let before = match document.next_sibling(child) {
+                Some(next) if next == node => document.next_sibling(node),
+                next => next,
+            };
             document.remove(child);
             Ok(before)
         });

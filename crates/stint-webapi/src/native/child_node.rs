@@ -3,7 +3,7 @@
 use stint_dom::NodeKey;
 
 use crate::glue::{Cx, Js, Thrown};
-use crate::native::parent_node::{items, place};
+use crate::native::parent_node::{items, place, staying};
 
 pub fn before<'s>(
     cx: &mut Cx<'_, 's, '_>,
@@ -11,14 +11,19 @@ pub fn before<'s>(
     nodes: Vec<Js<'s>>,
 ) -> Result<(), Thrown> {
     let items = items(cx, nodes)?;
-    let parent = cx.read(|_, document| document.parent(this));
-    parent.map_or(Ok(()), |parent| place(cx, parent, items, Some(this)))
+    let (parent, next) = cx.read(|_, document| {
+        let next = staying(document, Some(this), &items);
+        (document.parent(this), next)
+    });
+    parent.map_or(Ok(()), |parent| place(cx, parent, items, next))
 }
 
 pub fn after<'s>(cx: &mut Cx<'_, 's, '_>, this: NodeKey, nodes: Vec<Js<'s>>) -> Result<(), Thrown> {
     let items = items(cx, nodes)?;
-    let (parent, next) =
-        cx.read(|_, document| (document.parent(this), document.next_sibling(this)));
+    let (parent, next) = cx.read(|_, document| {
+        let next = staying(document, document.next_sibling(this), &items);
+        (document.parent(this), next)
+    });
     parent.map_or(Ok(()), |parent| place(cx, parent, items, next))
 }
 
@@ -28,8 +33,10 @@ pub fn replace_with<'s>(
     nodes: Vec<Js<'s>>,
 ) -> Result<(), Thrown> {
     let items = items(cx, nodes)?;
-    let (parent, next) =
-        cx.read(|_, document| (document.parent(this), document.next_sibling(this)));
+    let (parent, next) = cx.read(|_, document| {
+        let next = staying(document, document.next_sibling(this), &items);
+        (document.parent(this), next)
+    });
     let Some(parent) = parent else {
         return Ok(());
     };
