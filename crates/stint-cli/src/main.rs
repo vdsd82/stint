@@ -152,7 +152,7 @@ enum Command {
     /// Extract structured data or Markdown from the rendered document.
     Query {
         url: String,
-        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","structured","markdown","tables","snapshot"])]
+        #[arg(long,default_value="text",value_parser=["text","html","links","metadata","structured","markdown","tables","snapshot","map"])]
         format: String,
         #[arg(long)]
         selector: Option<String>,

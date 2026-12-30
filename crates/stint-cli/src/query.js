@@ -109,6 +109,20 @@
       };
       return walk(document.body,false).trim().replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n');
     }
+    // The addresses on this site that the page links to, each once, without
+    // fragments. Other sites and non-web links are left out.
+    case 'map': {
+      const origin = new URL(document.URL).origin;
+      const found = new Set();
+      for (const a of all('a[href]')) {
+        let next;
+        try { next = new URL(a.getAttribute('href'), document.URL); } catch { continue; }
+        if (!/^https?:$/.test(next.protocol) || next.origin !== origin) continue;
+        next.hash = '';
+        found.add(next.href);
+      }
+      return [...found];
+    }
     default: throw new Error('Unknown output format');
   }
 }
