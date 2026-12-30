@@ -27,10 +27,9 @@
 
 <h1>Stint agent skills</h1>
 <p class="lead">A skill that teaches your coding agent to build Stint, pick the right
-command, and connect to a live browser tab over <code>stint mcp</code>. It lives on the
-<code>agent-skills</code> branch, separate from the main code.</p>
+command, and connect to a live browser tab over <code>stint mcp</code>.</p>
 
-<h2>What is on the branch</h2>
+<h2>What is in the repository</h2>
 <table>
   <thead><tr><th>Agent</th><th>File</th><th>Read by</th></tr></thead>
   <tbody>
@@ -43,14 +42,12 @@ command, and connect to a live browser tab over <code>stint mcp</code>. It lives
 <p>The Claude Code, Codex and OpenCode files have the same content. The Cursor file has
 the same guide with Cursor's rule header.</p>
 
-<h2>1. Get the branch</h2>
-<p>If you are a maintainer and the branch is only local, push it first:</p>
-<pre><code>git push -u origin agent-skills</code></pre>
-<p>Anyone with the repository can then fetch and look at it:</p>
-<pre><code>git fetch origin agent-skills
-git switch agent-skills</code></pre>
-<p>Return to your main work with <code>git switch main</code>. The skill files
-are on this branch only, so they stay out of <code>main</code> until you merge them.</p>
+<h2>1. Get the skill files</h2>
+<p>Clone Stint, or update your existing checkout from <code>main</code>:</p>
+<pre><code>git clone https://github.com/vdsd82/stint
+cd stint
+# or, in an existing checkout:
+git switch main && git pull</code></pre>
 
 <h2>2. Install for your agent</h2>
 <p>Copy the folder for your agent into the project where you want to use Stint.

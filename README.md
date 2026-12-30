@@ -730,8 +730,7 @@ honoured; CDP and WebDriver BiDi see the top-level frame only.
 
 ## Agent skills
 
-The `agent-skills` branch adds a Stint skill for coding agents. It teaches
-the agent to build Stint, pick a command, and connect over `stint mcp`.
+Stint ships a skill for coding agents. It teaches the agent to build Stint, pick a command, and connect over `stint mcp`.
 The same guide is in four places, one for each agent:
 
 | Agent | File in the repository |
@@ -741,15 +740,9 @@ The same guide is in four places, one for each agent:
 | OpenCode | `.opencode/skills/stint/SKILL.md` |
 | Cursor | `.cursor/rules/stint.mdc` |
 
-Read the [install guide](docs/agent-skills.html) for the full steps. In short:
-
-```sh
-git fetch origin agent-skills
-git switch agent-skills
-```
-
-Then copy the folder for your agent into the project you want to use Stint
-in, or into your user skills directory.
+Read the [install guide](docs/agent-skills.html) for the full steps. In short, copy
+the folder for your agent into the project you want to use Stint in, or into
+your user skills directory.
 
 ## How it is built
 
