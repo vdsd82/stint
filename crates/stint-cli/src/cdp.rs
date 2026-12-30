@@ -513,7 +513,7 @@ fn commands(s: &mut Socket, io: &tokio::runtime::Handle) -> Result<(), Error> {
         }
         let result = match method {
             "Browser.getVersion" => {
-                json!({"protocolVersion":"1.3","product":"Stint/0.1.0","revision":"","userAgent":"Stint Headless","jsVersion":stint_js::Engine::v8_version()})
+                json!({"protocolVersion":"1.3","product":concat!("Stint/", env!("CARGO_PKG_VERSION")),"revision":"","userAgent":"Stint Headless","jsVersion":stint_js::Engine::v8_version()})
             }
             "Target.getBrowserContexts" => {
                 json!({"browserContextIds":contexts.keys().filter(|k|*k!="default").collect::<Vec<_>>()})
