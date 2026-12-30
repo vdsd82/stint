@@ -4,8 +4,10 @@ use crate::{
     actions,
     crawl::{self, Crawls, Sitemap},
     http::{Sessions, lock},
-    mcp, query, render,
-    tab::{Shared, Tab},
+    mcp,
+    picture::{Paper, Picture},
+    query, render,
+    tab::{SCHEME, Shared, Tab},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,8 +23,28 @@ use stint_core::Options;
 use tokio::runtime::Handle;
 
 pub const FORMATS: &[&str] = &[
-    "text", "html", "markdown", "links", "metadata", "tables", "snapshot", "images", "headings",
-    "jsonld", "products", "article", "map", "console", "cookies", "png", "jpeg", "pdf",
+    "text",
+    "html",
+    "markdown",
+    "links",
+    "metadata",
+    "tables",
+    "snapshot",
+    "images",
+    "headings",
+    "jsonld",
+    "products",
+    "article",
+    "map",
+    "console",
+    "cookies",
+    "png",
+    "jpeg",
+    "pdf",
+    "chunks",
+    "downloads",
+    "har",
+    "audit",
 ];
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = 20;
@@ -152,6 +174,14 @@ pub struct Request {
     script: Option<String>,
     best_attempt: bool,
     full_page: bool,
+    /// How often to ask again for a page whose server fails or is busy.
+    retries: u32,
+    /// About how many tokens one of the `chunks` may have.
+    max_tokens: Option<usize>,
+    audit: crate::audit::Choice,
+    /// How a picture is made, and how a PDF is laid out.
+    picture: Picture,
+    paper: Paper,
     /// What `/v1/map` lists.
     sitemap: Option<Sitemap>,
     search: Option<String>,
@@ -188,6 +218,11 @@ impl Default for Request {
             script: None,
             best_attempt: false,
             full_page: false,
+            retries: 0,
+            max_tokens: None,
+            audit: Default::default(),
+            picture: Picture::default(),
+            paper: Paper::default(),
             sitemap: None,
             search: None,
             robots: None,
@@ -208,7 +243,7 @@ pub fn validate_url(raw: &str) -> Result<(), String> {
 }
 
 /// Whether a text may be sent as a header, or as its name.
-fn sendable(name: &str, value: &str) -> bool {
+pub fn sendable(name: &str, value: &str) -> bool {
     let token = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c);
     let own = [
         "host",
@@ -265,7 +300,16 @@ impl Request {
                 || self.formats.iter().any(|f| {
                     matches!(
                         f.as_str(),
-                        "png" | "jpeg" | "pdf" | "snapshot" | "map" | "console" | "cookies"
+                        "png"
+                            | "jpeg"
+                            | "pdf"
+                            | "snapshot"
+                            | "map"
+                            | "console"
+                            | "cookies"
+                            | "downloads"
+                            | "har"
+                            | "audit"
                     )
                 })
             {
@@ -314,6 +358,9 @@ impl Request {
                 "Limits: timeout 1..120000 ms, 64 headers, 300 cookies, 256 blocked patterns"
                     .into(),
             );
+        }
+        if self.retries > 5 || !(50..=100_000).contains(&self.max_tokens.unwrap_or(500)) {
+            return Err("Limits: 5 retries, maxTokens 50..100000".into());
         }
         if let Some((name, _)) = self.headers.iter().find(|(k, v)| !sendable(k, v)) {
             return Err(format!(
@@ -368,6 +415,13 @@ impl Request {
         if self.previous.as_ref().is_some_and(|v| !v.is_object()) {
             return Err("previous must be a prior data object".into());
         }
+        let kind = if self.formats.iter().any(|f| f == "jpeg") {
+            "jpeg"
+        } else {
+            "png"
+        };
+        self.picture.check(kind)?;
+        self.paper.told()?;
         for action in &self.actions {
             actions::validate(action)?;
         }
@@ -376,6 +430,8 @@ impl Request {
             "screenshot" => Some("png"),
             "pdf" => Some("pdf"),
             "map" => Some("map"),
+            "download" => Some("downloads"),
+            "audit" => Some("audit"),
             "markdown" => Some("markdown"),
             "links" => Some("links"),
             _ => None,
@@ -396,6 +452,9 @@ impl Request {
             if !FORMATS.contains(&f.as_str()) {
                 return Err(format!("Unknown format: {f}"));
             }
+        }
+        if !loads && self.formats.iter().any(|f| f == "har") {
+            return Err("har records a load: give a url".into());
         }
         self.formats.sort();
         self.formats.dedup();
@@ -487,6 +546,9 @@ impl Request {
         if let Some([w, h]) = self.viewport {
             tab.size = (w, h)
         }
+        if self.picture.dark && (url.is_some() || self.html.is_some()) {
+            tab.media.insert(SCHEME.into(), "dark".into());
+        }
         if let Some(html) = &self.html {
             if !parse {
                 tab.options = self.options(tab.usual());
@@ -512,7 +574,7 @@ impl Request {
             if let Some(script) = &self.init_script {
                 tab.scripts.insert(0, script.clone());
             }
-            let loaded = tab.load(url).map_err(failed);
+            let loaded = self.load(tab, url).map_err(failed);
             tab.scripts.remove(&0);
             loaded?;
         } else if tab.url.is_empty() {
@@ -526,8 +588,60 @@ impl Request {
         Ok(())
     }
 
+    /// Load a page, again and with ever more patience if that may help.
+    fn load(&self, tab: &mut Tab, url: &str) -> Result<(), String> {
+        let mut left = self.retries;
+        let mut wait = Duration::from_millis(500);
+        loop {
+            let loaded = tab.load(url);
+            let (again, asked) = match &loaded {
+                Ok(()) if matches!(tab.status, 429 | 500 | 502 | 503 | 504) => {
+                    let after = tab.run(|page| {
+                        let mut headers = page.response_headers().iter();
+                        let after = headers.find(|(name, _)| name == "retry-after")?;
+                        after.1.trim().parse().ok().map(Duration::from_secs)
+                    })?;
+                    (true, after)
+                }
+                Ok(()) => (false, None),
+                // A file, or an address nobody may ask for, stays so.
+                Err(why) => (
+                    ["connection", "timed out", "body error"]
+                        .iter()
+                        .any(|kind| why.contains(kind)),
+                    None,
+                ),
+            };
+            if left == 0 || !again {
+                return loaded;
+            }
+            left -= 1;
+            std::thread::sleep(asked.unwrap_or(wait).min(Duration::from_secs(30)));
+            wait *= 2;
+        }
+    }
+
     /// Open a page and read it.
     pub fn page(&self, tab: &mut Tab, url: Option<&str>) -> Result<Value, Failure> {
+        let has = |format: &str| self.formats.iter().any(|f| f == format);
+        let record = (url.is_some() && (has("har") || has("audit"))).then(|| {
+            let record = stint_net::Recording::default();
+            tab.watch = Some(Arc::new(record.clone()));
+            record
+        });
+        let read = self.read(tab, url, record.as_ref());
+        if record.is_some() {
+            tab.watch = None;
+        }
+        read
+    }
+
+    fn read(
+        &self,
+        tab: &mut Tab,
+        url: Option<&str>,
+        record: Option<&stint_net::Recording>,
+    ) -> Result<Value, Failure> {
         let parse = self.html.is_some()
             && !self
                 .formats
@@ -549,6 +663,15 @@ impl Request {
             }
             None => None,
         };
+        if self.formats.iter().any(|f| f == "downloads") {
+            crate::saving::wait_for_file(tab, Duration::from_secs(5))?;
+        }
+        let files = std::mem::take(&mut tab.files);
+        let opened: Vec<String> = std::mem::take(&mut tab.opened)
+            .into_iter()
+            .map(|(_, url)| url)
+            .filter(|url| url != "about:blank")
+            .collect();
         let evaluate = |source: String| {
             if parse {
                 query::evaluate(
@@ -593,17 +716,38 @@ impl Request {
                     include_str!("query.js"),
                     format!("{}, null", json!(key)),
                 )?,
-                "png" | "jpeg" | "pdf" => Value::String(
-                    String::from_utf8(render::snapshot(
-                        tab,
-                        key,
-                        true,
-                        tab.size,
-                        self.settle > 0,
-                        self.full_page,
-                    )?)
-                    .map_err(|e| e.to_string())?,
-                ),
+                "png" | "jpeg" | "pdf" => Value::String(render::encoded(
+                    tab,
+                    &render::Shot {
+                        format: key.to_owned(),
+                        full: self.full_page,
+                        fit: self.settle > 0,
+                        picture: self.picture.clone(),
+                        paper: self.paper.clone(),
+                    },
+                )?),
+                "chunks" => {
+                    let markdown = if parse {
+                        let arguments = "\"markdown\", null".into();
+                        query::extract(tab, html, include_str!("query.js"), arguments)?
+                    } else {
+                        Value::String(query::read(tab, "markdown", None)?)
+                    };
+                    let markdown = markdown.as_str().unwrap_or_default();
+                    crate::chunks::told(markdown, self.max_tokens.unwrap_or(500))
+                }
+                "downloads" => files
+                    .iter()
+                    .map(|file| {
+                        use base64::Engine;
+                        let mut about = file.about();
+                        let data = base64::engine::general_purpose::STANDARD.encode(&*file.bytes);
+                        about["base64"] = json!(data);
+                        about
+                    })
+                    .collect(),
+                "har" => record.map(stint_net::Recording::har).unwrap_or_default(),
+                "audit" => crate::audit::look(tab.io(), tab, record, self.audit)?,
                 "console" => actions::console(tab)?,
                 "cookies" => actions::cookies(tab)?,
                 "text" | "html" | "markdown" => Value::String(query::read(tab, key, None)?),
@@ -621,6 +765,14 @@ impl Request {
         };
         if let Some(value) = script {
             data["result"] = value;
+        }
+        // What the page gave beside itself, for the client to go after.
+        if !files.is_empty() && !self.formats.iter().any(|f| f == "downloads") {
+            result["downloaded"] = files.iter().map(crate::tab::File::about).collect();
+            tab.files = files;
+        }
+        if !opened.is_empty() {
+            result["opened"] = json!(opened);
         }
         if let Some(failure) = warning {
             result["warning"] = failure.json();
@@ -675,7 +827,78 @@ impl Service {
         }
     }
 
+    /// What `/metrics` tells of now.
+    pub fn gauges(&self) -> [(&'static str, usize); 3] {
+        [
+            ("stint_sessions", self.sessions.list().len()),
+            ("stint_crawls", self.crawls.count()),
+            ("stint_pages_free", *lock(&self.gate.room)),
+        ]
+    }
+
+    /// Save a file, the one at an address or the last that a page gave.
+    fn download(&self, data: Value) -> Result<(u16, crate::tab::File), Failure> {
+        let mut req: Request = serde_json::from_value(data).map_err(Failure::invalid)?;
+        req.validate("download").map_err(Failure::invalid)?;
+        let shared;
+        let mut own;
+        let mut held;
+        let tab = if let Some(id) = &req.session {
+            let tab = self.sessions.get(id);
+            shared = tab.ok_or_else(|| Failure::new("unknown_session", "Unknown session"))?;
+            held = lock(&shared);
+            &mut *held
+        } else {
+            own = Tab::new(&self.io, Default::default());
+            &mut own
+        };
+        let _room = self.gate.enter(PATIENCE)?;
+        if let Some(url) = &req.url
+            && req.actions.is_empty()
+            && req.script.is_none()
+            && req.wait_for.is_none()
+        {
+            let failed = |why: String| Failure::new("load_failed", why);
+            let options = req.options(tab.usual());
+            req.prepare(tab.session(), url)?;
+            let arrived = tab.session().ask(&self.io, &options, url).map_err(failed)?;
+            let status = arrived.status();
+            if status >= 400 {
+                return Err(failed(format!("The server answered with status {status}")));
+            }
+            let file = crate::tab::File::read(&self.io, arrived, "").map_err(failed)?;
+            return Ok((status, file));
+        }
+        // They are taken as they are, and not through JSON.
+        req.formats = vec!["cookies".into()];
+        req.page(tab, req.url.as_deref())?;
+        crate::saving::wait_for_file(tab, Duration::from_secs(5))?;
+        let file = tab.files.pop();
+        let file = file.ok_or_else(|| Failure::new("action_failed", "The page gave no file"))?;
+        Ok((tab.status, file))
+    }
+
     pub fn dispatch(&self, method: &str, route: &str, data: Value, accept: &str) -> Reply {
+        if (method, route) == ("POST", "download") {
+            return match self.download(data) {
+                Ok((_, file)) if accept.contains("application/octet-stream") => Reply::Bytes(
+                    "application/octet-stream",
+                    Arc::try_unwrap(file.bytes).unwrap_or_else(|bytes| (*bytes).clone()),
+                ),
+                Ok((status, file)) if file.bytes.len() < MAX_OUTPUT / 4 * 3 => {
+                    use base64::Engine;
+                    let mut about = file.about();
+                    let data = base64::engine::general_purpose::STANDARD.encode(&*file.bytes);
+                    about["base64"] = json!(data);
+                    Reply::Json(200, json!({"status":status,"url":file.url,"data":about}))
+                }
+                Ok(_) => {
+                    let why = "Send Accept: application/octet-stream for a file over 12 MiB";
+                    Reply::Json(400, Failure::new("too_large", why).json())
+                }
+                Err(failure) => Reply::Json(failure.status, failure.json()),
+            };
+        }
         match self.answer(method, route, data) {
             Ok(value) => raw(route, accept, value),
             Err(failure) => Reply::Json(failure.status, failure.json()),
@@ -868,6 +1091,8 @@ pub const PAGES: &[&str] = &[
     "map",
     "screenshot",
     "pdf",
+    "download",
+    "audit",
 ];
 
 /// What a client is told of a session. One at work says no more than that.

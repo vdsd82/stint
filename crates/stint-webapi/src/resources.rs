@@ -824,6 +824,13 @@ fn version<'s>(scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
     rv.set_double(version as f64);
 }
 
+/// A number greater than any it gave before, in whichever frame.
+fn turn<'s>(_scope: &mut PinScope<'s, '_>, _args: Args<'s>, mut rv: Rv<'s>) {
+    static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    rv.set_double(turn.into());
+}
+
 fn layout_boxes<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
     interop::run(scope, &mut rv, |scope| {
         let spec = interop::string_arg(scope, &args, 0)?;
@@ -833,8 +840,8 @@ fn layout_boxes<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>
 }
 
 impl crate::Realm {
-    /// Give the layout script of a controlled tab `__stintVersion`, which
-    /// it takes and removes.
+    /// Give the layout script of a controlled tab `__stintVersion` and the
+    /// like, which it takes and removes.
     pub fn expose_version(&self, engine: &mut Engine) {
         self.with(engine, |scope| {
             let name = interop::string(scope, "__stintVersion");
@@ -844,6 +851,9 @@ impl crate::Realm {
             let name = interop::string(scope, "__stintLayout");
             let layout = v8::Function::new(scope, layout_boxes).unwrap();
             global.set(scope, name, layout.cast());
+            let name = interop::string(scope, "__stintTurn");
+            let turn = v8::Function::new(scope, turn).unwrap();
+            global.set(scope, name, turn.cast());
             let name = interop::string(scope, "__stintMark");
             let mark = v8::Function::new(scope, mark).unwrap();
             global.set(scope, name, mark.cast());

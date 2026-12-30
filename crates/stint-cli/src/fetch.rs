@@ -11,7 +11,9 @@ use std::time::Duration;
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use stint_core::{Budget, LoadOutcome, LoadState, Options, Stylesheets, loader::Batch};
-use stint_net::{Browser, ClientOptions, Identity, Platform, ProxySetting};
+use stint_net::{Browser, ClientOptions, Identity, Platform};
+
+use crate::browsing::{Network, proxy, set_timezone};
 
 /// What to print for a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -196,6 +198,14 @@ pub struct Fetch {
     #[arg(long)]
     pub obey_robots: bool,
 
+    /// The time zone pages are in, by its IANA name, as `Asia/Kolkata`.
+    /// This machine's otherwise.
+    #[arg(long, value_name = "ZONE")]
+    pub timezone: Option<String>,
+
+    #[command(flatten)]
+    pub network: Network,
+
     /// Leave at least this long between two requests to one host.
     #[arg(long, value_name = "MS")]
     pub rate_limit: Option<u64>,
@@ -248,21 +258,21 @@ impl Fetch {
         }
         identity.accept_language = self.language.clone();
         identity.extra_headers.extend(headers(&self.headers)?);
-        let proxy = match self.proxy.as_str() {
-            "system" => ProxySetting::System,
-            "none" => ProxySetting::None,
-            url => ProxySetting::Url(url.to_owned()),
+        if let Some(zone) = &self.timezone {
+            set_timezone(zone)?;
+        }
+        let mut network = ClientOptions {
+            proxy: proxy(&self.proxy),
+            cache: !self.no_cache,
+            robots: self.obey_robots,
+            blocked: self.block_urls.clone(),
+            rate_limit: self.rate_limit.map(Duration::from_millis),
+            ..ClientOptions::default()
         };
+        self.network.apply(&mut network)?;
         Ok(Options {
             identity,
-            network: ClientOptions {
-                proxy,
-                cache: !self.no_cache,
-                robots: self.obey_robots,
-                blocked: self.block_urls.clone(),
-                rate_limit: self.rate_limit.map(Duration::from_millis),
-                ..ClientOptions::default()
-            },
+            network,
             budget: Budget {
                 timeout: Duration::from_secs_f64(self.timeout),
                 script_time: Duration::from_secs_f64(self.script_timeout),
@@ -271,6 +281,7 @@ impl Fetch {
             },
             scripts: !self.no_scripts,
             init_scripts,
+            init_frames: false,
             wait_for,
             viewport: None,
             trace_api: self.trace_api || self.api_client.is_some(),
@@ -281,6 +292,7 @@ impl Fetch {
             // The pages of one run share theirs, as they do their storage.
             service_workers: Some(Default::default()),
             frames: self.frames,
+            timezone: None,
             stylesheets: match self.dump {
                 Dump::Html | Dump::None => Stylesheets::Skip,
                 _ if self.no_stylesheets => Stylesheets::Page,
@@ -447,6 +459,10 @@ pub fn run(args: &Fetch) -> ExitCode {
         && let Err(error) = write_private(path, &jar.save())
     {
         eprintln!("stint: {}: {error}", path.display());
+        failed = true;
+    }
+    if let Err(error) = args.network.finish(&options.network) {
+        eprintln!("stint: {error}");
         failed = true;
     }
     if failed {

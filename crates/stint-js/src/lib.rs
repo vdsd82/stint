@@ -25,5 +25,5 @@ pub use context::Context;
 pub use convert::JsValue;
 pub use engine::{Engine, EngineOptions, Rejection, Stopper};
 pub use error::JsError;
-pub use platform::PlatformOptions;
+pub use platform::{PlatformOptions, set_timezone};
 pub use watchdog::{Watchdog, Watched};

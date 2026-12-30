@@ -1,5 +1,5 @@
 //! JSON-RPC over newline-delimited stdio. The session owns a single tab.
-use crate::{query, tab::Tab};
+use crate::{agent::Agent, query, tab::Tab};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -28,7 +28,7 @@ fn tools() -> Value {
         (
             "read",
             "Read the current page or matching elements",
-            json!({"format":format,"selector":selector}),
+            json!({"format":format,"selector":selector,"maxTokens":{"type":"integer","minimum":50,"maximum":100_000,"description":"Answer text or Markdown in parts of about this size, and say how many there are"},"part":{"type":"integer","minimum":1,"default":1}}),
             json!([]),
         ),
         (
@@ -60,6 +60,30 @@ fn tools() -> Value {
             "Set a form value and dispatch input and change events",
             json!({"selector":selector,"value":{"type":"string"}}),
             json!(["selector", "value"]),
+        ),
+        (
+            "fill_form",
+            "Fill in several fields at once, by name, id, label, placeholder or CSS selector, and send the form if submit is true. Values are text, true or false for checkboxes, or a list of choices",
+            json!({"fields":{"type":"object","additionalProperties":{"type":["string","number","boolean","array"],"items":{"type":"string"}}},"submit":{"type":"boolean","default":false}}),
+            json!(["fields"]),
+        ),
+        (
+            "tabs",
+            "List the open tabs, open a new one, switch to one or close one. The other tools work on the current tab. A link or script that opens a new tab makes that the current one",
+            json!({"action":{"type":"string","enum":["list","new","switch","close"],"default":"list"},"tab":{"type":"integer","description":"The number of the tab to switch to or to close"},"url":{"type":"string","description":"What to open in a new tab"}}),
+            json!([]),
+        ),
+        (
+            "downloads",
+            "List the files that pages gave, or read one by its number, as text or base64",
+            json!({"download":{"type":"integer","minimum":1}}),
+            json!([]),
+        ),
+        (
+            "audit",
+            "Look the current page over for what is amiss: search, accessibility, performance and security. Give a url to load it and measure its requests as well",
+            json!({"url":url,"links":{"type":"boolean","default":false,"description":"Follow the page's links and name the broken ones"}}),
+            json!([]),
         ),
         (
             "type",
@@ -136,7 +160,7 @@ fn tools() -> Value {
         (
             "screenshot",
             "Return a PNG snapshot of the current page, once late content has had time to arrive",
-            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"},"fullPage":{"type":"boolean","default":false,"description":"Picture the whole page, not only its first screen"}}),
+            json!({"settle":{"type":"integer","minimum":0,"default":crate::render::SETTLE_MS,"description":"Milliseconds to keep a page running first. A page with no timers left does not wait"},"fullPage":{"type":"boolean","default":false,"description":"Picture the whole page, not only its first screen"},"selector":{"type":"string","description":"Picture only the first element this CSS selector matches"},"scale":{"type":"number","minimum":0.1,"maximum":4,"default":1,"description":"Pixels to each CSS pixel"},"dark":{"type":"boolean","default":false,"description":"Draw it for someone who prefers dark colors"}}),
             json!([]),
         ),
         (
@@ -214,11 +238,29 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
         return done;
     }
     match name {
-        "fetch" | "read" => query::read(
-            tab,
-            args["format"].as_str().unwrap_or("text"),
-            args["selector"].as_str(),
-        ),
+        "fetch" | "read" => {
+            let format = args["format"].as_str().unwrap_or("text");
+            let read = query::read(tab, format, args["selector"].as_str())?;
+            let Some(most) = args["maxTokens"].as_u64() else {
+                return Ok(read);
+            };
+            if !matches!(format, "text" | "markdown") || !(50..=100_000).contains(&most) {
+                return Err("maxTokens is 50..100000, for text and markdown".into());
+            }
+            let part = args["part"].as_u64().unwrap_or(1) as usize;
+            crate::chunks::part(&read, most as usize, part)
+        }
+        "audit" => {
+            let choice = crate::audit::Choice {
+                links: args["links"] == true,
+            };
+            let record = match args["url"].as_str() {
+                Some(url) => Some(tab.recorded(url)?),
+                None => None,
+            };
+            let io = tab.io().clone();
+            crate::audit::look(&io, tab, record.as_ref(), choice).map(|report| report.to_string())
+        }
         "wait_for" => wait_for(tab, args),
         "snapshot" => crate::snapshot::tool(tab, args),
         "api" => {
@@ -248,8 +290,12 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
                     .ok_or("settle must be a whole number of milliseconds")?,
             };
             crate::actions::linger(tab, std::time::Duration::from_millis(settle))?;
-            crate::render::snapshot(tab, "png", true, tab.size, settle > 0, full)
-                .and_then(|data| String::from_utf8(data).map_err(|e| e.to_string()))
+            let mut shot = crate::render::Shot::of("png");
+            (shot.full, shot.fit) = (full, settle > 0);
+            shot.picture.scale = args["scale"].as_f64();
+            shot.picture.dark = args["dark"] == true;
+            shot.picture.selector = args["selector"].as_str().map(str::to_owned);
+            crate::render::encoded(tab, &shot)
         }
         "evaluate" => {
             let value = query::evaluate(tab, required("script")?.into())?;
@@ -301,7 +347,7 @@ pub(crate) fn call(tab: &mut Tab, params: &Value) -> Result<String, String> {
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-pub fn respond(tab: &mut Tab, msg: &Value) -> Option<Value> {
+pub fn respond(agent: &mut Agent, msg: &Value) -> Option<Value> {
     let id = &msg["id"];
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
         return Some(error(id, -32600, "Invalid request"));
@@ -319,31 +365,41 @@ pub fn respond(tab: &mut Tab, msg: &Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
-            let (text, failed) = match call(tab, params) {
-                Ok(text) => (text, false),
-                Err(e) => (e, true),
+            let (text, beside, failed) = match agent.call(params) {
+                Ok((text, beside)) => (text, beside, false),
+                Err(e) => (e, Vec::new(), true),
             };
             let item = if !failed && params["name"] == "screenshot" {
                 json!({"type":"image","mimeType":"image/png","data":text})
             } else {
                 json!({"type":"text","text":text})
             };
-            json!({"content":[item],"isError":failed})
+            let mut content = vec![item];
+            // What came of it beside the answer.
+            let beside = beside.into_iter();
+            content.extend(beside.map(|told| json!({"type":"text","text":told.to_string()})));
+            json!({"content":content,"isError":failed})
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve() -> ExitCode {
+pub fn serve(folder: Option<std::path::PathBuf>) -> ExitCode {
+    if let Some(folder) = &folder
+        && !folder.is_dir()
+    {
+        eprintln!("stint: {}: there is no such directory", folder.display());
+        return ExitCode::from(2);
+    }
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut tab = Tab::new(runtime.handle(), Default::default());
+    let mut agent = Agent::new(runtime.handle(), folder);
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
             return ExitCode::FAILURE;
         };
         let response = match serde_json::from_str(&line) {
-            Ok(msg) => respond(&mut tab, &msg),
+            Ok(msg) => respond(&mut agent, &msg),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response

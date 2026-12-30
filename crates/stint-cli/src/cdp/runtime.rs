@@ -33,7 +33,12 @@ impl Target {
             .filter(|s| !s.is_empty())
             .ok_or("Missing binding name")?;
         let script = format!("__stintBind({}, {add})", json!(name));
-        crate::query::evaluate(&self.tab, script)?;
+        self.tab.run(move |page| {
+            let frames = page.frames().into_iter().map(|info| info.document);
+            for document in std::iter::once(0).chain(frames.collect::<Vec<_>>()) {
+                page.within(document, |page| page.peek(&script));
+            }
+        })?;
         let kept = &self.wire.bindings;
         let mut bindings = kept.lock().unwrap_or_else(PoisonError::into_inner);
         if add {

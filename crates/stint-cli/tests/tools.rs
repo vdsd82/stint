@@ -510,7 +510,6 @@ fn a_page_is_worked_by_keyboard_and_pointer_and_says_what_it_did() {
             "change input",
             "mouseover nav",
             "scroll ",
-            "scroll ",
             "keydown t",
             "keydown e"
         ]
@@ -561,4 +560,44 @@ fn tools_follow_a_page_that_its_scripts_leave() {
         .collect();
     assert!(answers[0].contains("/start"), "{answers:?}");
     assert_eq!(answers[1..], ["ok", "ok", "\"/end\"", "1", "\"/start\""]);
+}
+
+#[test]
+fn a_page_scrolls_and_loads_more_as_it_does() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let page = r#"<div style="height:3000px">tall</div><button>far</button><p id=more></p><script>
+        addEventListener('scroll', () => {
+            if (scrollY + innerHeight >= document.documentElement.scrollHeight - 5) more.textContent = 'more';
+        });
+        </script>"#;
+    let server = runtime
+        .block_on(FixtureServer::start(vec![("/", Route::html(page))]))
+        .unwrap();
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    let script = "const at = document.querySelector('button').getBoundingClientRect().y;\
+        scrollTo(0, 500); [scrollY, at - document.querySelector('button').getBoundingClientRect().y]";
+    for (name, arguments) in [
+        ("navigate", json!({"url":server.url("/")})),
+        ("evaluate", json!({"script":script})),
+        ("scroll", json!({"to":"bottom"})),
+        ("wait_for", json!({"script":"more.textContent === 'more'"})),
+    ] {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(input, "{call}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["result"].take())
+        .collect();
+    assert_eq!(answers[1]["content"][0]["text"], "[500,500]");
+    assert_ne!(answers[3]["isError"], true, "{}", answers[3]);
 }

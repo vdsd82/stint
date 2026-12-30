@@ -514,3 +514,170 @@ fn a_watched_response_reaches_the_page_as_it_comes() {
     let failed = client.event("Network.loadingFailed");
     assert_eq!(failed["errorText"], "net::ERR_ABORTED", "{failed}");
 }
+
+/// A server for DevTools with these options, and a client of its page.
+fn devtools(options: &[&str]) -> (Server, Client) {
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_stint"))
+            .args(["cdp", "--port", "0"])
+            .args(options)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let (socket, _) = tungstenite::connect(line.split_whitespace().last().unwrap()).unwrap();
+    let client = Client {
+        socket,
+        next: 0,
+        events: Vec::new(),
+    };
+    (server, client)
+}
+
+#[test]
+fn a_client_works_within_a_pages_frames() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let page = "<body style='margin:0'><div style='height:100px'></div>\
+        <iframe name=inner src=/inner width=300 height=200></iframe>";
+    let inner = "<body style='margin:0'><input id=q><button onclick='q.value += 1'>add</button>\
+        <script>console.log('from inside')</script>";
+    let site = rt
+        .block_on(FixtureServer::start(vec![
+            ("/", Route::html(page)),
+            ("/inner", Route::html(inner)),
+            ("/other", Route::html("<p>other</p>")),
+        ]))
+        .unwrap();
+    let (_server, mut client) = devtools(&["--frames"]);
+    client.call("Page.navigate", json!({"url":site.url("/")}));
+    let attached = client.event("Page.frameAttached");
+    let frame = attached["frameId"].clone();
+    let tree = client.call("Page.getFrameTree", json!({}))["frameTree"].clone();
+    assert_eq!(attached["parentFrameId"], tree["frame"]["id"]);
+    let child = &tree["childFrames"][0]["frame"];
+    assert_eq!((&child["id"], &child["name"]), (&frame, &json!("inner")));
+    assert_eq!(child["url"], site.url("/inner"));
+    let context = loop {
+        let context = client.event("Runtime.executionContextCreated")["context"].clone();
+        if context["auxData"]["frameId"] == frame {
+            break context["id"].clone();
+        }
+    };
+    let said = client.event("Runtime.consoleAPICalled");
+    assert_eq!(said["executionContextId"], context);
+
+    // Scripts, handles and nodes are the frame's own.
+    let ask = |script: &str| json!({"expression":script,"contextId":context,"returnByValue":true});
+    let asked = client.call("Runtime.evaluate", ask("[location.pathname, innerWidth]"));
+    assert_eq!(asked["result"]["value"], json!(["/inner", 300]));
+    let button = client.call(
+        "Runtime.evaluate",
+        json!({"expression":"document.querySelector('button')","contextId":context}),
+    )["result"]["objectId"]
+        .clone();
+    let of = json!({"objectId":button});
+    let quad = client.call("DOM.getContentQuads", of.clone())["quads"][0].clone();
+    assert!(quad[1].as_f64().unwrap() >= 100.0, "{quad}");
+    let node = client.call("DOM.describeNode", of)["node"]["backendNodeId"].clone();
+    let html = client.call("DOM.getOuterHTML", json!({"backendNodeId":node}));
+    assert!(html["outerHTML"].as_str().unwrap().contains(">add<"));
+    let owner = client.call("DOM.getFrameOwner", json!({"frameId":frame}))["backendNodeId"].clone();
+    let owner = client.call("DOM.describeNode", json!({"backendNodeId":owner}))["node"].clone();
+    assert_eq!(
+        (&owner["localName"], &owner["frameId"]),
+        (&json!("iframe"), &frame)
+    );
+
+    // The mouse and the keys reach what is under them and has the focus.
+    let point = (
+        quad[0].as_f64().unwrap() + 2.0,
+        quad[1].as_f64().unwrap() + 2.0,
+    );
+    for kind in ["mousePressed", "mouseReleased"] {
+        client.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":kind,"x":point.0,"y":point.1,"button":"left","clickCount":1}),
+        );
+    }
+    client.call("Runtime.evaluate", ask("q.focus()"));
+    client.call("Input.insertText", json!({"text":"b"}));
+    let typed = client.call("Runtime.evaluate", ask("q.value"));
+    assert_eq!(typed["result"]["value"], "1b");
+
+    // It goes to another document, and its context with it.
+    client.events.clear();
+    let asked = json!({"frameId":frame,"url":site.url("/other")});
+    let moved = client.call("Page.navigate", asked);
+    let navigated = client.event("Page.frameNavigated")["frame"].clone();
+    assert_eq!(
+        (&navigated["id"], &navigated["loaderId"]),
+        (&frame, &moved["loaderId"])
+    );
+    let gone = client.send("Runtime.evaluate", ask("1"));
+    assert!(client.answer(gone)["error"].is_object());
+    let world = client.call(
+        "Page.createIsolatedWorld",
+        json!({"frameId":frame,"worldName":"w"}),
+    );
+    let text = json!({"expression":"document.body.textContent","contextId":world["executionContextId"],"returnByValue":true});
+    assert_eq!(
+        client.call("Runtime.evaluate", text)["result"]["value"],
+        "other"
+    );
+    client.value("document.querySelector('iframe').remove()");
+    assert_eq!(client.event("Page.frameDetached")["frameId"], frame);
+}
+
+#[test]
+fn a_client_saves_files_meets_new_windows_and_sets_the_time_zone() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let page = "<a id=file href=/report>report</a><a id=window target=_blank href=/two>two</a>";
+    let named = [(
+        "Content-Disposition",
+        "attachment; filename=\"../re port.csv\"".to_owned(),
+    )];
+    let site = rt
+        .block_on(FixtureServer::start(vec![
+            ("/", Route::html(page)),
+            ("/report", Route::html_with("a,b", &named)),
+            ("/two", Route::html("<title>two</title>")),
+        ]))
+        .unwrap();
+    let folder = std::env::temp_dir().join(format!("stint-cdp-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (_server, mut client) = devtools(&[]);
+    client.call(
+        "Browser.setDownloadBehavior",
+        json!({"behavior":"allow","downloadPath":folder,"eventsEnabled":true}),
+    );
+    client.call("Target.setDiscoverTargets", json!({"discover":true}));
+    client.call(
+        "Emulation.setTimezoneOverride",
+        json!({"timezoneId":"Asia/Tokyo"}),
+    );
+    client.call("Page.navigate", json!({"url":site.url("/")}));
+    assert_eq!(client.value("new Date(0).getHours()"), 9);
+    client.value("document.querySelector('#file').click(), 1");
+    let begun = client.event("Browser.downloadWillBegin");
+    assert_eq!(begun["url"], site.url("/report"));
+    while client.event("Browser.downloadProgress")["state"] != "completed" {}
+    // The server names the file, and not where it goes.
+    let name = begun["suggestedFilename"].as_str().unwrap();
+    assert!(!name.contains('/'), "{name}");
+    assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"a,b");
+    // The page is still there, and opens another beside it.
+    client.value("document.querySelector('#window').click(), 1");
+    loop {
+        let made = client.event("Target.targetCreated")["targetInfo"].clone();
+        if made["openerId"].is_string() {
+            break;
+        }
+    }
+    assert_eq!(client.value("location.pathname"), "/");
+    std::fs::remove_file(folder.join(name)).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+}

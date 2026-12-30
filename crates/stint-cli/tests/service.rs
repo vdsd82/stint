@@ -438,8 +438,9 @@ fn pictures_come_raw_and_of_supplied_html_and_of_whole_pages() {
     let first = server.ask("POST", "/v1/screenshot", "Accept: image/png\r\n", &body);
     assert!(
         first.head.contains("Content-Type: image/png"),
-        "{}",
-        first.head
+        "{}{}",
+        first.head,
+        String::from_utf8_lossy(&first.body)
     );
     let size = |png: &[u8]| {
         let read = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
@@ -486,4 +487,175 @@ fn a_server_answers_who_it_is_meant_for() {
         assert_eq!(answer.json()["code"], "unauthorized");
         assert_eq!(server.ask("POST", "/mcp", "", "{}").status, 401);
     }
+}
+
+#[test]
+fn files_forms_and_audits_are_asked_for_like_pages() {
+    let named = [(
+        "Content-Disposition",
+        "attachment; filename=a.csv".to_owned(),
+    )];
+    let busy = std::sync::atomic::AtomicU32::new(0);
+    let form = "<form action=/sent><label>Full name <input name=n></label>\
+        <label for=m>E-mail:</label><input id=m name=mail type=email>\
+        <select name=c><option>India<option>Japan</select><input type=checkbox name=ok>\
+        <textarea placeholder=Notes name=t></textarea><button>Send</button></form>\
+        <a id=file href=/a>file</a><a id=beside href=/sent target=_blank>beside</a>";
+    let long = format!(
+        "<h1>Long</h1><h2>One</h2><p>{0}</p><h2>Two</h2><p>{0}</p>",
+        "some words here ".repeat(100)
+    );
+    let (_runtime, site) = site(vec![
+        ("/form", Route::html(form)),
+        (
+            "/sent",
+            Route::answer(|request, _, _| (200, format!("<p>{request}</p>"))).typed("text/html"),
+        ),
+        ("/a", Route::html_with("x,y", &named)),
+        ("/long", Route::html(&long)),
+        (
+            "/busy",
+            Route::answer(move |_, _, _| {
+                match busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 | 1 => (503, "busy".into()),
+                    _ => (200, "<h1>up</h1>".into()),
+                }
+            })
+            .typed("text/html"),
+        ),
+    ]);
+    let server = Server::start(None);
+    let act = |name: &str, arguments: Value| json!({"name":name,"arguments":arguments});
+
+    let file = server.data("download", json!({"url":site.url("/a")}));
+    assert_eq!(
+        (&file["name"], &file["base64"]),
+        (&json!("a.csv"), &json!("eCx5"))
+    );
+    let raw = json!({"url":site.url("/a")}).to_string();
+    let raw = server.ask(
+        "POST",
+        "/v1/download",
+        "Accept: application/octet-stream\r\n",
+        &raw,
+    );
+    assert_eq!(raw.body, b"x,y");
+    // A file is no page.
+    assert_eq!(
+        server.refusal("scrape", json!({"url":site.url("/a")})),
+        "load_failed"
+    );
+
+    // What a page led to beside itself is told of with it.
+    let clicks = ["#file", "#beside"].map(|css| act("click", json!({"selector":css})));
+    let told = server.post("scrape", json!({"url":site.url("/form"),"actions":clicks}));
+    let told = told.json();
+    assert_eq!(told["downloaded"][0]["name"], "a.csv");
+    assert_eq!(told["opened"], json!([site.url("/sent")]));
+
+    // Fields by what a person calls them.
+    let fields = json!({"Full name":"Ann B","e-mail":"a@b.c","c":"Japan","ok":true,"notes":"hi"});
+    let fill = act("fill_form", json!({"fields":fields,"submit":true}));
+    let sent = server.data(
+        "scrape",
+        json!({"url":site.url("/form"),"actions":[fill],"formats":["text"]}),
+    );
+    assert_eq!(
+        sent["text"].as_str().unwrap().trim(),
+        "GET /sent?n=Ann+B&mail=a%40b.c&c=Japan&ok=on&t=hi"
+    );
+    let missing = act("fill_form", json!({"fields":{"nope":1}}));
+    let missing = json!({"url":site.url("/form"),"actions":[missing]});
+    assert_eq!(server.refusal("scrape", missing), "action_failed");
+
+    let up = json!({"url":site.url("/busy"),"retries":2});
+    assert_eq!(server.data("scrape", up)["markdown"], "# up");
+
+    let parts = json!({"url":site.url("/long"),"formats":["chunks"],"maxTokens":300});
+    let parts = server.data("scrape", parts)["chunks"].take();
+    let parts = parts.as_array().unwrap();
+    assert!(parts.len() >= 3, "{parts:?}");
+    for part in parts {
+        assert!(part["tokens"].as_u64().unwrap() <= 300, "{part}");
+    }
+    assert_eq!(parts.last().unwrap()["headings"], json!(["Long", "Two"]));
+
+    let seen = json!({"url":site.url("/form"),"formats":["har"]});
+    let seen = server.data("scrape", seen)["har"].take();
+    assert_eq!(
+        seen["log"]["entries"][0]["request"]["url"],
+        site.url("/form")
+    );
+    let audit = server.data("audit", json!({"url":site.url("/form")}));
+    let findings = audit["audit"]["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["rule"] == "title"),
+        "{findings:?}"
+    );
+
+    let counted = server.ask("GET", "/metrics", "", "");
+    let counted = String::from_utf8(counted.body).unwrap();
+    assert!(
+        counted.contains("stint_requests_total{endpoint=\"audit\",status=\"200\"} 1"),
+        "{counted}"
+    );
+}
+
+#[test]
+fn a_crawl_tells_its_webhook_of_each_page_and_the_end() {
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hear = heard.clone();
+    let hook = Route::answer(move |_, headers, body| {
+        let secret = headers.iter().find(|(name, _)| name == "x-secret");
+        let secret = secret.map(|(_, value)| value.clone());
+        let body: Value = serde_json::from_str(body).unwrap();
+        hear.lock().unwrap().push((secret, body));
+        (200, String::new())
+    });
+    let (_runtime, site) = site(vec![
+        ("/", Route::html("<a href=/two>two</a>")),
+        ("/two", Route::html("<p>two")),
+        ("/hook", hook),
+    ]);
+    let server = Server::start(None);
+    let hook =
+        json!({"url":site.url("/hook"),"headers":{"x-secret":"s"},"events":["page","completed"]});
+    let asked = server.post(
+        "crawl",
+        json!({"url":site.url("/"),"sitemap":"skip","webhook":hook}),
+    );
+    assert_eq!(asked.status, 200, "{}", asked.json());
+    let started = Instant::now();
+    while heard.lock().unwrap().len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let heard = heard.lock().unwrap();
+    let events: Vec<&str> = heard
+        .iter()
+        .map(|(_, body)| body["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["page", "page", "completed"]);
+    assert!(
+        heard
+            .iter()
+            .all(|(secret, _)| secret.as_deref() == Some("s"))
+    );
+    assert!(
+        heard
+            .iter()
+            .all(|(_, body)| body["id"] == asked.json()["id"])
+    );
+}
+
+#[test]
+fn other_machines_are_let_in_only_with_a_token() {
+    let refused = Command::new(env!("CARGO_BIN_EXE_stint"))
+        .args(["serve", "--port", "0", "--host", "0.0.0.0"])
+        .env_remove("STINT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("STINT_TOKEN"), "{said}");
 }

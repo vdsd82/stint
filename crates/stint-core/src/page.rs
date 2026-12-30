@@ -27,10 +27,26 @@ pub(crate) struct Frame {
     pub depth: u8,
     /// Whether the loader has yet to show what the `iframe` asks for.
     pub to_load: bool,
+    /// The number of the document it shows, which no other of the page has.
+    /// The top-level frame's is zero.
+    pub document: u64,
+    /// The `srcdoc` and `src` its `iframe` had when it was last asked.
+    pub asked: (Option<String>, Option<String>),
+    /// How many times its scripts have left its document for another.
+    pub moves: usize,
+    /// The number of its first document, by which the frame is known from
+    /// outside: a place here may be another frame's later.
+    pub born: u64,
+    /// The number of the document its `iframe` is in.
+    pub inside: u64,
+    /// Whether it has gone, and left its place to the next.
+    pub gone: bool,
 }
 
 /// A document a frame shows, as the page hands it back.
 pub struct Shown {
+    /// Whether the frame had gone by then, and shows nothing.
+    pub gone: bool,
     /// The frame's address, as its `document.URL` reports it.
     pub url: String,
     /// The frame whose document holds the `iframe`, and the element there.
@@ -68,6 +84,10 @@ pub(crate) struct Page {
     /// which frame, and the id its own script gave it.
     workers: HashMap<u64, (usize, u64)>,
     next_worker: u64,
+    /// The number the next document of a frame gets.
+    next_document: u64,
+    /// What documents said that frames have left since.
+    left: Vec<(u64, ConsoleEntry)>,
 }
 
 impl Drop for Page {
@@ -98,6 +118,12 @@ impl Page {
                 shown_by: None,
                 depth: 0,
                 to_load: false,
+                document: 0,
+                asked: Default::default(),
+                moves: 0,
+                born: 0,
+                inside: 0,
+                gone: false,
             }],
             budget,
             started,
@@ -107,6 +133,8 @@ impl Page {
             preload: None,
             workers: HashMap::new(),
             next_worker: 1,
+            next_document: 1,
+            left: Vec::new(),
         })
     }
 
@@ -133,13 +161,104 @@ impl Page {
         let (top, showing) = (&self.frames[0].realm, &self.frames[shown_by].realm);
         showing.shows(&mut self.engine, &realm, element, top);
         let depth = self.frames[shown_by].depth + 1;
-        self.frames.push(Frame {
+        let frame = Frame {
             realm,
             shown_by: Some((shown_by, element)),
             depth,
             to_load,
-        });
-        Ok(self.frames.len() - 1)
+            document: self.next_document,
+            asked: Default::default(),
+            moves: 0,
+            born: self.next_document,
+            inside: self.frames[shown_by].document,
+            gone: false,
+        };
+        self.next_document += 1;
+        // A frame comes after the one that shows it.
+        let place = (shown_by + 1..self.frames.len()).find(|&at| self.frames[at].gone);
+        Ok(match place {
+            Some(place) => {
+                self.frames[place] = frame;
+                place
+            }
+            None => {
+                self.frames.push(frame);
+                self.frames.len() - 1
+            }
+        })
+    }
+
+    /// How many frames there are but for those that have gone.
+    pub fn live_frames(&self) -> usize {
+        self.frames.iter().filter(|frame| !frame.gone).count()
+    }
+
+    /// Let a frame go that is no longer part of the page. What scripts hold
+    /// of it they keep, but it does nothing more.
+    pub fn end_frame(&mut self, frame: usize) -> Result<(), RealmError> {
+        self.keep_said(frame);
+        let options = realm_options("about:blank", &self.identity);
+        let realm = Realm::create(&mut self.engine, &options)?;
+        realm.with_world(&mut self.engine, World::finish_parsing);
+        if let Some((over, element)) = self.frames[frame].shown_by {
+            let of = self.frames[frame].realm.id();
+            self.world_in(over, |world| {
+                let children = &mut world.frames.children;
+                children.retain(|child| child.element != element || child.realm != of);
+            });
+        }
+        self.frames[frame] = Frame {
+            realm,
+            shown_by: None,
+            depth: 0,
+            to_load: false,
+            document: self.next_document,
+            asked: Default::default(),
+            moves: 0,
+            born: self.next_document,
+            inside: 0,
+            gone: true,
+        };
+        self.next_document += 1;
+        Ok(())
+    }
+
+    pub fn frame(&self, frame: usize) -> &Frame {
+        &self.frames[frame]
+    }
+
+    pub fn frame_mut(&mut self, frame: usize) -> &mut Frame {
+        &mut self.frames[frame]
+    }
+
+    /// The number the next document of a frame gets.
+    pub fn next_document(&self) -> u64 {
+        self.next_document
+    }
+
+    /// The frame that shows the document of this number, if one does.
+    pub fn showing(&self, document: u64) -> Option<usize> {
+        self.frames
+            .iter()
+            .position(|frame| frame.document == document)
+    }
+
+    /// Whether the frame is still part of the page: its `iframe` is in a
+    /// document that is.
+    pub fn is_shown(&mut self, frame: usize) -> bool {
+        if self.frames[frame].gone {
+            return false;
+        }
+        let mut at = frame;
+        while let Some((over, element)) = self.shown_by(at) {
+            if self.frames[over].document != self.frames[at].inside
+                || !self.world_in(over, |w| w.with_document(|d| d.is_connected(element)))
+            {
+                return false;
+            }
+            at = over;
+        }
+        true
     }
 
     /// A realm for a document the frame `shown_by` has in itself: an empty
@@ -213,7 +332,7 @@ impl Page {
         let (shown_by, element) = self.frames[frame]
             .shown_by
             .expect("only a frame another shows is moved");
-        let realm = if url == "about:srcdoc" {
+        let realm = if matches!(url, "about:srcdoc" | "about:blank") {
             self.written_realm(shown_by, url)?
         } else {
             let options = realm_options(url, &self.identity);
@@ -233,8 +352,28 @@ impl Page {
         };
         let (top, showing) = (&self.frames[0].realm, &self.frames[shown_by].realm);
         showing.shows(&mut self.engine, &realm, element, top);
+        self.keep_said(frame);
+        if url == "about:blank" {
+            realm.with_world(&mut self.engine, World::finish_parsing);
+        }
         self.frames[frame].realm = realm;
+        self.frames[frame].document = self.next_document;
+        self.next_document += 1;
         Ok(())
+    }
+
+    /// Keep what a frame's document said, which is to be left for another.
+    fn keep_said(&mut self, frame: usize) {
+        let document = self.frames[frame].document;
+        let entries = self.world_in(frame, World::take_console);
+        self.left
+            .extend(entries.into_iter().map(|entry| (document, entry)));
+    }
+
+    /// Forget the workers a frame's document made, for the loader to end.
+    pub fn leave_workers(&mut self, frame: usize) -> Vec<u64> {
+        let gone = self.workers.extract_if(|_, (of, _)| *of == frame);
+        gone.map(|(id, _)| id).collect()
     }
 
     /// What the loader is to do for the workers the frames' scripts asked
@@ -289,6 +428,12 @@ impl Page {
 
     pub fn budget(&self) -> Budget {
         self.budget
+    }
+
+    /// Have it in this time zone, or the process's own. `false` if there is
+    /// none of that name.
+    pub fn set_timezone(&mut self, zone: Option<&str>) -> bool {
+        self.engine.set_timezone(zone)
     }
 
     /// How long the load has been going on.
@@ -410,33 +555,34 @@ impl Page {
         self.finish_task(frame, heard)
     }
 
-    pub fn describe(&mut self, id: &str) -> Option<(NodeKey, u8, String)> {
-        stint_webapi::evaluation::describe(&self.frames[0].realm, &mut self.engine, id)
+    pub fn describe(&mut self, frame: usize, id: &str) -> Option<(NodeKey, u8, String)> {
+        stint_webapi::evaluation::describe(&self.frames[frame].realm, &mut self.engine, id)
     }
 
-    pub fn resolve(&mut self, key: NodeKey, id: &str) -> Option<()> {
-        stint_webapi::evaluation::resolve(&self.frames[0].realm, &mut self.engine, key, id)
+    pub fn resolve(&mut self, frame: usize, key: NodeKey, id: &str) -> Option<()> {
+        stint_webapi::evaluation::resolve(&self.frames[frame].realm, &mut self.engine, key, id)
     }
 
     pub fn begin_evaluation(
         &mut self,
+        frame: usize,
         source: &str,
         arguments: Option<&[String]>,
         wait: bool,
     ) -> Result<Evaluation, JsError> {
         self.enter_script();
         let result = Evaluation::start(
-            &self.frames[0].realm,
+            &self.frames[frame].realm,
             &mut self.engine,
             source,
             arguments,
             wait,
         );
-        self.finish_task(0, result)
+        self.finish_task(frame, result)
     }
 
-    pub fn expose_version(&mut self) {
-        self.frames[0].realm.expose_version(&mut self.engine);
+    pub fn expose_version(&mut self, frame: usize) {
+        self.frames[frame].realm.expose_version(&mut self.engine);
     }
 
     pub fn pending(&mut self, result: &Evaluation) -> bool {
@@ -445,6 +591,7 @@ impl Page {
 
     pub fn finish_evaluation(
         &mut self,
+        frame: usize,
         result: Evaluation,
         wait: bool,
         by_value: bool,
@@ -452,13 +599,13 @@ impl Page {
     ) -> Result<JsValue, JsError> {
         self.enter_script();
         let result = result.finish(
-            &self.frames[0].realm,
+            &self.frames[frame].realm,
             &mut self.engine,
             wait,
             by_value,
             retain,
         );
-        self.finish_task(0, result)
+        self.finish_task(frame, result)
     }
 
     // Keep the watchdog armed through the checkpoint. V8 can consume a
@@ -656,11 +803,14 @@ impl Page {
         self.engine.cancel_termination();
     }
 
-    /// What every frame said since this was last asked.
-    pub fn said(&mut self) -> Vec<ConsoleEntry> {
-        let mut said = self.world(World::take_console);
-        for frame in 1..self.frames.len() {
-            said.extend(self.world_in(frame, World::take_console));
+    /// What every frame said since this was last asked, and the number of
+    /// the document that said it.
+    pub fn said(&mut self) -> Vec<(u64, ConsoleEntry)> {
+        let mut said = std::mem::take(&mut self.left);
+        for frame in 0..self.frames.len() {
+            let document = self.frames[frame].document;
+            let entries = self.world_in(frame, World::take_console);
+            said.extend(entries.into_iter().map(|entry| (document, entry)));
         }
         said
     }
@@ -673,6 +823,7 @@ impl Page {
         self.stop_watchdog();
         let document = self.world(World::take_document);
         let mut console = self.world(World::take_console);
+        console.extend(self.left.drain(..).map(|(_, entry)| entry));
         let mut shown = Vec::new();
         for frame in 1..self.frames.len() {
             console.extend(self.world_in(frame, World::take_console));
@@ -682,6 +833,7 @@ impl Page {
             self.world_in(frame, World::finish_parsing);
             let document = self.world_in(frame, World::take_document);
             shown.push(Shown {
+                gone: self.frames[frame].gone,
                 url,
                 shown_by: self.frames[frame].shown_by,
                 document,

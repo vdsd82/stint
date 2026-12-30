@@ -1,7 +1,7 @@
 //! Process-wide V8 setup. V8 is initialised once per process; the first
 //! [`crate::Engine`] decides the flags.
 
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 /// Process-wide V8 settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,6 +25,39 @@ pub fn init(options: &PlatformOptions) {
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
+}
+
+/// The time zone of pages that ask for none, once there are others.
+static HOME: Mutex<Option<String>> = Mutex::new(None);
+
+/// Have the engines of this process be in this time zone, by its IANA name,
+/// unless one is told another. `false` if there is none of that name.
+pub fn set_timezone(zone: &str) -> bool {
+    let mut home = HOME.lock().unwrap_or_else(PoisonError::into_inner);
+    init(&headless_defaults());
+    let known = v8::icu::set_default_time_zone(zone);
+    if known {
+        *home = Some(zone.to_owned());
+    }
+    known
+}
+
+/// Put the process in this time zone, or back in its own. Answers whether
+/// there is such a zone, and whether anything may have changed.
+pub(crate) fn enter_timezone(zone: Option<&str>) -> (bool, bool) {
+    let mut home = HOME.lock().unwrap_or_else(PoisonError::into_inner);
+    match (zone, &*home) {
+        (None, None) => (true, false),
+        (None, Some(home)) => (v8::icu::set_default_time_zone(home), true),
+        (Some(zone), _) => {
+            let before = v8::icu::get_default_time_zone();
+            let known = v8::icu::set_default_time_zone(zone);
+            if known {
+                home.get_or_insert(before);
+            }
+            (known, known)
+        }
+    }
 }
 
 /// The flags a headless, short-lived page wants: skip the optimisations that

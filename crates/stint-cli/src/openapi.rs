@@ -19,6 +19,30 @@ fn number(description: &str, least: u64, most: u64, usual: Option<u64>) -> Value
     schema
 }
 
+fn picture() -> Value {
+    json!({"type":"object","description":"How a PNG or JPEG is made","additionalProperties":false,"properties":{
+        "scale":{"type":"number","minimum":0.1,"maximum":4,"default":1,"description":"Pixels to each CSS pixel"},
+        "dark":{"type":"boolean","default":false,"description":"Have the page as for someone who prefers dark colors"},
+        "transparent":{"type":"boolean","default":false,"description":"Leave out the white behind a page without a background. PNG only"},
+        "quality":number("How good a JPEG is",1,100,Some(92)),
+        "selector":text("Picture only the first element this CSS selector matches"),
+        "clip":{"type":"array","items":{"type":"number","minimum":0},"minItems":4,"maxItems":4,"description":"Picture only this part: x, y, width and height. Not with a selector"},
+    }})
+}
+
+fn paper() -> Value {
+    json!({"type":"object","description":"How a PDF is laid out. One page as long as the document without any of it","additionalProperties":false,"properties":{
+        "paper":text("a3, a4, a5, letter, legal, tabloid, or a size such as 210mmx297mm"),
+        "landscape":{"type":"boolean","default":false},
+        "margin":text("One to four lengths, as CSS has them"),
+        "pages":text("Which to keep, such as 1-3,5,8-"),
+        "header":text("A line at the top of each page. {page}, {pages}, {title}, {url} and {date} stand for those"),
+        "footer":text("The same at the bottom"),
+        "noBackground":{"type":"boolean","default":false},
+        "scale":{"type":"number","minimum":0.1,"maximum":2,"default":1},
+    }})
+}
+
 /// What a request for a page may say.
 fn page() -> Value {
     json!({
@@ -43,6 +67,11 @@ fn page() -> Value {
         "script":text("JavaScript to run once that is done. Its value is data.result"),
         "bestAttempt":{"type":"boolean","default":false,"description":"Read the page all the same when waiting or an action fails"},
         "fullPage":{"type":"boolean","default":false,"description":"Picture the whole page, not only its first screen"},
+        "retries":number("How often to ask again when a server fails or is busy, waiting longer each time or as long as it says",0,5,Some(0)),
+        "maxTokens":number("About how many tokens one of the chunks may have",50,100_000,Some(500)),
+        "audit":{"type":"object","properties":{"links":{"type":"boolean","default":false,"description":"Follow the page's links, up to 200, and name the broken ones"}},"additionalProperties":false},
+        "picture":picture(),
+        "paper":paper(),
         "previous":{"type":"object","description":"Earlier data, to be told which parts of it changed"},
     })
 }
@@ -99,6 +128,11 @@ fn body(route: &str) -> Value {
             "delay":number("The least time between two requests to a host, in milliseconds",0,60_000,Some(0)),
             "concurrency":number("Pages read at once",1,8,Some(2)),
             "scrape":with(&["url","session","previous"], json!({})),
+            "webhook":{"type":"object","required":["url"],"additionalProperties":false,"description":"Where to POST what became of the crawl, as JSON","properties":{
+                "url":{"type":"string"},
+                "headers":{"type":"object","additionalProperties":{"type":"string"},"description":"Sent with it, such as a secret its receiver knows"},
+                "events":{"type":"array","items":{"type":"string","enum":["page","completed"]},"description":"page for each page as it is read, completed for the summary at the end. completed alone unless given"},
+            }},
         }}),
         _ => with(&[], json!({})),
     };
@@ -147,6 +181,10 @@ pub fn document() -> Value {
             "markdown" => "The page as Markdown",
             "links" => "The page's links",
             "map" => "The addresses of a site",
+            "download" => {
+                "A file: the one at an address, or what the actions on a page give. Raw for Accept: application/octet-stream"
+            }
+            "audit" => "What is amiss with a page: search, accessibility, performance and security",
             "screenshot" => "A picture of the page, raw for Accept: image/png or image/jpeg",
             _ => "The page as a PDF, raw for Accept: application/pdf",
         };
@@ -226,7 +264,7 @@ mod tests {
     /// A value the schema allows, for a request that is only parsed.
     fn sample(schema: &Value) -> Value {
         match schema["type"].as_str() {
-            Some("integer") => schema["minimum"].clone(),
+            Some("integer" | "number") => schema["minimum"].clone(),
             Some("boolean") => json!(true),
             Some("array") => match schema["minItems"].as_u64() {
                 Some(n) => Value::Array(vec![sample(&schema["items"]); n as usize]),

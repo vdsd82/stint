@@ -54,6 +54,73 @@ struct Ask {
     concurrency: usize,
     /// What to read of each page, as `/v1/scrape` has it.
     scrape: Request,
+    webhook: Option<Webhook>,
+}
+
+/// Where to tell of a crawl as it goes, so that nobody has to ask.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Webhook {
+    url: String,
+    /// Sent with it, such as a secret its receiver knows.
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    /// `page` for each page as it is read, and `completed` at the end.
+    #[serde(default)]
+    events: Vec<Event>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Event {
+    Page,
+    Completed,
+}
+
+impl Webhook {
+    fn check(&self) -> Result<(), String> {
+        validate_url(&self.url)?;
+        let own = |(name, value): (&String, &String)| {
+            crate::service::sendable(name, value) && !name.eq_ignore_ascii_case("content-type")
+        };
+        if self.headers.len() > 16 || !self.headers.iter().all(own) {
+            return Err("webhook.headers holds up to 16 headers that may be sent".into());
+        }
+        Ok(())
+    }
+    /// Tell it, three times at most. It has the pages' settings, but none of
+    /// their cookies.
+    fn tell(&self, io: &Handle, event: Event, about: &Value) -> Result<(), String> {
+        let wanted = self.events.is_empty() && event == Event::Completed;
+        if !wanted && !self.events.contains(&event) {
+            return Ok(());
+        }
+        let network = crate::tab::usual().network;
+        let client = stint_net::Client::new(stint_net::Identity::honest(), &network);
+        let client = client.and_then(|client| client.anonymous());
+        let client = client.map_err(|e| e.to_string())?;
+        let mut request = stint_net::Request::new(&self.url, stint_net::Destination::Other)
+            .with_method("POST")
+            .with_header("content-type", "application/json")
+            .with_body(about.to_string().into_bytes());
+        for (name, value) in &self.headers {
+            request = request.with_header(name, value);
+        }
+        let mut why = String::new();
+        for wait in [0, 1, 4] {
+            std::thread::sleep(Duration::from_secs(wait));
+            let sent = async {
+                tokio::time::timeout(Duration::from_secs(10), client.send(&request)).await
+            };
+            why = match io.block_on(sent) {
+                Ok(Ok(answer)) if answer.is_ok() => return Ok(()),
+                Ok(Ok(answer)) => format!("status {}", answer.status()),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".into(),
+            };
+        }
+        Err(format!("The webhook was not told: {why}"))
+    }
 }
 
 impl Default for Ask {
@@ -70,6 +137,7 @@ impl Default for Ask {
             delay: 0,
             concurrency: 2,
             scrape: Request::default(),
+            webhook: None,
         }
     }
 }
@@ -99,6 +167,7 @@ struct State {
 }
 
 pub struct Crawl {
+    id: String,
     ask: Ask,
     start: Url,
     state: Mutex<State>,
@@ -307,6 +376,7 @@ impl Crawl {
                     Some(error)
                 }
             };
+            let told = result.clone().filter(|_| state.ended.is_none());
             if state.ended.is_none()
                 && let Some(result) = result
             {
@@ -319,7 +389,28 @@ impl Crawl {
                     state.results.push(result);
                 }
             }
+            drop(state);
             self.changed.notify_all();
+            if let Some(page) = told {
+                self.tell(
+                    io,
+                    Event::Page,
+                    json!({"event":"page","id":self.id,"page":page}),
+                );
+            }
+        }
+    }
+
+    /// Tell the client's webhook, if there is one. That it could not be is
+    /// said once.
+    fn tell(&self, io: &Handle, event: Event, about: Value) {
+        if let Some(hook) = &self.ask.webhook
+            && let Err(why) = hook.tell(io, event, &about)
+        {
+            let mut state = lock(&self.state);
+            if !state.warnings.contains(&why) {
+                state.warnings.push(why);
+            }
         }
     }
 
@@ -345,9 +436,13 @@ impl Crawl {
             }
         });
         self.end("completed");
+        let mut about = self.summary();
+        about["event"] = json!("completed");
+        self.tell(io, Event::Completed, about);
     }
 
-    fn summary(&self, id: &str) -> Value {
+    fn summary(&self) -> Value {
+        let id = &self.id;
         let state = lock(&self.state);
         json!({"id":id,"url":self.ask.url,"status":state.ended.map_or("running", |(how, _)| how),
             "completed":state.results.len() - state.failed,"failed":state.failed,
@@ -381,8 +476,13 @@ impl Crawls {
             ));
         }
         ask.scrape.validate("crawl").map_err(Failure::invalid)?;
+        if let Some(hook) = &ask.webhook {
+            hook.check().map_err(Failure::invalid)?;
+        }
         ask.scrape.politely(ask.obey_robots, ask.delay);
+        let id = session_id();
         let crawl = Arc::new(Crawl {
+            id: id.clone(),
             start: start.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -408,17 +508,21 @@ impl Crawls {
             })?;
             kept.remove(&oldest);
         }
-        let id = session_id();
-        kept.insert(id.clone(), crawl.clone());
+        kept.insert(id, crawl.clone());
         drop(kept);
-        let summary = crawl.summary(&id);
+        let summary = crawl.summary();
         let (io, gate) = (io.clone(), gate.clone());
         std::thread::spawn(move || crawl.run(&io, &gate));
         Ok(summary)
     }
 
+    /// How many go on.
+    pub fn count(&self) -> usize {
+        lock(&self.0).values().filter(|crawl| !crawl.over()).count()
+    }
+
     pub fn list(&self) -> Value {
-        let mut list: Vec<Value> = lock(&self.0).iter().map(|(id, c)| c.summary(id)).collect();
+        let mut list: Vec<Value> = lock(&self.0).values().map(|c| c.summary()).collect();
         list.sort_by_key(|crawl| crawl["id"].to_string());
         json!({ "crawls": list })
     }
@@ -426,7 +530,7 @@ impl Crawls {
     /// How a crawl is going, and its results from `offset` on.
     pub fn show(&self, id: &str, offset: usize, limit: usize) -> Option<Value> {
         let crawl = lock(&self.0).get(id)?.clone();
-        let mut summary = crawl.summary(id);
+        let mut summary = crawl.summary();
         let state = lock(&crawl.state);
         let (mut results, mut bytes) = (Vec::new(), 0);
         for result in state.results.iter().skip(offset).take(limit) {
@@ -454,7 +558,7 @@ impl Crawls {
         }
         drop(kept);
         crawl.end("cancelled");
-        Some(crawl.summary(id))
+        Some(crawl.summary())
     }
 }
 

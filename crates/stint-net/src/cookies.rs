@@ -76,6 +76,11 @@ impl Jar {
         )
     }
 
+    /// Whether there are cookies to send to `url`.
+    pub(crate) fn has(&self, url: &str) -> bool {
+        self.0.matches(url).next().is_some()
+    }
+
     /// Apply one `document.cookie` assignment made at `url`. A script can
     /// neither make an `HttpOnly` cookie nor replace or delete one.
     pub fn set_from_script(&self, url: &str, text: &str) {

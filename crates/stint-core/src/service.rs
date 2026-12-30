@@ -787,6 +787,13 @@ impl Pages {
         Some((id, Box::new(side)))
     }
 
+    /// A frame has gone, and its document with it.
+    pub fn end(&mut self, frame: usize) {
+        if let Some(id) = self.ids.remove(&frame) {
+            self.leave(id);
+        }
+    }
+
     fn leave(&self, id: u64) {
         let Some(shared) = &self.shared else {
             return;

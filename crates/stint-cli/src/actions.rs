@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub const ACTIONS: &[&str] = &[
     "click",
     "fill",
+    "fill_form",
     "type",
     "press",
     "select",
@@ -35,6 +36,9 @@ pub fn validate(action: &Value) -> Result<(), String> {
         "fill" => &["selector", "value"],
         "type" => &["selector", "text"],
         "select" => &["selector"],
+        "fill_form" if !args["fields"].is_object() => {
+            return Err("fill_form needs arguments.fields".into());
+        }
         "press" => &["key"],
         "wait" if !args["time"].is_u64() => return Err("wait needs arguments.time".into()),
         "wait_for" if args["selector"].is_string() == args["script"].is_string() => {
@@ -69,6 +73,9 @@ fn on(tab: &Tab, selector: &str, body: &str) -> Result<Value, String> {
 pub fn followed(tab: &mut Tab) -> Result<String, String> {
     Ok(match tab.follow(true)? {
         Followed::Opened => json!({"url":tab.url,"status":tab.status}).to_string(),
+        Followed::Saved => {
+            json!({"downloaded":tab.files.last().map(crate::tab::File::about)}).to_string()
+        }
         Followed::Stayed => "ok".into(),
         Followed::Missing(field) => format!("The form was not sent: check the field {field}"),
     })
@@ -143,6 +150,7 @@ pub fn act(tab: &mut Tab, name: &str, args: &Value) -> Option<Result<String, Str
     Some(match name {
         "type" | "press" | "select" | "check" | "hover" | "scroll" => touch(tab, name, args),
         "wait" => wait(tab, args),
+        "fill_form" => fill_form(tab, args),
         "reload" => {
             let url = tab.url.clone();
             tab.load(&url)
@@ -157,6 +165,60 @@ pub fn act(tab: &mut Tab, name: &str, args: &Value) -> Option<Result<String, Str
         }),
         _ => return None,
     })
+}
+
+/// Fill in fields by what a person or a page calls them: a name, an id, a
+/// label, a placeholder, or a CSS selector.
+fn fill_form(tab: &mut Tab, args: &Value) -> Result<String, String> {
+    if !args["fields"].is_object() {
+        return Err("Expected fields as an object".into());
+    }
+    let submit = args["submit"] == true;
+    let script = format!(
+        r"(()=>{{const given=Object.entries({}), submit={submit};
+        const all=[...document.querySelectorAll('input,select,textarea')].filter(el=>!['hidden','submit','button','reset','image'].includes(el.type));
+        const plain=text=>(text||'').trim().replace(/[\s*:]+$/,'').replace(/\s+/g,' ').toLowerCase();
+        const label=el=>[...document.querySelectorAll('label')].filter(l=>el.id&&l.getAttribute('for')===el.id||l.contains(el)).map(l=>plain(l.textContent));
+        const find=key=>{{
+          const by=[el=>el.getAttribute('name')===key, el=>el.id===key, el=>label(el).includes(plain(key)),
+            el=>[el.getAttribute('aria-label'),el.getAttribute('placeholder')].some(text=>plain(text)===plain(key))];
+          for(const is of by) {{ const found=all.filter(is); if(found.length) return found; }}
+          try {{ return [...document.querySelectorAll(key)].filter(el=>'value' in el); }} catch {{ return []; }}
+        }};
+        const lost=given.filter(([key])=>!find(key).length).map(([key])=>key);
+        if(lost.length) throw Error('No such field: '+lost.join(', '));
+        let last;
+        for(const [key,value] of given) {{
+          const found=find(key), el=last=found[0];
+          if(el.disabled) throw Error('Disabled: '+key);
+          if(el.type==='radio') {{
+            const one=found.find(el=>el.value===String(value)||label(el).includes(plain(String(value))));
+            if(!one) throw Error('No such choice for '+key);
+            if(!one.checked) one.click();
+          }} else if(el.type==='checkbox') {{
+            const wanted=Array.isArray(value)?value.map(String):null;
+            for(const box of wanted?found:[el]) if(box.checked!==(wanted?wanted.includes(box.value):!!value)) box.click();
+          }} else {{
+            if(el.localName==='select') {{
+              const wanted=[value].flat().map(String);
+              const options=[...el.options].filter(o=>wanted.includes(o.value)||wanted.includes(o.textContent.trim()));
+              if(!options.length) throw Error('No such choice for '+key);
+              if(el.multiple) for(const o of el.options) o.selected=options.includes(o);
+              else {{ el.value=options[0].value; options[0].selected=true; }}
+            }} else {{ el.focus(); el.value=String(value); }}
+            for(const type of ['input','change']) el.dispatchEvent(new Event(type,{{bubbles:true}}));
+          }}
+        }}
+        if(submit) {{
+          const form=last?.form??last?.closest('form');
+          if(!form) throw Error('The fields are in no form');
+          form.requestSubmit(form.querySelector('button:not([type]),[type=submit],[type=image]'));
+        }}
+        return true}})()",
+        args["fields"]
+    );
+    query::evaluate(tab, script)?;
+    followed(tab)
 }
 
 fn wait(tab: &mut Tab, args: &Value) -> Result<String, String> {
@@ -233,12 +295,9 @@ fn touch(tab: &mut Tab, name: &str, args: &Value) -> Result<String, String> {
             on(tab, needed()?, body)?;
         }
         _ => {
-            // There is one viewport, and no part of the page is out of it:
-            // what a page does as it is scrolled is what this is for.
             let place = match selector {
                 Some(selector) => {
-                    let body =
-                        "el.scrollIntoView?.(); return el.getBoundingClientRect().top+scrollY";
+                    let body = "return el.getBoundingClientRect().top+scrollY";
                     on(tab, selector, body)?.as_f64().unwrap_or(0.0)
                 }
                 None if args["y"].is_number() => args["y"].as_f64().unwrap_or(0.0),
@@ -246,9 +305,10 @@ fn touch(tab: &mut Tab, name: &str, args: &Value) -> Result<String, String> {
             };
             let script = format!(
                 "(()=>{{const y=Math.max(0,Math.min({place},document.documentElement.scrollHeight-innerHeight));
-                globalThis.scrollTo?.(0,y);
-                for(const t of [document,globalThis]) t.dispatchEvent(new Event('scroll',{{bubbles:t===document}}));
-                document.dispatchEvent(new Event('scrollend',{{bubbles:true}})); return true}})()"
+                if(y!==scrollY) scrollTo(0,y);
+                // One that is there already may still have more to show.
+                else document.dispatchEvent(new Event('scroll',{{bubbles:true}}));
+                return new Promise(done=>requestAnimationFrame(()=>done(true)))}})()"
             );
             query::evaluate(tab, script)?;
         }

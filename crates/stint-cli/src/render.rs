@@ -1,5 +1,6 @@
 //! Isolate optional print dependencies from browser startup and ordinary loads.
-use crate::tab::Tab;
+use crate::picture::{Paper, Picture};
+use crate::tab::{SCHEME, Tab};
 use std::{
     io::Write,
     path::PathBuf,
@@ -52,24 +53,63 @@ fn fitted(tab: &Tab, boxes: &str) -> Option<String> {
 /// The most of a page a picture of all of it shows, in pixels from its top.
 const TALLEST: u32 = 16384;
 
-/// Picture the page: what fits `size`, or with `full` all there is of that
-/// width. With `fit`, its scripts first learn the real sizes of
-/// what they measured, where the renderer can tell. That is a `resize` to
-/// the page, so clients that drive it themselves do without.
-pub fn snapshot(
-    tab: &Tab,
-    format: &str,
-    encode: bool,
-    size: (u32, u32),
-    fit: bool,
-    full: bool,
-) -> Result<Vec<u8>, String> {
-    if !matches!(format, "png" | "jpeg" | "pdf") {
-        return Err("Unsupported snapshot format".into());
+/// What a picture is to be.
+#[derive(Clone, Default)]
+pub struct Shot {
+    /// `png`, `jpeg` or `pdf`.
+    pub format: String,
+    /// All there is of the page at the tab's width, and not only what fits.
+    pub full: bool,
+    /// Let its scripts first learn the real sizes of what they measured,
+    /// where the renderer can tell. That is a `resize` to the page, so
+    /// clients that drive it themselves do without.
+    pub fit: bool,
+    pub picture: Picture,
+    pub paper: Paper,
+}
+
+impl Shot {
+    pub fn of(format: &str) -> Self {
+        Self {
+            format: format.to_owned(),
+            ..Self::default()
+        }
+    }
+    pub fn check(&self) -> Result<(), String> {
+        if !matches!(self.format.as_str(), "png" | "jpeg" | "pdf") {
+            return Err("Unsupported snapshot format".into());
+        }
+        self.picture.check(&self.format)?;
+        self.paper.told().map(drop)
+    }
+}
+
+/// Picture the page, in base64.
+pub fn encoded(tab: &Tab, shot: &Shot) -> Result<String, String> {
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(snapshot(tab, shot)?))
+}
+
+/// Picture the page.
+pub fn snapshot(tab: &Tab, shot: &Shot) -> Result<Vec<u8>, String> {
+    shot.check()?;
+    let (format, size, fit, full) = (shot.format.as_str(), tab.size, shot.fit, shot.full);
+    let (picture, paper) = (&shot.picture, shot.paper.told()?);
+    let dark = picture.dark || tab.prefers_dark();
+    let network = &tab.options.network;
+    // What is in view, of a page that was scrolled.
+    let mut clip = picture.clip.clone();
+    let mut scrolled = false;
+    if format != "pdf" && !full && clip.is_none() && picture.selector.is_none() {
+        let at = crate::query::evaluate(tab, "[scrollX,scrollY]".into())?;
+        let (x, y) = (at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0));
+        if x > 0.0 || y > 0.0 {
+            scrolled = true;
+            clip = Some(vec![x, y, f64::from(size.0), f64::from(size.1)]);
+        }
     }
     let chrome = std::env::var_os("STINT_CSS_CHROME").is_some();
     if chrome || std::env::var_os("STINT_RENDER_PYTHON").is_none() {
-        use base64::Engine;
         let system = cfg!(native_webkit) && std::env::var_os("STINT_RENDER_RUST").is_none();
         let bytes = if chrome || system {
             let measure = fit
@@ -84,9 +124,20 @@ pub fn snapshot(
                     page.html()
                 }
             })?;
+            // The helper loads images and fonts itself, and may go no further
+            // than the page.
+            let relay = network
+                .public_only
+                .then(crate::relay::Relay::start)
+                .transpose()
+                .map_err(|e| e.to_string())?;
             let input = serde_json::json!({"url":tab.url,"html":html,
                 "width":size.0,"height":size.1,"format":format,"measure":measure,
-                "full":full.then_some(TALLEST)});
+                "full":full.then_some(TALLEST),"scale":picture.scale.unwrap_or(1.0),
+                "quality":f64::from(picture.quality.unwrap_or(92)) / 100.0,"dark":dark,
+                "transparent":picture.transparent,"selector":picture.selector,"clip":clip,"scrolled":scrolled,
+                "paper":paper,"relay":relay.as_ref().map(|relay| relay.port),
+                "offline":network.replay.is_some()});
             let mut command = Command::new("node");
             command.args(["-e", include_str!("browser.cjs")]);
             #[cfg(native_webkit)]
@@ -142,15 +193,16 @@ pub fn snapshot(
                 let tall = crate::query::evaluate(tab, tall)?;
                 size.1 = (tall.as_f64().unwrap_or(0.0) as u32).clamp(size.1, TALLEST);
             }
-            crate::paint::snapshot(tab, format, size)?
+            crate::paint::snapshot(tab, shot, clip, size)?
         };
-        return Ok(if encode {
-            base64::engine::general_purpose::STANDARD
-                .encode(bytes)
-                .into_bytes()
-        } else {
-            bytes
-        });
+        return Ok(bytes);
+    }
+    if network.public_only || network.replay.is_some() {
+        return Err("STINT_RENDER_PYTHON loads what it likes, and so goes without --block-private-networks and --replay".into());
+    }
+    // DevTools clients say how they want it whether or not they were asked to.
+    if fit && (*picture != Picture::default() || paper.is_some()) {
+        return Err("STINT_RENDER_PYTHON has a page as its style sheets say, and takes no options for it. Unset it".into());
     }
     let html = tab.run(|page| page.html())?;
     let python = std::env::var_os("STINT_RENDER_PYTHON").unwrap_or_else(|| "python3".into());
@@ -160,7 +212,7 @@ pub fn snapshot(
             "-c",
             include_str!("render.py"),
             format,
-            if encode { "base64" } else { "raw" },
+            "raw",
             &size.0.to_string(),
             &size.1.to_string(),
         ])
@@ -180,13 +232,18 @@ pub fn snapshot(
 /// How long an image keeps its page running first, unless told otherwise.
 pub const SETTLE_MS: u64 = 2000;
 
-pub fn run(url: String, path: PathBuf, kind: &str, settle: u64, full: bool) -> ExitCode {
+pub fn run(url: &str, path: PathBuf, size: (u32, u32), settle: u64, shot: &Shot) -> ExitCode {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut tab = Tab::new(rt.handle(), Default::default());
+    tab.size = size;
     tab.settle = std::time::Duration::from_millis(settle);
-    let result = tab
-        .load(&url)
-        .and_then(|()| snapshot(&tab, kind, false, (1280, 720), settle > 0, full))
+    if shot.picture.dark {
+        tab.media.insert(SCHEME.into(), "dark".into());
+    }
+    let result = shot
+        .check()
+        .and_then(|()| tab.load(url))
+        .and_then(|()| snapshot(&tab, shot))
         .and_then(|bytes| {
             std::fs::File::create_new(path)
                 .and_then(|mut f| f.write_all(&bytes))

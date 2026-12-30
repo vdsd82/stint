@@ -1,7 +1,7 @@
 //! What a target tells its client without being asked: its requests, what
 //! its page says, and calls of its bindings. And the requests it holds until
 //! the client says what is to become of them.
-use super::{Error, Value, json, start_time};
+use super::{Error, Value, frames::Known, frames::context, json, start_time};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -26,7 +26,7 @@ const MAX_BODIES: usize = 64 << 20;
 /// How long a page asks for nothing before its network counts as idle.
 const QUIET: Duration = Duration::from_millis(500);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -272,6 +272,7 @@ struct Going {
     id: String,
     loader: String,
     load: u64,
+    frame: String,
 }
 
 /// How the requests are going, those of the document shown and any left of
@@ -294,9 +295,9 @@ struct Rules {
 
 /// One target's line to its client.
 pub struct Wire {
-    socket: Socket,
+    pub socket: Socket,
     held: Held,
-    target: String,
+    pub target: String,
     context: String,
     /// The sessions events go to: none in particular, until a client has
     /// attached to the target.
@@ -306,13 +307,21 @@ pub struct Wire {
     tell: Sender<Said>,
     /// The number of the document asked for last, and of the one shown.
     loading: AtomicU64,
-    shown: AtomicU64,
+    /// The highest number so far.
+    latest: AtomicU64,
+    pub shown: AtomicU64,
+    /// The frames the client was told of.
+    pub known: Mutex<Vec<Known>>,
+    /// The names of the worlds every document has, the page's own first.
+    pub worlds: Mutex<Vec<String>>,
     /// Whether the client knows of the document that scripts run in.
     told: AtomicBool,
     /// Whether it was said that the page is to be left for another.
     pub leaving: AtomicBool,
     /// Whether the load under way asked the network for its document.
     asked: AtomicBool,
+    /// Whether what it asks for is a file, and not a page to show.
+    saving: AtomicBool,
     next: AtomicU64,
     pub bindings: Mutex<BTreeSet<String>>,
     traffic: Mutex<Traffic>,
@@ -337,10 +346,14 @@ impl Wire {
             awaited: Mutex::default(),
             tell: tell.clone(),
             loading: AtomicU64::new(0),
+            latest: AtomicU64::new(0),
             shown: AtomicU64::new(0),
+            known: Mutex::default(),
+            worlds: Mutex::new(vec![String::new()]),
             told: AtomicBool::new(true),
             leaving: AtomicBool::new(false),
             asked: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
             next: AtomicU64::new(0),
             bindings: Mutex::default(),
             traffic: Mutex::default(),
@@ -366,13 +379,21 @@ impl Wire {
     pub fn await_end(&self, key: &str) {
         lock(&self.awaited).push(key.to_owned());
     }
+    /// The document asked for was a file: this one goes on.
+    pub fn stay(&self, loader: u64) {
+        self.loading.store(loader, Ordering::SeqCst);
+        self.show(loader);
+    }
     /// Another document is about to load. Answers its number.
-    pub fn load(&self) -> u64 {
+    pub fn load(&self, saving: bool) -> u64 {
+        self.saving.store(saving, Ordering::SeqCst);
         self.told.store(false, Ordering::SeqCst);
         self.asked.store(false, Ordering::SeqCst);
         let mut traffic = lock(&self.traffic);
         (traffic.quiet, traffic.told) = (None, false);
-        self.loading.fetch_add(1, Ordering::SeqCst) + 1
+        let number = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        self.loading.store(number, Ordering::SeqCst);
+        number
     }
     /// Whether the load asked the network for its document, and so told the
     /// client of it.
@@ -442,13 +463,28 @@ impl Wire {
             }
             !settled
         });
-        let context = self.shown.load(Ordering::SeqCst) * 1000 + 1;
+        // The page goes on in the course of this, and its frames with it.
+        let own = page.evaluate("__stintDrain()", false, true).ok();
+        self.tell_frames(page);
+        let shown = self.shown.load(Ordering::SeqCst);
         let names = lock(&self.bindings).clone();
-        if !names.is_empty()
-            && let Ok(JsValue::String(calls)) = page.evaluate("__stintDrain()", false, true)
-            && let Ok(Value::Array(calls)) = serde_json::from_str(&calls)
-        {
+        let mut beside = false;
+        let frames = lock(&self.known).clone();
+        let frames = frames.iter().filter_map(|(_, info)| info.as_ref());
+        for document in std::iter::once(0).chain(frames.map(|info| info.document)) {
+            let context = context(shown, document, 0);
+            let calls = match document {
+                0 => own.clone(),
+                _ => page
+                    .within(document, |page| page.peek("JSON.stringify(__stintDrain())"))
+                    .flatten(),
+            };
+            let Some(JsValue::String(calls)) = calls else {
+                continue;
+            };
+            let calls: Vec<Value> = serde_json::from_str(&calls).unwrap_or_default();
             for call in calls {
+                beside |= call.get(0).is_none();
                 if let (Some(name), Some(payload)) = (call[0].as_str(), call[1].as_str())
                     && names.contains(name)
                 {
@@ -457,8 +493,9 @@ impl Wire {
                 }
             }
         }
-        for entry in page.console() {
+        for (document, entry) in page.console_by_document() {
             use stint_webapi::Level;
+            let context = context(shown, document, 0);
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |t| t.as_secs_f64() * 1000.0);
@@ -479,9 +516,8 @@ impl Wire {
                 "args":[{"type":"string","value":text}],"stackTrace":{"callFrames":[]}}),
             );
         }
-        // It says so again and again, until the thread that carries out
         // Said once, until the thread that carries out commands sees to it.
-        if page.is_leaving() && !self.leaving.swap(true, Ordering::SeqCst) {
+        if (beside || page.is_leaving()) && !self.leaving.swap(true, Ordering::SeqCst) {
             let _ = self.tell.send(Said::Leaving(self.target.clone()));
         }
         // The page has been written anew: it has loaded again.
@@ -514,7 +550,16 @@ impl Watch for Wire {
             let document = request.destination() == Destination::Document;
             let number = self.next.fetch_add(1, Ordering::SeqCst) + 1;
             let load = self.loading.load(Ordering::SeqCst);
-            let loader = self.loader_id();
+            // Once the client knows the page, it may know the frame that is
+            // to show a document.
+            let shower = request
+                .shower()
+                .filter(|shower| self.told.load(Ordering::SeqCst) && self.attached(*shower));
+            let frame = self.frame_id(shower.map_or(0, |shower| shower.frame));
+            let loader = match shower {
+                Some(shower) => self.document_id(shower.document),
+                None => self.loader_id(),
+            };
             // The document's own request goes by the name of its load. So
             // does that of the page a script left for this one, and it is
             // over by now.
@@ -534,6 +579,8 @@ impl Watch for Wire {
                     self.event("Network.loadingFinished", over);
                 }
                 loader.clone()
+            } else if shower.is_some() {
+                loader.clone()
             } else {
                 format!("{}.{number}", self.target)
             };
@@ -541,6 +588,7 @@ impl Watch for Wire {
                 id: id.clone(),
                 loader: loader.clone(),
                 load,
+                frame: frame.clone(),
             };
             lock(&self.traffic).going.insert(number, going);
             let kind = kind(request.destination());
@@ -558,7 +606,7 @@ impl Watch for Wire {
             let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             self.event(
                 "Network.requestWillBeSent",
-                json!({"requestId":id,"loaderId":loader,"frameId":self.target,
+                json!({"requestId":id,"loaderId":loader,"frameId":frame,
                 "documentURL":request.referrer().unwrap_or(request.url()),"timestamp":start_time(),
                 "wallTime":wall.map_or(0.0, |t| t.as_secs_f64()),"type":kind,"request":said,
                 "redirectHasExtraInfo":false,"initiator":{"type":"other"}}),
@@ -580,7 +628,7 @@ impl Watch for Wire {
             };
             self.event(
                 "Fetch.requestPaused",
-                json!({"requestId":held,"networkId":id,"frameId":self.target,
+                json!({"requestId":held,"networkId":id,"frameId":frame,
                 "resourceType":kind,"request":said}),
             );
             let verdict = match answer.await {
@@ -603,12 +651,23 @@ impl Watch for Wire {
     fn after(&self, number: u64, request: &Request, ending: Ending<'_>) {
         let kind = kind(request.destination());
         let mut traffic = lock(&self.traffic);
-        let Some(Going { id, loader, load }) = traffic.going.remove(&number) else {
+        let Some(Going {
+            id,
+            loader,
+            load,
+            frame,
+        }) = traffic.going.remove(&number)
+        else {
             return;
         };
         if matches!(ending, Ending::Answered { lasting: false, .. }) {
-            let (id, loader) = (id.clone(), loader.clone());
-            traffic.going.insert(number, Going { id, loader, load });
+            let going = Going {
+                id: id.clone(),
+                loader: loader.clone(),
+                load,
+                frame: frame.clone(),
+            };
+            traffic.going.insert(number, going);
         } else if load == self.loading.load(Ordering::SeqCst) {
             traffic.quiet = Some(Instant::now());
         }
@@ -630,10 +689,31 @@ impl Watch for Wire {
                 status,
                 headers,
                 ..
-            } => (url, status, headers),
+            } => {
+                if request.destination() == Destination::Document
+                    && stint_core::loader::is_file(status, |name| {
+                        let mut found = headers.iter().filter(|(key, _)| key == name);
+                        found.next().map(|(_, value)| &**value)
+                    })
+                {
+                    self.saving.store(true, Ordering::SeqCst);
+                }
+                (url, status, headers)
+            }
             Ending::Finished(body) => {
                 if let Some(body) = body {
                     self.keep(&id, body);
+                }
+                // As in Chrome, going to a file is given up for saving it.
+                if request.destination() == Destination::Document
+                    && self.saving.swap(false, Ordering::SeqCst)
+                {
+                    self.event(
+                        "Network.loadingFailed",
+                        json!({"requestId":id,"timestamp":start_time(),"type":kind,
+                        "errorText":"net::ERR_ABORTED","canceled":true}),
+                    );
+                    return;
                 }
                 self.event(
                     "Network.loadingFinished",
@@ -648,7 +728,7 @@ impl Watch for Wire {
             // does not say one by one.
             let said = json!({"url":url,"method":"GET","headers":{},"initialPriority":"High",
                 "referrerPolicy":"strict-origin-when-cross-origin"});
-            self.event("Network.requestWillBeSent", json!({"requestId":id,"loaderId":loader,"frameId":self.target,
+            self.event("Network.requestWillBeSent", json!({"requestId":id,"loaderId":loader,"frameId":frame,
                 "documentURL":url,"timestamp":start_time(),"wallTime":0,"type":kind,"request":said,
                 "redirectHasExtraInfo":false,"initiator":{"type":"other"},"redirectResponse":{"url":request.url(),
                 "status":302,"statusText":"Found","headers":{"location":url},"mimeType":"","charset":"",
@@ -659,14 +739,14 @@ impl Watch for Wire {
             if self.held.hold(self, &held, url, kind).is_some() {
                 self.event(
                     "Fetch.requestPaused",
-                    json!({"requestId":held,"networkId":id,"frameId":self.target,
+                    json!({"requestId":held,"networkId":id,"frameId":frame,
                     "resourceType":kind,"request":said}),
                 );
             }
         }
         let content = headers.iter().find(|(name, _)| name == "content-type");
         let mime = content.and_then(|(_, value)| value.split(';').next());
-        self.event("Network.responseReceived", json!({"requestId":id,"loaderId":loader,"frameId":self.target,
+        self.event("Network.responseReceived", json!({"requestId":id,"loaderId":loader,"frameId":frame,
             "timestamp":start_time(),"type":kind,"hasExtraInfo":false,"response":{"url":url,"status":status,
             "statusText":"","headers":header_map(headers),"mimeType":mime.unwrap_or(""),"charset":"",
             "connectionReused":false,"connectionId":0,"encodedDataLength":0,"securityState":"neutral"}}));

@@ -1,9 +1,10 @@
-//! JSON transport on this machine's own address. One bounded request per
+//! JSON transport on one address. One bounded request per
 //! connection, each on a thread of its own, and no CORS.
 use crate::{
+    agent::Agent,
+    door::{Caller, Door},
     mcp, query,
     service::{Failure, Reply, Service},
-    tab::Tab,
     webdriver,
 };
 use serde_json::{Value, json};
@@ -67,20 +68,14 @@ impl<T> Sessions<T> {
     }
 }
 
-pub fn serve(port: u16, token: Option<String>) -> ExitCode {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("stint: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+pub fn serve(listener: TcpListener, door: Door) -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = Arc::new(Server {
         io: runtime.handle().clone(),
-        token: token.filter(|token| !token.is_empty()),
+        door,
         drivers: Sessions::new(32),
         agents: Sessions::new(32),
+        count: Count::default(),
         service: Service::new(runtime.handle()),
     });
     eprintln!(
@@ -160,22 +155,54 @@ pub fn session_id() -> String {
     format!("{:016x}{:016x}", random.hash_one(0), random.hash_one(1))
 }
 
-/// Whether two texts are the same, taking as long to say so wherever they
-/// differ.
-fn same(a: &str, b: &str) -> bool {
-    let differ = a
-        .bytes()
-        .zip(b.bytes())
-        .fold(0, |all, (a, b)| all | (a ^ b));
-    a.len() == b.len() && std::hint::black_box(differ) == 0
+/// What was answered so far, by endpoint and status, for `/metrics`.
+#[derive(Default)]
+struct Count(Mutex<std::collections::BTreeMap<(String, u16), (u64, f64)>>);
+impl Count {
+    fn add(&self, route: &str, status: u16, took: Duration) {
+        // The names there are, and not whatever a client makes up.
+        let route = route.split('?').next().unwrap_or("");
+        let first = route.split('/').next().unwrap_or("");
+        let route = match first {
+            _ if crate::service::PAGES.contains(&route) => route,
+            "sessions" | "crawl" | "health" | "openapi.json" => first,
+            _ => "unknown",
+        };
+        let mut counts = lock(&self.0);
+        let count = counts.entry((route.to_owned(), status)).or_default();
+        count.0 += 1;
+        count.1 += took.as_secs_f64();
+    }
+    /// As Prometheus reads it.
+    fn told(&self) -> String {
+        let counts = lock(&self.0);
+        let mut text = String::new();
+        for (name, seconds) in [
+            ("stint_requests_total", false),
+            ("stint_request_seconds_total", true),
+        ] {
+            text.push_str(&format!("# TYPE {name} counter\n"));
+            for ((route, status), (count, took)) in counts.iter() {
+                let value = if seconds {
+                    format!("{took:.6}")
+                } else {
+                    count.to_string()
+                };
+                text.push_str(&format!(
+                    "{name}{{endpoint=\"{route}\",status=\"{status}\"}} {value}\n"
+                ));
+            }
+        }
+        text
+    }
 }
 
 struct Server {
     io: tokio::runtime::Handle,
-    /// What a client has to know, if it was started with one.
-    token: Option<String>,
+    door: Door,
     drivers: Sessions<webdriver::Driver>,
-    agents: Sessions<Tab>,
+    agents: Sessions<Agent>,
+    count: Count,
     service: Service,
 }
 impl Server {
@@ -210,26 +237,19 @@ impl Server {
                 .find(|h| h.name.eq_ignore_ascii_case(key))
                 .and_then(|h| std::str::from_utf8(h.value).ok())
         };
-        // By any other name, it is a web page that has the browser ask.
-        let addr = stream.local_addr()?;
-        let named = [addr.to_string(), format!("localhost:{}", addr.port())];
-        if !header("host").is_some_and(|host| named.iter().any(|name| name == host))
-            || req.headers.iter().any(|h| {
-                h.name.eq_ignore_ascii_case("origin")
-                    || h.name.eq_ignore_ascii_case("transfer-encoding")
-            })
-        {
-            return send(stream, 403, Value::Null, None);
-        }
-        if let Some(token) = &self.token {
-            let given = header("authorization").unwrap_or("");
-            let given = given
-                .split_once(' ')
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
-            if !given.is_some_and(|(_, given)| same(given.trim(), token)) {
+        let caller = Caller {
+            host: header("host"),
+            page: header("origin").is_some() || header("transfer-encoding").is_some(),
+            authorization: header("authorization"),
+            token: None,
+        };
+        match self.door.admits(&caller, stream.local_addr()?) {
+            Ok(()) => {}
+            Err(401) => {
                 let error = json!({"error":"Send the token this server was started with, as Authorization: Bearer","code":"unauthorized"});
                 return send(stream, 401, error, None);
             }
+            Err(status) => return send(stream, status, Value::Null, None),
         }
         let size = header("content-length")
             .unwrap_or("0")
@@ -252,10 +272,31 @@ impl Server {
         let method = req.method.unwrap_or("");
         if let Some(route) = path.strip_prefix("/v1/") {
             let accept = header("accept").unwrap_or("");
-            return match self.service.dispatch(method, route, data, accept) {
+            let started = std::time::Instant::now();
+            let reply = self.service.dispatch(method, route, data, accept);
+            let status = match &reply {
+                Reply::Json(status, _) => *status,
+                Reply::Bytes(..) => 200,
+            };
+            self.count.add(route, status, started.elapsed());
+            return match reply {
                 Reply::Json(status, value) => send(stream, status, value, None),
                 Reply::Bytes(mime, bytes) => answer(stream, 200, mime, &bytes, None),
             };
+        }
+        if path == "/metrics" && method == "GET" {
+            let mut text = self.count.told();
+            for (name, value) in [
+                ("stint_webdriver_sessions", self.drivers.list().len()),
+                ("stint_mcp_sessions", self.agents.list().len()),
+            ]
+            .into_iter()
+            .chain(self.service.gauges())
+            {
+                text.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
+            }
+            let mime = "text/plain; version=0.0.4";
+            return answer(stream, 200, mime, text.as_bytes(), None);
         }
         if path == "/mcp" {
             let key = header("mcp-session-id").unwrap_or("");
@@ -268,25 +309,25 @@ impl Server {
             }
             let new = data["method"] == "initialize";
             let id = if new {
-                let tab = || Tab::new(&self.io, Default::default());
-                let Some(id) = self.agents.open(tab) else {
+                let agent = || Agent::new(&self.io, None);
+                let Some(id) = self.agents.open(agent) else {
                     return send(stream, 429, Value::Null, None);
                 };
                 id
             } else {
                 key.into()
             };
-            let Some(tab) = self.agents.get(&id) else {
+            let Some(agent) = self.agents.get(&id) else {
                 return send(stream, 404, Value::Null, None);
             };
-            let result = mcp::respond(&mut lock(&tab), &data);
+            let result = mcp::respond(&mut lock(&agent), &data);
             return match result {
                 Some(result) => send(stream, 200, result, new.then_some(id.as_str())),
                 None => send(stream, 202, Value::Null, None),
             };
         }
         if path == "/fetch" && method == "POST" {
-            let mut tab = Tab::new(&self.io, Default::default());
+            let mut tab = crate::tab::Tab::new(&self.io, Default::default());
             let result = tab.load(data["url"].as_str().unwrap_or("")).and_then(|()| {
                 query::read(
                     &tab,

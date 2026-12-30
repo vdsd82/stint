@@ -242,7 +242,7 @@ pub(crate) fn named<'s>(
     if !of_document {
         let frame = {
             let world = interop::world(scope);
-            world.frames.children.iter().copied().find(|frame| {
+            world.shown_frames().into_iter().find(|frame| {
                 world.with_document(|document| {
                     document.attribute(frame.element, "name") == Some(name)
                 })

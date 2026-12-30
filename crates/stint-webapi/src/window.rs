@@ -370,7 +370,7 @@ constant_getter!(origin_get, |scope| string(
 constant_getter!(self_get, |scope| interop::window(scope).cast());
 constant_getter!(length_get, |scope| number(
     scope,
-    interop::world(scope).frames.children.len() as f64
+    interop::world(scope).shown_frames().len() as f64
 ));
 
 /// The frame that shows this one: its window, as this one may have it, and
@@ -437,8 +437,7 @@ fn frame_at<'s, 'i, 'a, 'r>(
     mut rv: ReturnValue<'r, v8::Value>,
 ) -> v8::Intercepted {
     let Some(frame) = interop::world(scope)
-        .frames
-        .children
+        .shown_frames()
         .get(index as usize)
         .copied()
     else {

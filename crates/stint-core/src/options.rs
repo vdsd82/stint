@@ -35,6 +35,9 @@ pub struct Options {
     pub scripts: bool,
     /// Automation settings applied before the first document script.
     pub init_scripts: Vec<String>,
+    /// Whether every frame's documents run them too, and not the page's
+    /// alone.
+    pub init_frames: bool,
     /// The viewport, as `(width, height)`, or [`DEFAULT_VIEWPORT`].
     pub viewport: Option<(u32, u32)>,
     pub trace_api: bool,
@@ -63,6 +66,9 @@ pub struct Options {
     /// frame of its own on the page's isolate, under the same budget.
     /// Without it, an `iframe` shows nothing and fires no `load`.
     pub frames: bool,
+    /// The time zone the page is in, by its IANA name. The process's own
+    /// otherwise.
+    pub timezone: Option<String>,
     /// Which stylesheets are read for the page's text.
     pub stylesheets: Stylesheets,
 }
@@ -75,6 +81,7 @@ impl Default for Options {
             budget: Budget::default(),
             scripts: true,
             init_scripts: Vec::new(),
+            init_frames: false,
             viewport: None,
             trace_api: false,
             storage: None,
@@ -84,6 +91,7 @@ impl Default for Options {
             workers: true,
             service_workers: Some(Default::default()),
             frames: false,
+            timezone: None,
             stylesheets: Stylesheets::All,
         }
     }

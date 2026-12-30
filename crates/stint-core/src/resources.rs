@@ -216,6 +216,10 @@ impl Downloads {
     pub fn renew(&mut self) {
         self.count = self.pending.len();
     }
+    /// Bring a frame no more of what its last document asked for.
+    pub fn forget(&mut self, frame: usize) {
+        self.pending.retain(|_, (asker, _)| *asker != frame);
+    }
     pub fn active(&self) -> bool {
         !self.pending.is_empty()
     }

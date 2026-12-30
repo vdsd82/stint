@@ -707,6 +707,7 @@ pub(crate) type KeptMember = (
 /// Everything one realm's scripts can reach.
 pub struct World {
     pub sockets_allowed: bool,
+    pub socket_rules: crate::SocketRules,
     pub(crate) sockets: rustc_hash::FxHashMap<usize, crate::socket::Socket>,
     pub sync_request: Option<crate::resources::SyncRequest>,
     pub handles: HashMap<String, v8::Global<v8::Value>>,
@@ -818,6 +819,7 @@ impl World {
             sync_request: None,
             sockets: Default::default(),
             sockets_allowed: false,
+            socket_rules: Default::default(),
             blobs: Default::default(),
             worker: WorkerSide {
                 module: options.module_worker,
@@ -978,6 +980,16 @@ impl World {
             return parser.builder().is_inert(key);
         }
         self.inert.contains(&key)
+    }
+
+    /// The frames the document shows now: those whose `iframe` is in it.
+    pub fn shown_frames(&self) -> Vec<crate::frames::Frame> {
+        self.with_document(|document| {
+            let children = self.frames.children.iter().copied();
+            children
+                .filter(|frame| document.is_connected(frame.element))
+                .collect()
+        })
     }
 
     /// Whether the parser is still at work.

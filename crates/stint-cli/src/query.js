@@ -73,7 +73,7 @@
         if(node.nodeType !== 1) return '';
         const tag=node.localName;
         if(silent.has(tag) || tag==='head' || gone.has(node)) return '';
-        if(tag==='pre') return '\n\n```\n'+raw(node).replace(/\n$/,'')+'\n```\n\n';
+        if(tag==='pre') return !raw(node).trim() ? '' : '\n\n```\n'+raw(node).replace(/\n$/,'')+'\n```\n\n';
         if(tag==='img') {
           const alt=(node.getAttribute('alt') ?? '').trim(), src=node.getAttribute('src');
           if(!alt || !src || src.startsWith('data:')) return alt;

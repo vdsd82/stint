@@ -43,6 +43,18 @@ pub struct Request {
     body: Option<Body>,
     method: Option<String>,
     credentials: Credentials,
+    /// The frame that is to show what comes, for who watches the requests.
+    shower: Option<Shower>,
+}
+
+/// The frame a document is asked for, as its page counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shower {
+    pub frame: u64,
+    /// The frame that shows that one.
+    pub over: u64,
+    /// The number the document will have.
+    pub document: u64,
 }
 
 impl Request {
@@ -55,7 +67,24 @@ impl Request {
             body: None,
             method: None,
             credentials: Credentials::All,
+            shower: None,
         }
+    }
+
+    /// The same request, for what a frame of a page is to show.
+    pub fn shown_in_frame(mut self) -> Self {
+        self.destination = Destination::Iframe;
+        self
+    }
+
+    /// Say which frame is to show what comes.
+    pub fn for_frame(mut self, shower: Shower) -> Self {
+        self.shower = Some(shower);
+        self
+    }
+
+    pub fn shower(&self) -> Option<Shower> {
+        self.shower
     }
 
     /// Send `data` with POST, as a submitted form is.

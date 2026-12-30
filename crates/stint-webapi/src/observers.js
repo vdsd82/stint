@@ -3,11 +3,17 @@
 ((defined, attributes) => {
   const expose = (name, value) => Object.defineProperty(globalThis, name,
     {value, writable:true, configurable:true});
+  // What moves targets in or out of view. The last is for a frame, whose
+  // own window may be out of view: a tab says how much of it is not.
+  const changes = ['scroll','resize','__stintseen'];
   class IntersectionObserver {
     #targets = new Set();
     #pending = new Set();
     #callback;
     #frame;
+    // What was last said of each target, for what scrolling changes.
+    #said = new WeakMap();
+    #scrolled = () => { for (const target of this.#targets) this.#pending.add(target); this.#look(); };
     constructor(callback, options = {}) {
       if (typeof callback !== 'function') throw new TypeError('Expected a callback');
       this.#callback = callback;
@@ -20,25 +26,37 @@
       if (this.#targets.has(target)) return;
       this.#targets.add(target);
       this.#pending.add(target);
+      if (this.#targets.size === 1) for (const type of changes) addEventListener(type,this.#scrolled,true);
+      this.#look();
+    }
+    #look() {
       this.#frame ??= requestAnimationFrame(() => {
         this.#frame = undefined;
         const entries = this.takeRecords();
         if (entries.length) this.#callback(entries,this);
       });
     }
-    unobserve(target) { this.#targets.delete(target); this.#pending.delete(target); }
-    disconnect() { this.#targets.clear(); this.#pending.clear(); }
+    #still() { if (!this.#targets.size) for (const type of changes) removeEventListener(type,this.#scrolled,true); }
+    unobserve(target) { this.#targets.delete(target); this.#pending.delete(target); this.#said.delete(target); this.#still(); }
+    disconnect() { this.#targets.clear(); this.#pending.clear(); this.#said = new WeakMap(); this.#still(); }
     takeRecords() {
       const rootBounds = this.root?.getBoundingClientRect() ?? new DOMRect(0,0,innerWidth,innerHeight);
+      const seen = this.root ? undefined : globalThis.__stintSeen;
+      const [left,top,right,bottom] = seen ?? [rootBounds.left,rootBounds.top,rootBounds.right,rootBounds.bottom];
       const result = [];
       for (const target of this.#pending) {
         const rect = target.getBoundingClientRect();
-        const x = Math.max(rootBounds.left,rect.left), y = Math.max(rootBounds.top,rect.top);
-        const w = Math.min(rootBounds.right,rect.right)-x, h = Math.min(rootBounds.bottom,rect.bottom)-y;
+        const x = Math.max(left,rect.left), y = Math.max(top,rect.top);
+        const w = Math.min(right,rect.right)-x, h = Math.min(bottom,rect.bottom)-y;
         const isIntersecting = target.isConnected && (!this.root || this.root.contains(target)) && w >= 0 && h >= 0;
+        const ratio = !isIntersecting ? 0 : rect.width*rect.height ? w*h/(rect.width*rect.height) : 1;
+        // Told again only as it comes into view, leaves it, or passes a threshold.
+        const now = isIntersecting ? 1+this.thresholds.filter(least => ratio >= least).length : 0;
+        if (this.#said.get(target) === now) continue;
+        this.#said.set(target,now);
         result.push({target,time:performance.now(),rootBounds,boundingClientRect:rect,isIntersecting,
           intersectionRect:isIntersecting ? new DOMRect(x,y,w,h) : new DOMRect(),
-          intersectionRatio:!isIntersecting ? 0 : rect.width*rect.height ? w*h/(rect.width*rect.height) : 1});
+          intersectionRatio:ratio});
       }
       this.#pending.clear();
       return result;

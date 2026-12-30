@@ -13,7 +13,9 @@ use crate::world::Interface;
 fn shown_frame(cx: &Cx<'_, '_, '_>, this: NodeKey) -> Option<crate::frames::Frame> {
     let world = cx.world();
     world
-        .with_document(|document| document.is_html_element(this, "iframe"))
+        .with_document(|document| {
+            document.is_html_element(this, "iframe") && document.is_connected(this)
+        })
         .then(|| world.frames.child(this))
         .flatten()
 }

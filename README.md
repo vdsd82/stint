@@ -157,8 +157,9 @@ stint eval https://example.com --script 'indexedDB.databases()'
 
 - Performance observers report marks and measures. Fonts support local
   registrations. Remote font loading and a full performance timeline are unavailable.
-- Live sessions follow ordinary same-tab links and send forms, including
-  multipart files. Downloads and opening new tabs are outside this flow.
+- Live sessions follow links, send forms, including multipart files, open
+  the new tabs a page asks for and [keep the files it gives](#downloads).
+  `fetch` and `query` load the page they were given and no other.
   See [logins](EXAMPLES.md#11-log-in-and-stay-logged-in).
 - A page that a script leaves (`location.href`, `assign`, `replace`,
   `reload`) or that names another in a `refresh` within a second is
@@ -171,10 +172,9 @@ stint eval https://example.com --script 'indexedDB.databases()'
   forwarding or proxy transport and are disabled with explicit proxy URLs,
   robots enforcement or rate limits. Allow time for events with `--settle`.
   Each realm allows eight sockets with messages up to 1 MiB.
-- An `iframe` shows a frame only with
-  `--frames`, and then up to 24 frames, four deep. A frame does not move on
-  to another document, and the DevTools protocols do not describe frames
-  yet. See [frames](#frames).
+- An `iframe` shows a frame only with `--frames`, and then up to 24 at a
+  time, four deep. Playwright and Puppeteer reach into them. WebDriver and
+  BiDi see the page alone. See [frames](#frames).
 - Dedicated workers run, each on a thread of its own, and end when their
   load does. Service workers answer a page's `fetch` and
   `XMLHttpRequest` calls, but not its navigations, scripts, styles or
@@ -237,6 +237,35 @@ and `--dump none` ask for no stylesheets. See
 `--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
 `--frames`, `--no-cache`, `--obey-robots`, `--rate-limit`, `--wait-script`,
 `--inject-script`, `--inject-script-file` and `--fail-on-http-error`.
+
+More commands do one job each:
+
+```sh
+stint download https://example.com/report.pdf
+stint download https://example.com/reports --click '#latest' -o latest.pdf
+stint audit https://example.com/ --links --fail-on error
+stint watch https://example.com/prices --selector .price --state prices.txt
+stint completions zsh > ~/.zfunc/_stint
+```
+
+See [examples of each](EXAMPLES.md#download-a-file).
+
+### What every command that loads pages takes
+
+| Option | Does |
+|---|---|
+| `--block-private-networks` | Reaches the public internet only. It refuses this machine and its networks by address, by name and after a redirect, for pages, sockets and pictures alike |
+| `--block-list <FILE>` | Loads nothing that EasyList rules or a `hosts` file refuse. May be given more than once |
+| `--cache-dir <DIR>` | Keeps answers any visitor may have, up to 512 MiB, for the next runs |
+| `--har <FILE>` | Writes every request and answer to a HAR file. It holds logins too, so only you can read it. Not for `serve` and `cdp`, which have no end to write it at |
+| `--replay <FILE>` | Answers from such a file and asks the network nothing |
+| `--timezone <ZONE>` | Puts pages in a time zone, such as `Asia/Kolkata` |
+| `--ca-file <FILE>` | Trusts these certificates as well |
+| `--insecure` | Accepts any certificate. Only for machines of your own |
+| `--proxy <URL>` | Connects through a proxy |
+
+Block lists apply the network rules they can honor. Rules that hide
+elements, and those with options Stint does not know, are left out.
 
 The exit code is 0 when every page loaded, 1 when a load could not happen,
 a wait was in vain or nothing matched `--selector`, 2 for a wrong command
@@ -434,20 +463,22 @@ Tabs in a browser context share local storage. Automation worlds within a
 tab share its JavaScript realm. The page goes on by itself between commands.
 
 These work as well: cookies and `storageState`, extra headers, the user
-agent and locale, `page.route` with `fulfill`, `abort` and `continue`, events
+agent, locale and time zone, dark mode and print styles, downloads, popups,
+PDFs with paper options, `page.route` with `fulfill`, `abort` and `continue`, events
 for every request and its body, `console` and `pageerror` events,
 `exposeFunction`, `setContent`, `networkidle`, several CDP sessions for one
 page, and redirects made by scripts.
 
-A time zone set by the client is refused: start `stint cdp` with `TZ` set
-instead. Several setup commands for fonts, emulation, downloads and
-instrumentation are acknowledged without implementing their underlying
-behavior.
+Start it with `--frames` for `page.frameLocator()`, `page.frames()` and
+clicks and typing inside an `iframe`. Frames report their navigations and
+have execution contexts of their own, but share the page's session: there
+are no separate targets for frames of other origins.
+
+Several setup commands for fonts, emulation and instrumentation are
+acknowledged without implementing their underlying behavior.
 Mouse clicks and keyboard input use DOM hit testing and event dispatch, and
 send forms as a browser would.
-Scrolling outside the viewport, complex gestures, native text editing,
-downloads, new tabs opened by a page, frames as targets of commands and
-full CDP coverage remain open.
+Complex gestures, native text editing and full CDP coverage remain open.
 
 The same listener accepts standalone [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/)
 commands at `ws://127.0.0.1:9222/session`. The subset covers session
@@ -465,7 +496,8 @@ stint mcp
 stint serve --port 4444
 ```
 
-`query` supports text, HTML, Markdown, links, metadata and tables. A CSS
+`query` supports text, HTML, Markdown, links, metadata and tables,
+[among others](EXAMPLES.md#3-extract-data-stint-query). A CSS
 selector returns a JSON array of matching text. `run` evaluates a local
 script in the page realm, awaits the final expression, and prints JSON.
 The default URL for `run` is `about:blank`.
@@ -581,6 +613,23 @@ optional MIME type. An empty array clears the selection.
 {"selector":"input[type=file]","files":[{"name":"hello.txt","type":"text/plain","base64":"aGVsbG8="}]}
 ```
 
+`fill_form` fills in a whole form by what its fields are called, and
+`submit` sends it. A link or script that opens a new tab makes that the
+current one, and `tabs` lists, switches and closes them. `read` answers a
+long page in parts with `maxTokens` and `part`. `audit` looks a page over.
+
+```json
+{"fields":{"Full name":"Ann","Country":"Japan","I agree":true},"submit":true}
+```
+
+#### Downloads
+
+A file that a page gives, by a link, a form or a script, is kept with the
+session. `downloads` lists them and reads one. Start `stint mcp` with
+`--download-dir <DIR>` to have them written there as well. Nothing is ever
+written over, and a server's name for a file cannot lead out of the
+directory. Files that a hidden `iframe` is pointed at are not kept.
+
 #### Keep a session across runs
 
 `stint mcp` keeps its tab until the client closes the process, so a login
@@ -638,12 +687,29 @@ once as there are two for each core, from 4 to 16. The rest wait.
 curl -H 'Content-Type: application/json' -d '{"url":"https://example.com/","format":"links"}' http://127.0.0.1:4444/fetch
 ```
 
-Both listeners bind to IPv4 loopback and reject browser Origin headers.
-Local processes can load URLs and execute page scripts. Start `serve` with
-`STINT_TOKEN` set, or with `--token`, which other processes can see, to
-answer only requests that carry it as `Authorization: Bearer`. Keep ports
-private and use trusted clients. Stint has no built-in language model or autonomous
-agent. An MCP client can supply that orchestration.
+`GET /metrics` counts requests, sessions and crawls for Prometheus.
+Stint has no built-in language model or autonomous agent. An MCP client can
+supply that orchestration.
+
+#### Who may connect
+
+`serve` and `cdp` listen on this machine alone, and reject requests that a
+web page has a browser make. Local processes can load URLs and execute page
+scripts. With `STINT_TOKEN` set, or `--token-file <FILE>`, only requests
+that carry the token as `Authorization: Bearer` are answered. `--token`
+does the same, but other processes can see it.
+
+`--host 0.0.0.0` lets other machines in:
+
+```sh
+STINT_TOKEN="$(openssl rand -hex 24)" stint serve --host 0.0.0.0
+```
+
+It takes a token of at least 16 characters and turns on
+`--block-private-networks`, so that a client cannot use Stint to reach your
+own machines. `--allow-private-networks` lifts that. Nothing is encrypted:
+put a TLS proxy in front of it on any network but your own. All who know
+the token share one service, and there are no accounts or quotas.
 
 ### Native snapshots
 
@@ -651,8 +717,19 @@ agent. An MCP client can supply that orchestration.
 stint screenshot https://example.com/ -o page.png
 stint screenshot https://example.com/ --format jpeg -o page.jpg
 stint screenshot --full-page https://example.com/ -o whole.png
+stint screenshot https://example.com/ --selector h1 --scale 2 -o heading.png
 stint pdf https://example.com/ -o page.pdf
+stint pdf https://example.com/ --paper a4 --margin 2cm --footer '{page} / {pages}' -o paper.pdf
 ```
+
+A picture can be of one element (`--selector`) or part of the page
+(`--clip`), sharper (`--scale`), of the dark design (`--dark`), without a
+white background (`--transparent`), and of a window of any size
+(`--viewport`). A PDF is one page as long as the document, or paper with
+`--paper`, `--landscape`, `--margin`, `--pages`, `--header`, `--footer`,
+`--no-background` and `--scale`. WebKit and Chrome honor all of these. The
+built-in renderer refuses `--transparent`, `--header`, `--footer` and
+`--no-background`, and WeasyPrint takes none of them.
 
 A full-page picture is at most 16,384 pixels tall. Both commands keep running the page's timers for up to two seconds after
 load. Change that with `--settle <MS>`, after the subcommand. On macOS,
@@ -664,7 +741,7 @@ Use new output paths. Native snapshots need a system TrueType font.
 Set `STINT_FONT` to a font path if automatic discovery fails. The browser
 uses the same on-demand JavaScript layout code for tab geometry, hit tests
 and drawing commands. Rust paints opaque backgrounds and rasterized text
-and encodes PNG, JPEG or a single-page image PDF. The default viewport
+and encodes PNG, JPEG or an image PDF. The default viewport
 is 1280 × 720. Ordinary fetches skip this work. Small, complete HTML
 documents without scripts can also skip creating a V8 isolate.
 
@@ -836,16 +913,25 @@ asked of the network.
   document that forbids being framed with `X-Frame-Options` or
   `frame-ancestors` is not shown, the console of the frame that asked says
   why, and its `iframe` fires `load` all the same.
-- A page shows at most 24 frames, four deep. The rest are left empty, and
-  the console says so.
+- A frame moves on to another document when its `src`, `srcdoc` or
+  `location` changes, or when a link or form names it as its `target`. The
+  document it leaves ends, with its timers and workers.
+- A page shows at most 24 frames at a time, four deep. The rest are left
+  empty, and the console says so. A frame that is taken out makes room for
+  another.
+- The scripts of a page may move each frame ten times by themselves, and a
+  page shows at most 400 documents in its frames, whoever asks. Each keeps
+  about 1 MiB until the page goes.
+- [Playwright and Puppeteer](#local-devtools-endpoint) see each frame, run
+  scripts in it, and click and type in it.
 - The text and HTML a page hands back hold what each frame shows inside its
   `<iframe>`, and the JSON report lists the frames' addresses under
   `frames`.
 
-Not done: a frame does not navigate again, so a later `src` or `location`
-change shows nothing; an `iframe` a script inserts shows its frame once
-that script is done, not within it; `sandbox` and lazy loading are not
-honoured; CDP and WebDriver BiDi see the top-level frame only.
+Not done: an `iframe` a script inserts shows its frame once that script is
+done, not within it; `sandbox` and lazy loading are not honored; a script
+that a DevTools client adds for new documents reaches only the frames of
+the next page; WebDriver and BiDi see the top-level frame only.
 
 ### The cache, `robots.txt` and pacing
 

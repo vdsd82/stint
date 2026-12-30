@@ -1,8 +1,10 @@
 //! The HTTP cache of a session: answers kept, and served again as long as
 //! their headers say they are fresh, as HTTP caching has it (RFC 9111).
-//! Clones share what is kept, which lives in memory.
+//! Clones share what is kept, which lives in memory, and on disk where the
+//! session has a directory for it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,6 +13,7 @@ use crate::request::Request;
 use bytes::Bytes;
 
 use crate::date;
+use crate::disk::Disk;
 use crate::request::Credentials;
 use crate::response::{Head, Response};
 
@@ -37,32 +40,34 @@ pub(crate) struct Cache(Arc<Mutex<Kept>>);
 struct Kept {
     entries: HashMap<Key, Entry>,
     bytes: usize,
+    /// Where they are kept from one run to the next, if anywhere.
+    disk: Option<Disk>,
 }
 
 /// What an answer is kept under: where it came from, and whether it was
 /// asked for with the session's cookies.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
-    url: String,
-    credentials: Credentials,
+    pub(crate) url: String,
+    pub(crate) credentials: Credentials,
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
-    head: Head,
-    body: Bytes,
+pub(crate) struct Entry {
+    pub(crate) head: Head,
+    pub(crate) body: Bytes,
     /// Until when it may be served without asking, and for how long it
     /// kept when it came.
-    fresh_until: Instant,
-    keeps: Duration,
+    pub(crate) fresh_until: Instant,
+    pub(crate) keeps: Duration,
     /// With what it may be asked about, once it is stale.
-    etag: Option<String>,
-    modified: Option<String>,
+    pub(crate) etag: Option<String>,
+    pub(crate) modified: Option<String>,
     /// The request headers the answer varies on, with the values it was
     /// asked for.
-    varies: Vec<(String, String)>,
+    pub(crate) varies: Vec<(String, String)>,
     /// When it was last served.
-    used: Instant,
+    pub(crate) used: Instant,
 }
 
 /// What an answer's headers say of keeping it.
@@ -204,7 +209,54 @@ fn varies_alike(entry: &Entry, sent: &[(String, String)]) -> bool {
     })
 }
 
+/// Whether an answer may be kept where other sessions find it: one that was
+/// not made for whoever asked, as a shared cache has it (RFC 9111, §3).
+/// `known` says whether the server was sent cookies.
+fn for_anyone(entry: &Entry, sent: &[(String, String)], known: bool) -> bool {
+    let control = control(&entry.head.headers);
+    let flag = |wanted: &str| control.iter().any(|(name, _)| name == wanted);
+    let personal = |name: &str| {
+        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+    };
+    !flag("private")
+        && (!known || flag("public"))
+        && entry.head.header("set-cookie").is_none()
+        && !entry.varies.iter().any(|(name, _)| personal(name))
+        && !sent.iter().any(|(name, _)| personal(name))
+}
+
+impl Kept {
+    /// Keep an entry, and let go of the least used ones past the limits.
+    fn put(&mut self, key: Key, entry: Entry) {
+        self.bytes += entry.body.len();
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.bytes -= old.body.len();
+        }
+        while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.body.len();
+            }
+        }
+    }
+}
+
 impl Cache {
+    /// A cache that also keeps what it may in this directory.
+    pub(crate) fn at(dir: Option<PathBuf>) -> Self {
+        Self(Arc::new(Mutex::new(Kept {
+            disk: dir.and_then(Disk::open),
+            ..Kept::default()
+        })))
+    }
+
     /// Whether a request may be answered from the cache at all: a GET that
     /// does not insist on asking.
     fn may_answer(request: &Request, sent: &[(String, String)]) -> bool {
@@ -234,9 +286,15 @@ impl Cache {
             return None;
         }
         let mut kept = self.lock();
+        let key = Key::of(request);
+        if !kept.entries.contains_key(&key)
+            && let Some(entry) = kept.disk.as_ref().and_then(|disk| disk.read(&key, now))
+        {
+            kept.put(key.clone(), entry);
+        }
         let entry = kept
             .entries
-            .get_mut(&Key::of(request))
+            .get_mut(&key)
             .filter(|entry| entry.fresh_until > now && varies_alike(entry, sent))?;
         entry.used = now;
         Some(Response::from_kept(entry.head.clone(), entry.body.clone()))
@@ -279,6 +337,7 @@ impl Cache {
         head: Head,
         body: Bytes,
         sent: &[(String, String)],
+        known: bool,
         now: SystemTime,
     ) {
         if !Self::may_answer(request, sent) || body.len() > MAX_ENTRY {
@@ -305,23 +364,12 @@ impl Cache {
             used: Instant::now(),
         };
         let mut kept = self.lock();
-        if let Some(old) = kept.entries.insert(key, entry) {
-            kept.bytes -= old.body.len();
+        if let Some(disk) = &kept.disk
+            && for_anyone(&entry, sent, known)
+        {
+            disk.write(&key, &entry, now + policy.keeps);
         }
-        kept.bytes += body.len();
-        while kept.entries.len() > MAX_ENTRIES || kept.bytes > MAX_BYTES {
-            let oldest = kept
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| key.clone());
-            let Some(oldest) = oldest else {
-                break;
-            };
-            if let Some(old) = kept.entries.remove(&oldest) {
-                kept.bytes -= old.body.len();
-            }
-        }
+        kept.put(key, entry);
     }
 
     /// The server says the answer kept for `request` is the one it would
@@ -338,16 +386,24 @@ impl Cache {
             .get_mut(&key)
             .filter(|entry| varies_alike(entry, sent))?;
         entry.fresh_until = Instant::now() + entry.keeps;
+        let renewed = entry.clone();
         let mut head = entry.head.clone();
         head.set_header("age", "0");
         entry.used = Instant::now();
-        Some(Response::from_kept(head, entry.body.clone()))
+        let body = entry.body.clone();
+        if let Some(disk) = kept.disk.as_ref().filter(|disk| disk.has(&key)) {
+            disk.write(&key, &renewed, SystemTime::now() + renewed.keeps);
+        }
+        Some(Response::from_kept(head, body))
     }
 
     /// Drop what is kept for the address: a request that may change the
     /// resource is on its way.
     pub(crate) fn forget(&self, url: &str) {
         let mut kept = self.lock();
+        if let Some(disk) = &kept.disk {
+            disk.forget(url);
+        }
         let mut removed = 0;
         kept.entries.retain(|key, entry| {
             if key.url == url {
@@ -562,6 +618,7 @@ mod tests {
             head(status, headers),
             Bytes::from_static(b"kept"),
             &sent,
+            false,
             now(),
         );
     }
@@ -657,6 +714,7 @@ mod tests {
                 head(200, &[("cache-control", "max-age=60")]),
                 Bytes::from_static(b"0123456789"),
                 &[],
+                false,
                 now(),
             );
         }
@@ -687,6 +745,7 @@ mod tests {
             head(200, &[("cache-control", "max-age=60")]),
             Bytes::from(vec![0; MAX_ENTRY + 1]),
             &[],
+            false,
             now(),
         );
         assert!(cache.lock().entries.is_empty());

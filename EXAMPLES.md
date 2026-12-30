@@ -11,6 +11,9 @@ Every command, with an example you can copy and what it prints. Start with
 | Turn a page's requests into an API client | [`stint api`](#5-write-an-api-client-stint-api) |
 | Export OpenAPI or test local responses | [`stint contract`](#review-a-saved-contract-offline) |
 | Save an image or a PDF | [`stint screenshot`, `stint pdf`](#6-save-images-and-pdfs) |
+| Save a file a site gives | [`stint download`](#download-a-file) |
+| Find what is wrong with a page | [`stint audit`](#audit-a-page) |
+| Know when a page changes | [`stint watch`](#watch-a-page-for-changes) |
 | Read HTML I already saved | [`stint extract`](#7-read-saved-html-stint-extract) |
 | Give an AI agent a browser | [`stint mcp`](#8-connect-an-ai-agent-stint-mcp) |
 | Call Stint over HTTP, or from Selenium | [`stint serve`](#9-use-it-over-http-stint-serve) |
@@ -195,6 +198,30 @@ stint fetch --frames --dump html https://example.com/
 Each `iframe` then loads its document as a frame of its own, and the text
 and HTML hold it inside the `<iframe>`. A page shows at most 24 frames,
 four deep. See [Frames](README.md#frames).
+
+### Record a page and replay it
+
+```sh
+stint fetch --har shop.har http://127.0.0.1:3000/
+stint fetch --replay shop.har http://127.0.0.1:3000/
+```
+
+The second prints the same page, and works with the shop stopped: every
+answer comes from the file. A request that is not in it fails. The file
+opens in browser developer tools too. It holds cookies and page contents,
+so treat it as a login.
+
+### Load less, or nothing private
+
+```sh
+stint fetch --block-list easylist.txt https://example.com/
+stint fetch --cache-dir ~/.cache/stint https://example.com/
+stint fetch --block-private-networks http://127.0.0.1:3000/
+stint eval --timezone Asia/Tokyo about:blank --script 'new Date().getTimezoneOffset()'
+```
+
+The third is refused, whatever name the address goes by. Use it whenever
+someone else chooses the addresses. The last prints `-540`.
 
 ### Obey robots.txt, and do not hurry
 
@@ -692,16 +719,77 @@ stint pdf http://127.0.0.1:3000/ -o shop.pdf
 ```
 
 Images are 1280 × 720, the first screen, or the whole page with
-`--full-page`. The PDF has one page. Existing
+`--full-page`. The PDF has one page unless you ask for paper. Existing
 files are not overwritten: `File exists` means you need another name.
+
+```sh
+stint screenshot http://127.0.0.1:3000/ --selector '#teas' --scale 2 -o teas.png
+stint screenshot http://127.0.0.1:3000/ --viewport 390x844 --dark -o phone.png
+stint screenshot http://127.0.0.1:3000/ --clip 0,0,400,200 --transparent -o corner.png
+stint pdf http://127.0.0.1:3000/ --paper a4 --landscape --margin '1cm 2cm' -o a4.pdf
+stint pdf http://127.0.0.1:3000/ --paper letter --header '{title}' --footer '{page} of {pages}' -o letter.pdf
+```
+
+`stint screenshot --help` and `stint pdf --help` list the rest, and
+[native snapshots](README.md#native-snapshots) says which renderer honors
+what.
 
 Both keep running the page for up to two seconds after it loads, so late
 values can arrive. If some are still missing, raise that with `--settle`,
 in milliseconds. It goes after `screenshot` or `pdf`, not before.
 
-The built-in renderer approximates layout. For exact CSS or PDFs of
-several pages, see [native snapshots](README.md#native-snapshots) for the
+On macOS WebKit draws the page. The built-in renderer used elsewhere
+approximates layout. For exact CSS there, see [native snapshots](README.md#native-snapshots) for the
 optional Chrome and WeasyPrint renderers.
+
+## Download, audit and watch
+
+### Download a file
+
+```sh
+stint download https://example.com/report.pdf
+stint download https://example.com/report.pdf -o reports/
+stint download https://example.com/reports --click '#latest' --cookie cookies.txt -o latest.pdf
+```
+
+The file gets the server's name for it, or yours. With `--click`, Stint
+opens the address as a page, clicks, and saves what that gives. Nothing is
+written over, and `--max-bytes` limits the size.
+
+### Audit a page
+
+```sh
+stint audit http://127.0.0.1:3000/
+stint audit http://127.0.0.1:3000/ --links --json
+stint audit http://127.0.0.1:3000/ --fail-on warning
+```
+
+It looks at how the page is found in a search, who can use it, what it
+costs to load and what its server leaves open, and names the elements each
+finding is about. `--links` follows up to 200 links and names the broken
+ones. `--fail-on` exits with 1 for a finding as bad as that, for use in
+CI. These are fixed rules: a page without findings is not proven good, and
+colors and contrast are not judged.
+
+### Watch a page for changes
+
+```sh
+stint watch http://127.0.0.1:3000/ --state shop.txt
+stint watch http://127.0.0.1:3000/ --selector '#teas' --every 60
+```
+
+The first remembers the page in a file. Run it again, from `cron` say, and
+it prints the lines that went with `-` and those that came with `+`, and
+exits with 1 if there are any, or 2 if the page could not be read. With `--every` it keeps going until you stop
+it. `--format` compares links, tables or Markdown instead of text.
+
+### Complete commands in your shell
+
+```sh
+stint completions zsh > ~/.zfunc/_stint
+```
+
+It writes the script for `bash`, `zsh`, `fish`, `elvish` or `powershell`.
 
 ## 7. Read saved HTML: `stint extract`
 
@@ -742,13 +830,14 @@ Here is the sequence the agent can use.
 |---|---|---|
 | `navigate` | `url` | Opens a page in the session's tab |
 | `fetch` | `url`, `format`, `selector` | Opens a page and extracts from it |
-| `read` | `format`, `selector` | Extracts from the open page |
+| `read` | `format`, `selector`, `maxTokens`, `part` | Extracts from the open page. With `maxTokens`, text and Markdown come in parts of about that size |
 | `snapshot` | `selector`, `interactive`, `limit`, `diff` | Returns a compact outline or changed controls |
 | `wait_for` | `selector`, `text`, `absent`, `script`, `timeout` | Waits for a DOM condition, or until a script says something true |
 | `wait` | `time` | Keeps the page running for some milliseconds |
 | `reload` | | Opens the page again |
 | `click` | `selector` | Clicks the first match. If that sends a form, opens the page it leads to |
 | `fill` | `selector`, `value` | Sets a field |
+| `fill_form` | `fields`, `submit` | Fills in several fields by name, id, label, placeholder or selector, and sends the form if `submit` is true |
 | `type` | `selector`, `text` | Types key by key, for fields that listen to keys |
 | `press` | `key`, `selector` | Presses a key such as `Enter`, `Escape` or `ArrowDown` |
 | `select` | `selector`, `value` or `label` | Chooses an option of a `select` |
@@ -757,11 +846,14 @@ Here is the sequence the agent can use.
 | `scroll` | `selector` or `y` | Scrolls to an element, a height or the end of the page |
 | `set_files` | `selector`, `files` | Selects inline files by name and base64 data. Pass an empty array to clear them |
 | `evaluate` | `script` | Runs JavaScript and returns its result |
+| `tabs` | `action`, `tab`, `url` | Lists the tabs, or with `new`, `switch` and `close` changes them |
+| `downloads` | `download` | Lists the files pages gave, or reads one by its number |
+| `audit` | `url`, `links` | Says what is amiss with the page |
 | `console` | | What the page said since this was last asked, errors included |
 | `get_cookies` | | The session's cookies. They are the login |
 | `set_cookies` | `cookies` | Takes cookies as `get_cookies` lists them |
 | `clear_cookies` | | Forgets them |
-| `screenshot` | `settle`, `fullPage` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
+| `screenshot` | `settle`, `fullPage`, `selector`, `scale`, `dark` | Returns a PNG, once late values have had up to `settle` ms to arrive (2000 unless given) |
 | `api` | `url`, `language` | Describes the page's endpoints, or writes a client |
 
 `format` takes the same values as `stint query`. For `api`, `language` is
@@ -867,8 +959,9 @@ JSON, so parse it once more.
 ### Versioned local HTTP API
 
 Start `stint serve --port 4444` and the local tea shop from section 1.
-Keep the service private to your machine. Beside the one token, it has no
-user authentication or tenant isolation. Requests with
+Beside the one token, it has no user authentication or tenant isolation.
+[Who may connect](README.md#who-may-connect) says how to let other
+machines in. Requests with
 a browser Origin header are rejected. The existing `/fetch`, WebDriver
 and MCP endpoints continue to work.
 
@@ -903,6 +996,8 @@ of one session in turn.
 | POST `/map` | Unique same-origin HTTP(S) links on this page, with fragments removed. `sitemap` (`include` or `only`) adds the site's sitemaps, and `search` keeps the addresses that hold a text |
 | POST `/evaluate` | What a `script` comes to in the page |
 | POST `/screenshot`, `/pdf` | Base64 PNG or PDF in the JSON response, or the file itself when `Accept` is `image/png`, `image/jpeg` or `application/pdf` |
+| POST `/download` | The file at an address, or what the `actions` on a page give, as Base64. Raw when `Accept` is `application/octet-stream` |
+| POST `/audit` | What is amiss with a page. `"audit":{"links":true}` follows its links |
 | POST `/crawl` | Start reading a site, page after page |
 | GET `/crawl`, `/crawl/{id}` | The crawls, or one with its results from `?offset=` up to `?limit=` |
 | DELETE `/crawl/{id}` | Stop one |
@@ -914,7 +1009,10 @@ of one session in turn.
 Use `formats` on the general routes. Shortcuts such as `/content` already
 choose a format. The available keys are `text`, `html`, `markdown`, `links`,
 `metadata`, `tables`, `snapshot`, `images`, `headings`, `article`, `jsonld`,
-`products`, `map`, `console`, `cookies`, `png`, `jpeg` and `pdf`. Article extraction prefers
+`products`, `map`, `console`, `cookies`, `chunks`, `downloads`, `har`,
+`audit`, `png`, `jpeg` and `pdf`. `chunks` is the page's Markdown in parts of about
+`maxTokens` (500 unless given), each with the headings it stands under, for
+search indexes and language models. Tokens are estimated. Article extraction prefers
 `article`, then `main`, then the body, removing common navigation and hidden
 elements. Products come from explicit JSON-LD Product records, including
 arrays and graphs. Invalid JSON-LD blocks are skipped. These are deterministic
@@ -934,7 +1032,20 @@ The routes that load a page take these too:
 | `waitFor` | `{"selector":"…"}` or `{"script":"…"}`, with a `timeout` of its own |
 | `script` | Runs last. Its result is in `data` as `result` |
 | `bestAttempt` | Answers what there is when a wait or an action fails, with a `warning` |
+| `retries` | Up to 5 more tries when a server fails or is busy, waiting longer each time or as long as it says |
 | `fullPage` | Pictures the whole page |
+| `picture` | `scale`, `dark`, `transparent`, `quality`, `selector` or `clip` of a PNG or JPEG |
+| `paper` | `paper`, `landscape`, `margin`, `pages`, `header`, `footer`, `noBackground` and `scale` of a PDF |
+
+`/screenshot` and `/pdf` also take `html`, a document to draw in place of
+a `url`:
+
+```sh
+curl -s "$base/pdf" -H 'Accept: application/pdf' --json '{
+  "html":"<h1>Invoice 7</h1><p>Two teas</p>",
+  "paper":{"paper":"a4","footer":"{page} / {pages}"}
+}' -o invoice.pdf
+```
 
 ```sh
 curl -s "$base/scrape" --json '{
@@ -967,7 +1078,21 @@ take patterns, those with a leading `/` for the path. `subdomains` widens
 it, `concurrency` (1–8, 2 unless given) says how many pages are read at
 once, and `scrape` holds what to read of each as `/scrape` has it. Results
 stay in memory: up to 8 crawls of 64 MiB each, an hour after they end.
-Ask again for more. Nothing calls you back.
+Ask again for more.
+
+To be told instead, name a `webhook`:
+
+```json
+{"url":"https://example.com/","webhook":{
+  "url":"https://hooks.example.com/stint",
+  "headers":{"X-Secret":"…"},
+  "events":["page","completed"]}}
+```
+
+It gets a `POST` for each page, for the end, or for the end alone when
+`events` is left out. It is tried three times, and a crawl that could not
+tell it says so in its `warnings`. The secret header is how the receiver
+knows it was you.
 
 #### Rows and supplied HTML
 
@@ -1034,7 +1159,7 @@ A session without a URL reuses its current page. Actions use the MCP
 arguments from section 8. They can submit forms. An error does not undo
 earlier actions. Close sessions explicitly. Up to 16 can remain open
 until the server exits. Keep IDs private. This service is intended for
-trusted local clients, with no remote access.
+trusted clients.
 
 Each viewport dimension accepts 1–4096 pixels. The settle budget is 0–5000 ms.
 Requests allow 64 fields, 50 actions and a 2 MiB JSON body. Keep output
@@ -1117,8 +1242,27 @@ await context.storageState({path: 'login.json'});
 await browser.close();
 ```
 
-Known limits: `timezoneId` is refused (start Stint with `TZ=Europe/Berlin`
-instead), and a route handler that sends the same page other commands while
+Files, popups and time zones work as they do with Chrome:
+
+```js
+const context = await browser.newContext({timezoneId: 'Asia/Tokyo', colorScheme: 'dark'});
+const page = await context.newPage();
+await page.goto('https://example.com/reports');
+const [file] = await Promise.all([page.waitForEvent('download'), page.click('#latest')]);
+await file.saveAs('latest.pdf');
+const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('a[target=_blank]')]);
+console.log(await popup.title());
+await page.pdf({path: 'page.pdf', format: 'A4', printBackground: true});
+```
+
+To work inside an `iframe`, start `stint cdp --frames`:
+
+```js
+await page.frameLocator('#checkout').getByLabel('Name').fill('Ann');
+await page.frameLocator('#checkout').getByRole('button').click();
+```
+
+Known limit: a route handler that sends the same page other commands while
 its load is held waits for that load.
 
 ### Puppeteer
@@ -1388,7 +1532,6 @@ It prints `Account` and `Sign in`.
 
 ### What does not work yet
 
-- Logins that open another tab. Navigate to the address yourself.
 - Forms that a page sends by script as it loads, under `stint fetch`. Use a
   live session.
 - Opening a native file picker. Use the MCP `set_files` tool with inline base64 data.
@@ -1448,8 +1591,9 @@ cargo run --release -p stint-core --example read
   check page that has no text. Stint does not try to get past those.
 - WebSockets support same-origin and cross-origin connections. Use `--settle` to wait for messages
   and timer callbacks after the initial load.
-- `cdp` has no password, and `serve` has one only if you give it a token.
-  Keep their ports on this machine.
+- `cdp` and `serve` ask for a password only if you give them a token.
+  Keep their ports on this machine, or see
+  [who may connect](README.md#who-may-connect).
 - Load and automate only sites you are allowed to.
 
 The [README](README.md) has the details and limits of each part.

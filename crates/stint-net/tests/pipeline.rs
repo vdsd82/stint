@@ -129,6 +129,18 @@ async fn answer(
             ],
             format!("checked {served}"),
         ),
+        // As a proxy is asked, for a page that leads to this machine.
+        "http://leads.example/in" => (
+            302,
+            vec![("location", "http://127.0.0.1:9/secret".into())],
+            String::new(),
+        ),
+        "http://leads.example/" => (200, vec![], "outside".into()),
+        "/mine" => (
+            200,
+            vec![("cache-control", "private, max-age=60".into())],
+            format!("mine {served}"),
+        ),
         "/never" => (
             200,
             vec![("cache-control", "no-store".into())],
@@ -159,6 +171,123 @@ async fn body(response: stint_net::Response) -> String {
 
 fn get(url: &str) -> Request {
     Request::new(url, Destination::Document)
+}
+
+#[tokio::test]
+async fn a_public_client_reaches_nothing_of_this_machine() {
+    let site = Site::start(no_robots()).await;
+    let client = a_client(ClientOptions {
+        public_only: true,
+        ..ClientOptions::default()
+    });
+    let named = site.origin.replace("127.0.0.1", "localhost");
+    for origin in [&site.origin, &named] {
+        let error = client.send(&get(&format!("{origin}/page"))).await;
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::Blocked);
+    }
+    assert_eq!(site.hits("/page"), 0);
+    // A proxy the caller chose may be anywhere, but leads nowhere private.
+    let through = Client::new(
+        Identity::honest(),
+        &ClientOptions {
+            public_only: true,
+            proxy: stint_net::ProxySetting::Url(site.origin.clone()),
+            ..ClientOptions::default()
+        },
+    )
+    .unwrap();
+    let outside = through.send(&get("http://leads.example/")).await.unwrap();
+    assert_eq!(body(outside).await, "outside");
+    let error = through.send(&get("http://leads.example/in")).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("redirect"), "{error}");
+    assert_eq!(site.hits("http://127.0.0.1:9/secret"), 0);
+}
+
+#[tokio::test]
+async fn a_directory_keeps_answers_for_the_next_client_but_nobodys_own() {
+    let site = Site::start(no_robots()).await;
+    let dir = std::env::temp_dir().join(format!("stint-cache-{}", std::process::id()));
+    let new = || {
+        a_client(ClientOptions {
+            cache_dir: Some(dir.clone()),
+            ..ClientOptions::default()
+        })
+    };
+    let ask = async |client: &Client, path: &str| {
+        let url = format!("{}{path}", site.origin);
+        body(client.send(&get(&url)).await.unwrap()).await
+    };
+    let first = new();
+    for (path, answer) in [
+        ("/page", "page 1"),
+        ("/check", "checked 1"),
+        ("/mine", "mine 1"),
+    ] {
+        assert_eq!(ask(&first, path).await, answer);
+    }
+    let next = new();
+    assert_eq!(ask(&next, "/page").await, "page 1");
+    assert_eq!(ask(&next, "/check").await, "checked 1");
+    assert_eq!(site.hits("/check"), 2, "it was asked about");
+    assert_eq!(ask(&next, "/mine").await, "mine 2");
+    // What a session with a login is told stays with it.
+    let known = new();
+    let slow = format!("{}/page", site.origin);
+    known.cookies().unwrap().set_from_script(&slow, "login=1");
+    let anew = get(&slow).with_header("cache-control", "no-cache");
+    assert_eq!(body(known.send(&anew).await.unwrap()).await, "page 2");
+    assert_eq!(ask(&new(), "/page").await, "page 1");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_recording_answers_in_place_of_the_network() {
+    let site = Site::start(no_robots()).await;
+    let record = stint_net::Recording::default();
+    let client = a_client(ClientOptions {
+        cache: false,
+        record: Some(record.clone()),
+        ..ClientOptions::default()
+    });
+    let page = get(&format!("{}/page?a=1&b=%20", site.origin));
+    let page = page.with_header("x-asked", "yes");
+    for answer in ["missing 1", "missing 2"] {
+        assert_eq!(body(client.send(&page).await.unwrap()).await, answer);
+    }
+    let har = record.har();
+    let entry = &har["log"]["entries"][0];
+    assert_eq!(entry["request"]["queryString"][1]["value"], " ");
+    assert_eq!(entry["response"]["status"], 404);
+    assert_eq!(entry["response"]["content"]["text"], "missing 1");
+    assert!(entry["request"]["headers"].to_string().contains("x-asked"));
+
+    let again = a_client(ClientOptions {
+        cache: false,
+        replay: Some(stint_net::Replay::parse(&har.to_string()).unwrap()),
+        ..ClientOptions::default()
+    });
+    for answer in ["missing 1", "missing 2", "missing 2"] {
+        assert_eq!(body(again.send(&page).await.unwrap()).await, answer);
+    }
+    let other = again.send(&get(&format!("{}/other", site.origin))).await;
+    assert_eq!(other.unwrap_err().kind(), ErrorKind::Blocked);
+    assert_eq!(site.hits("/page?a=1&b=%20"), 2);
+}
+
+#[tokio::test]
+async fn a_list_refuses_what_a_page_asks_for() {
+    let site = Site::start(no_robots()).await;
+    let client = a_client(ClientOptions {
+        blocklist: stint_net::Blocklist::parse(["/page$script"]),
+        ..ClientOptions::default()
+    });
+    let url = format!("{}/page", site.origin);
+    client.send(&get(&url)).await.unwrap();
+    let script = Request::new(&url, Destination::Script);
+    let error = client.send(&script).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Blocked);
+    assert!(error.to_string().contains("/page$script"), "{error}");
 }
 
 #[tokio::test]
