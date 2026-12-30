@@ -1095,6 +1095,54 @@ fn the_mixins_reach_every_node_that_includes_them() {
 }
 
 #[test]
+fn a_node_that_moves_next_to_itself_is_not_lost() {
+    let mut page = Page::new("<html><body></body></html>");
+    assert_eq!(
+        page.json(
+            r#"(() => {
+                const run = move => {
+                    const d = document.createElement('div');
+                    d.innerHTML = '<a></a><b></b><i></i>';
+                    move(d, ...d.children);
+                    return [...d.childNodes].map(n => n.localName || n.data).join('');
+                };
+                return JSON.stringify([
+                    run((d, a) => d.prepend(a)),
+                    run((d, a, b) => d.prepend(b, a)),
+                    run((d, a, b, i) => d.prepend(i, 'x', a)),
+                    run((d, a, b) => b.before(b)),
+                    run((d, a, b) => b.before('x', b, a)),
+                    run((d, a, b) => a.after(b)),
+                    run((d, a, b, i) => a.after(i, b)),
+                    run((d, a) => a.after(a)),
+                    run((d, a) => a.replaceWith(a)),
+                    run((d, a, b) => a.replaceWith(b)),
+                    run((d, a, b) => a.replaceWith(b, 'x', a)),
+                    run((d, a, b) => d.replaceChild(b, a)),
+                    run((d, a) => d.replaceChild(a, a)),
+                    run((d, a) => d.insertBefore(a, a)),
+                    run((d, a) => d.insertAdjacentElement('afterbegin', a)),
+                    run((d, a, b) => a.insertAdjacentElement('afterend', b)),
+                ]);
+            })()"#
+        ),
+        concat!(
+            r#"["abi","bai","ixab","abi","xbai","abi","aib","abi","abi","bi","bxai","#,
+            r#""bi","abi","abi","abi","abi"]"#
+        )
+    );
+}
+
+#[test]
+fn the_body_set_to_itself_stays() {
+    let mut page = Page::new("<html><head></head><body><p>x</p></body></html>");
+    assert_eq!(
+        page.json("document.body = document.body; document.documentElement.outerHTML"),
+        "<html><head></head><body><p>x</p></body></html>"
+    );
+}
+
+#[test]
 fn markup_is_read_and_written_as_a_whole() {
     let mut page = Page::new("<html><body><div id='d'><span>a</span>t</div></body></html>");
     assert_eq!(

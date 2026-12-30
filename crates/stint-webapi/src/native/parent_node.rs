@@ -1,6 +1,6 @@
 //! `ParentNode`: what a node that holds elements answers, whoever it is.
 
-use stint_dom::NodeKey;
+use stint_dom::{Document, NodeKey};
 
 use crate::glue::{Cx, Js, NodeOrString, Platform, Thrown};
 use crate::native::node::insert;
@@ -42,7 +42,7 @@ pub fn prepend<'s>(
     nodes: Vec<Js<'s>>,
 ) -> Result<(), Thrown> {
     let items = items(cx, nodes)?;
-    let first = cx.read(|_, document| document.first_child(this));
+    let first = cx.read(|_, document| staying(document, document.first_child(this), &items));
     place(cx, this, items, first)
 }
 
@@ -108,6 +108,20 @@ pub(crate) fn items<'s>(
         .into_iter()
         .map(|value| crate::glue::node_or_string(cx, value.0))
         .collect()
+}
+
+/// The first node from `start` on, among its siblings, that is not itself
+/// one of `items`. A node about to move cannot mark where the others go.
+pub(crate) fn staying(
+    document: &Document,
+    start: Option<NodeKey>,
+    items: &[NodeOrString],
+) -> Option<NodeKey> {
+    std::iter::successors(start, |node| document.next_sibling(*node)).find(|node| {
+        !items
+            .iter()
+            .any(|item| matches!(item, NodeOrString::Node(moved) if moved == node))
+    })
 }
 
 /// Put them under `parent` before `before`, in order. Text becomes a text

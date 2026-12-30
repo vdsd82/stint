@@ -146,6 +146,8 @@ pub fn set_body(
             return false;
         }
         match body_of(document) {
+            // The body it already has stays where it is.
+            Some(old) if old == value => true,
             Some(old) => {
                 let Some(parent) = document.parent(old) else {
                     return false;

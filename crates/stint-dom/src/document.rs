@@ -690,6 +690,10 @@ impl Document {
         let Some(ref_child) = ref_child else {
             return self.append_child(parent, child);
         };
+        // Before itself is where it already is.
+        if ref_child == child {
+            return;
+        }
         self.detach(child);
         if !self.nodes.contains(parent)
             || !self.nodes.contains(child)
