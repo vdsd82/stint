@@ -7,7 +7,7 @@ if (!isAbsolute(STINT_PLAYWRIGHT || '') || !isAbsolute(STINT_CSS_CHROME))
 const {chromium} = require(STINT_PLAYWRIGHT);
 
 async function render() {
-  const {url, html, format, width, height, full, scale, quality, dark, transparent, selector, clip, scrolled, paper, relay, offline} = JSON.parse(readFileSync(0, 'utf8'));
+  const {url, html, format, width, height, full, unfold, scale, quality, dark, transparent, selector, clip, scrolled, paper, relay, offline} = JSON.parse(readFileSync(0, 'utf8'));
   const browser = await chromium.launch({
     executablePath: STINT_CSS_CHROME, chromiumSandbox: true, timeout: 15000,
     // Everything goes this way, this machine's own addresses too.
@@ -41,6 +41,7 @@ async function render() {
       if (!/^https?:\/\//.test(url)) throw Error('Unsupported document URL');
       await page.goto(url);
     }
+    if (unfold) await page.evaluate(`void ${unfold}`);
     let bytes;
     if (format === 'pdf') {
       const inches = points => `${points / 72}in`;

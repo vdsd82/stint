@@ -10,6 +10,8 @@ struct Snapshot: Decodable {
     let measure: Bool
     /// Show all of the page, up to this height, and not only what fits.
     let full: Int?
+    /// Opens up the element the page scrolls in, if all of it is to show.
+    let unfold: String?
     /// Pixels to a point of the page, and how good a JPEG is, up to 1.
     let scale, quality: Double
     let dark, transparent: Bool
@@ -61,6 +63,7 @@ final class Renderer: NSObject, WKNavigationDelegate {
     var part: NSRect?
     var window: NSWindow?
     var printed: URL?
+    var unfolded = false
     /// Whether a proxy keeps what is loaded away from this machine.
     var relayed = false
 
@@ -203,6 +206,11 @@ final class Renderer: NSObject, WKNavigationDelegate {
     }
 
     func capture() {
+        if let script = job.unfold, !unfolded {
+            unfolded = true
+            view.callAsyncJavaScript(script, arguments: [:], in: nil, in: .defaultClient) { _ in self.capture() }
+            return
+        }
         if let paper = job.paper, job.format == "pdf" {
             printOut(paper)
             return

@@ -731,7 +731,7 @@ white background (`--transparent`), and of a window of any size
 built-in renderer refuses `--transparent`, `--header`, `--footer` and
 `--no-background`, and WeasyPrint takes none of them.
 
-A full-page picture is at most 16,384 pixels tall. Both commands keep running the page's timers for up to two seconds after
+A full-page picture is at most 16,384 pixels tall. On a page that scrolls inside one large panel, as many apps do, it and a PDF show all of that panel. Both commands keep running the page's timers for up to two seconds after
 load. Change that with `--settle <MS>`, after the subcommand. On macOS,
 if the page's scripts were told sizes that WebKit finds to be wrong, they
 get the real ones and a `resize` event before the picture is taken.

@@ -53,6 +53,9 @@ fn fitted(tab: &Tab, boxes: &str) -> Option<String> {
 /// The most of a page a picture of all of it shows, in pixels from its top.
 const TALLEST: u32 = 16384;
 
+/// Opens up the element a page scrolls in, and returns what closes it.
+const UNFOLD: &str = concat!("(rough => {", include_str!("unfold.js"), "})");
+
 /// What a picture is to be.
 #[derive(Clone, Default)]
 pub struct Shot {
@@ -108,6 +111,8 @@ pub fn snapshot(tab: &Tab, shot: &Shot) -> Result<Vec<u8>, String> {
             clip = Some(vec![x, y, f64::from(size.0), f64::from(size.1)]);
         }
     }
+    // A PDF is of all of the page, unlike a picture.
+    let whole = (full || format == "pdf") && clip.is_none() && picture.selector.is_none();
     let chrome = std::env::var_os("STINT_CSS_CHROME").is_some();
     if chrome || std::env::var_os("STINT_RENDER_PYTHON").is_none() {
         let system = cfg!(native_webkit) && std::env::var_os("STINT_RENDER_RUST").is_none();
@@ -133,7 +138,7 @@ pub fn snapshot(tab: &Tab, shot: &Shot) -> Result<Vec<u8>, String> {
                 .map_err(|e| e.to_string())?;
             let input = serde_json::json!({"url":tab.url,"html":html,
                 "width":size.0,"height":size.1,"format":format,"measure":measure,
-                "full":full.then_some(TALLEST),"scale":picture.scale.unwrap_or(1.0),
+                "full":full.then_some(TALLEST),"unfold":whole.then(|| format!("{UNFOLD}(false);")),"scale":picture.scale.unwrap_or(1.0),
                 "quality":f64::from(picture.quality.unwrap_or(92)) / 100.0,"dark":dark,
                 "transparent":picture.transparent,"selector":picture.selector,"clip":clip,"scrolled":scrolled,
                 "paper":paper,"relay":relay.as_ref().map(|relay| relay.port),
@@ -187,13 +192,25 @@ pub fn snapshot(tab: &Tab, shot: &Shot) -> Result<Vec<u8>, String> {
             write.map_err(|e| e.to_string())?;
             output.stdout
         } else {
-            let mut size = size;
-            if full {
-                let tall = "document.documentElement.scrollHeight".to_owned();
-                let tall = crate::query::evaluate(tab, tall)?;
-                size.1 = (tall.as_f64().unwrap_or(0.0) as u32).clamp(size.1, TALLEST);
+            // This one draws the page itself, which may go on afterwards.
+            if whole {
+                let open = format!("void (globalThis.__stintFold = {UNFOLD}(true))");
+                crate::query::evaluate(tab, open)?;
             }
-            crate::paint::snapshot(tab, shot, clip, size)?
+            let drawn = (|| {
+                let mut size = size;
+                if whole && paper.is_none() {
+                    let tall = "document.documentElement.scrollHeight".to_owned();
+                    let tall = crate::query::evaluate(tab, tall)?;
+                    size.1 = (tall.as_f64().unwrap_or(0.0) as u32).clamp(size.1, TALLEST);
+                }
+                crate::paint::snapshot(tab, shot, clip, size)
+            })();
+            if whole {
+                let close = "globalThis.__stintFold?.(); void delete globalThis.__stintFold";
+                crate::query::evaluate(tab, close.into())?;
+            }
+            drawn?
         };
         return Ok(bytes);
     }
