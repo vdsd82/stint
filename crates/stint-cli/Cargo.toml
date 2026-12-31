@@ -29,6 +29,17 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp","gif"] }
 fontdue = { version = "0.9", default-features = false, features = ["std"] }
 base64 = "0.22"
+# Lays out and draws pages where the system has no WebKit. A beta, so pinned.
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["svg", "woff", "floats", "complex-scripts"] }
+blitz-html = { version = "=0.3.0-beta.8", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg"] }
+blitz-traits = "=0.3.0-beta.8"
+stylo = "0.26.0"
+anyrender = "0.16"
+anyrender_vello_cpu = { version = "0.20", features = ["multithreading"] }
+parley = { version = "0.14", default-features = false, features = ["std"] }
+peniko = "0.6.1"
+data-url = "0.3"
 
 [dev-dependencies]
 stint-testing.workspace = true

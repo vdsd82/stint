@@ -1054,6 +1054,75 @@ impl LivePage<'_> {
         });
         result
     }
+    /// Fetch what a picture of the page is made of, all at once and without
+    /// cookies, for as long as `patience`. Each answer is where it came from
+    /// in the end and what it holds, in the order asked. None of it is told
+    /// to the page, so it may be another site's.
+    pub fn picture_assets(
+        &self,
+        wanted: Vec<(String, Destination)>,
+        patience: Duration,
+    ) -> Vec<Option<(String, Vec<u8>)>> {
+        const MOST: usize = 24 * 1024 * 1024;
+        let mut found: Vec<_> = wanted.iter().map(|_| None).collect();
+        let secure = self.url().starts_with("https:");
+        let Ok(client) = self.client.anonymous() else {
+            return found;
+        };
+        let client = std::sync::Arc::new(client);
+        let few = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        self.io.block_on(async {
+            let mut running = tokio::task::JoinSet::new();
+            for (at, (url, kind)) in wanted.into_iter().enumerate() {
+                let from = self.url().to_owned();
+                let (client, few) = (client.clone(), few.clone());
+                running.spawn(async move {
+                    let _turn = few.acquire().await.ok()?;
+                    let mut url = url::Url::parse(&url).ok()?;
+                    // The client leaves following these to who asks, so that
+                    // each place one leads to is looked at.
+                    for _ in 0..6 {
+                        let allowed =
+                            url.scheme() == "https" || (url.scheme() == "http" && !secure);
+                        if !allowed || !url.username().is_empty() || url.password().is_some() {
+                            return None;
+                        }
+                        let mut request = Request::new(url.as_str(), kind).with_referrer(&from);
+                        if kind == Destination::Image {
+                            // Only what can be drawn.
+                            let drawn =
+                                "image/webp,image/png,image/svg+xml,image/jpeg,image/gif,*/*;q=0.5";
+                            request = request.with_header("accept", drawn);
+                        }
+                        let answer = client.send(&request).await.ok()?;
+                        if matches!(answer.status(), 301 | 302 | 303 | 307 | 308) {
+                            url = url.join(answer.header("location")?).ok()?;
+                            continue;
+                        }
+                        let wrong = match kind {
+                            Destination::Style => answer.mime() != Some("text/css"),
+                            _ => answer.mime() == Some("text/html"),
+                        };
+                        if !answer.is_ok() || wrong {
+                            return None;
+                        }
+                        let data = answer.bytes(Some(MOST)).await.ok()?;
+                        return Some((at, url.to_string(), data));
+                    }
+                    None
+                });
+            }
+            let _ = tokio::time::timeout(patience, async {
+                while let Some(done) = running.join_next().await {
+                    if let Ok(Some((at, from, data))) = done {
+                        found[at] = Some((from, data));
+                    }
+                }
+            })
+            .await;
+        });
+        found
+    }
     pub fn resize(&mut self, size: (u32, u32)) {
         self.page.world_in(self.within, |w| w.viewport = size);
     }

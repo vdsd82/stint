@@ -107,12 +107,12 @@ they happen after load. Retry with `--settle MS`, or use `fetch --console`
 to see script errors.
 
 **`stint screenshot URL -o out.png`** and **`stint pdf URL -o out.pdf`**
-render a static snapshot with a partial built-in layout engine. Check the
+render a static snapshot, with WebKit on macOS and Blitz elsewhere. Check the
 image before you trust its layout; complex CSS may differ from a browser.
 Neither writes over an existing file. `screenshot` takes `--full-page`,
 `--selector CSS`, `--viewport WxH`, `--scale N` and `--dark`. `pdf` takes
 `--paper a4`, `--landscape`, `--margin`, `--pages 1-3`, `--header` and
-`--footer`; the built-in renderer used outside macOS refuses the last two.
+`--footer`; outside macOS the last two need Chrome.
 
 **`stint download URL`** saves the file and prints its path. `-o` names a new
 file or a directory. For a file behind a link or button, give the page and

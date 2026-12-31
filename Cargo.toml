@@ -74,6 +74,10 @@ opt-level = 3
 [profile.dev.package."*"]
 opt-level = 2
 
+# It asserts of some real pages what does not hold, and lays them out well.
+[profile.dev.package."taffy@0.17.0"]
+debug-assertions = false
+
 # Defer wreq's connector construction for unencrypted HTTP requests.
 [patch.crates-io]
 wreq = { path = "vendor/wreq" }

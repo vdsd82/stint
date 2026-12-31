@@ -22,6 +22,7 @@ mod client;
 mod contract;
 mod crawl;
 mod door;
+mod engine;
 mod fetch;
 mod http;
 mod mcp;
