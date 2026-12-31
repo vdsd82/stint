@@ -741,3 +741,67 @@ fn robots_txt_is_obeyed_when_asked() {
     let error = report["error"].as_str().expect("why");
     assert!(error.contains("robots.txt does not allow"), "{error}");
 }
+
+#[test]
+fn verification_through_an_http_proxy_is_reported() {
+    let pages = Pages::new();
+    let target = "http://example.invalid/check";
+    let proxy = pages.server(vec![(
+        target,
+        Route::Body {
+            content_type: "text/html",
+            body: format!(
+                "<html>{}<h1>Verify you are human</h1>{}",
+                " ".repeat(32000),
+                " ".repeat(40000)
+            )
+            .into_bytes(),
+            status: 403,
+        },
+    )]);
+    let output = stint(&[
+        "fetch",
+        "--json",
+        "--fail-on-challenge",
+        "--proxy",
+        &proxy.url("/"),
+        target,
+    ]);
+    assert_eq!(code(&output), 22, "{} {}", text(&output), err(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], 403);
+    assert_eq!(report["challenge"], true);
+}
+
+#[test]
+fn verification_exit_is_optional_and_independent_of_http_errors() {
+    let pages = Pages::new();
+    let site = pages.server(vec![
+        (
+            "/check",
+            Route::With {
+                content_type: "text/html",
+                body: vec![],
+                headers: vec![("cf-mitigated", "challenge".into())],
+            },
+        ),
+        ("/limit", Route::status(429, "Too many requests")),
+    ]);
+    assert_eq!(code(&stint(&["fetch", &site.url("/check")])), 0);
+    assert_eq!(
+        code(&stint(&[
+            "fetch",
+            "--fail-on-challenge",
+            &site.url("/check")
+        ])),
+        22
+    );
+    assert_eq!(
+        code(&stint(&[
+            "fetch",
+            "--fail-on-challenge",
+            &site.url("/limit")
+        ])),
+        0
+    );
+}

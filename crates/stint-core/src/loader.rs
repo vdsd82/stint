@@ -813,8 +813,14 @@ fn is_bot_check_status(status: u16) -> bool {
     matches!(status, 403 | 429)
 }
 
+const MARKERS: &[&[u8]] = &[
+    b"px-captcha",
+    b"are you a robot?",
+    b"verify you are human",
+    b"unusual traffic from your computer network",
+];
+
 fn is_bot_check_page(status: u16, body: &[u8]) -> bool {
-    const MARKERS: [&[u8]; 2] = [b"px-captcha", b"are you a robot?"];
     is_bot_check_status(status)
         && MARKERS.iter().any(|marker| {
             body.windows(marker.len())
@@ -1578,6 +1584,7 @@ impl LivePage<'_> {
         let max_bytes = self.options.budget.max_bytes;
         let mut pending = Vec::new();
         let mut scan = crate::ahead::Scan::new(&self.page.url_in(frame));
+        let mut probe = Vec::new();
         let mut first = first;
         let mut eof = false;
         loop {
@@ -1610,6 +1617,19 @@ impl LivePage<'_> {
                             && frame == 0
                         {
                             body.extend_from_slice(&bytes[..fits]);
+                        }
+                        // Inspect only the main HTML response. Retain enough overlap
+                        // to recognize a prompt split across network reads.
+                        if frame == 0
+                            && matches!(way, Way::Parse)
+                            && !self.outcome.challenge
+                            && let Some(status @ (403 | 429)) = self.outcome.status
+                            && probe.len() < 65536
+                        {
+                            let overlap = MARKERS.iter().map(|m| m.len() - 1).max().unwrap_or(0);
+                            let start = probe.len().saturating_sub(overlap);
+                            probe.extend_from_slice(&bytes[..fits.min(65536 - probe.len())]);
+                            self.outcome.challenge = is_bot_check_page(status, &probe[start..]);
                         }
                         pending.extend_from_slice(&bytes[..fits]);
                         if matches!(way, Way::Parse) && self.options.scripts {
@@ -2811,6 +2831,9 @@ mod tests {
         let block = b"<title>Bloomberg - Are you a robot?</title><div id=\"px-captcha\"></div>";
         assert!(is_bot_check_page(403, block));
         assert!(is_bot_check_page(429, b"<h1>ARE YOU A ROBOT?</h1>"));
+        let google = b"Our systems have detected unusual traffic from your computer network.";
+        assert!(is_bot_check_page(429, google));
+        assert!(!is_bot_check_page(429, b"Too many requests"));
         // The same text served with a success status is just a page.
         assert!(!is_bot_check_page(200, block));
         assert!(!is_bot_check_page(403, b"<h1>Forbidden</h1>"));
