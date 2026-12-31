@@ -166,6 +166,9 @@ enum Command {
         format: String,
         #[arg(long)]
         selector: Option<String>,
+        /// For `map`: whether to add the addresses the site's sitemaps list.
+        #[arg(long, value_enum, value_name = "WHICH", conflicts_with = "selector")]
+        sitemap: Option<crawl::Sitemap>,
         /// Keep running the page's timers for this long after it has loaded.
         /// A page with none left does not wait.
         #[arg(long, value_name = "MS", default_value_t = 0)]
@@ -286,9 +289,14 @@ fn main() -> ExitCode {
             url,
             format,
             selector,
+            sitemap,
             settle,
             browsing,
-        } => browsing.with(|| query::run(url, &format, selector.as_deref(), None, settle)),
+        } => match sitemap {
+            Some(_) if format != "map" => wrong("--sitemap is for --format map"),
+            Some(sitemap) => browsing.with(|| query::map(&url, sitemap, settle)),
+            None => browsing.with(|| query::run(url, &format, selector.as_deref(), None, settle)),
+        },
         Command::Run {
             file,
             url,

@@ -78,7 +78,7 @@ Several URLs: `fetch URL1 URL2`, or `--stdin` with one URL per line.
 | `metadata` | `{"title":"...","canonical":null,"meta":[...],"url":"..."}` |
 | `markdown` | Markdown, with links, lists and tables |
 | `structured` | JSON of `meta` tags, Open Graph, Twitter cards, JSON-LD and microdata |
-| `map` | JSON list of the same-site addresses the page links to, each once |
+| `map` | JSON list of the same-site addresses the page links to, each once. `--sitemap include` adds those the site's sitemaps list, and is quicker, as it runs scripts only if the HTML has few links or no sitemap lists anything; `--sitemap only` does not load the page |
 | `html` | HTML after scripts ran |
 | `snapshot` | DOM snapshot |
 

@@ -622,6 +622,72 @@ fn a_map_lists_each_address_of_the_same_site_once() {
 }
 
 #[test]
+fn a_map_adds_what_sitemaps_list_and_runs_scripts_only_if_it_must() {
+    let made = "<script>document.body.append(Object.assign(document.createElement('a'),{href:'/made'}))</script>";
+    let links: String = (0..10).map(|n| format!("<a href=/{n}>{n}</a>")).collect();
+    let xml = |body: &'static str| {
+        // Addresses in a sitemap are whole ones.
+        Route::answer(move |_, headers, _| {
+            let host = headers.iter().find(|(name, _)| name == "host");
+            let base = format!("http://{}", host.unwrap().1);
+            (200, body.replace("BASE", &base))
+        })
+    };
+    let pages = Pages::new();
+    let server = pages.server(vec![
+        ("/full", Route::html(&format!("<body>{links}{made}"))),
+        ("/shell", Route::html(&format!("<body>{made}"))),
+        ("/robots.txt", Route::text("text/plain", "Sitemap: /index.xml\n")),
+        (
+            "/index.xml",
+            xml("<sitemapindex><sitemap><loc>BASE/one.xml</loc></sitemap><sitemap><loc>BASE/gone.xml</loc></sitemap></sitemapindex>"),
+        ),
+        (
+            "/one.xml",
+            xml("<urlset><url><loc>BASE/1</loc></url><url><loc>BASE/listed</loc></url><url><loc>https://other.test/</loc></url></urlset>"),
+        ),
+    ]);
+    let map = |which: &str, path: &str| -> Vec<String> {
+        let mapped = stint(&[
+            "query",
+            "--format",
+            "map",
+            "--sitemap",
+            which,
+            &server.url(path),
+        ]);
+        assert_eq!(code(&mapped), 0, "{}", err(&mapped));
+        let found: Vec<String> = serde_json::from_str(&text(&mapped)).expect("a JSON list");
+        let base = server.url("/");
+        found.iter().map(|url| url.replace(&base, "")).collect()
+    };
+    let own: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+    let and = |more: &str| [own.clone(), vec![more.to_owned()]].concat();
+    assert_eq!(map("include", "/full"), and("listed"));
+    assert_eq!(map("skip", "/full"), and("made"));
+    assert_eq!(map("only", "/full"), ["1", "listed"]);
+    assert_eq!(map("include", "/shell"), ["made", "1", "listed"]);
+
+    // A site that lists nothing.
+    let bare = pages.server(vec![(
+        "/full",
+        Route::html(&format!("<body>{links}{made}")),
+    )]);
+    let mapped = stint(&[
+        "query",
+        "--format",
+        "map",
+        "--sitemap",
+        "include",
+        &bare.url("/full"),
+    ]);
+    assert!(text(&mapped).contains("/made"), "{}", text(&mapped));
+
+    let wrong = stint(&["query", "--sitemap", "only", &server.url("/full")]);
+    assert_ne!(code(&wrong), 0);
+}
+
+#[test]
 fn a_page_that_asks_for_a_human_is_a_challenge() {
     let refused = |body: &str| Route::Body {
         content_type: "text/html",

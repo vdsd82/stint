@@ -67,6 +67,7 @@ $ stint query https://example.com --format links
 |---|---|
 | Read a page as text | `stint fetch https://example.com` |
 | Get it as Markdown | `stint query --format markdown https://example.com` |
+| List a site's addresses | `stint query --format map --sitemap include https://example.com` |
 | Save an image or PDF | `stint screenshot https://example.com -o page.png` |
 | Run JavaScript in it | `stint eval https://example.com --script 'document.title'` |
 | Describe its API | `stint api https://example.com` |

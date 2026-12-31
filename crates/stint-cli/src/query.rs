@@ -122,3 +122,19 @@ pub fn run(
         }
     }
 }
+
+/// Print the addresses of a page's site.
+pub fn map(url: &str, sitemap: crate::crawl::Sitemap, settle: u64) -> ExitCode {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let settle = std::time::Duration::from_millis(settle);
+    match crate::crawl::map(rt.handle(), url, sitemap, settle) {
+        Ok(found) => {
+            println!("{found}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("stint: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

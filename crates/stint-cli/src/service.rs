@@ -1058,7 +1058,7 @@ impl Service {
         let mut tab = Tab::new(&self.io, session.new_tab());
         let options = req.options(tab.usual());
         req.prepare(&session, url)?;
-        let listed = crawl::sitemaps(&self.io, &session, &options, &start);
+        let listed = crawl::sitemaps(&self.io, &session, &options, &start, Duration::MAX);
         let here = listed
             .into_iter()
             .filter(|url| url.origin() == start.origin());
