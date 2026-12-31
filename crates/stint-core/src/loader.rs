@@ -2457,7 +2457,7 @@ impl LivePage<'_> {
                     let failed = self.page.worker_event(id, WorkerEvent::Failed);
                     self.note(failed);
                 }
-                Said::Idle | Said::Exited => {}
+                Said::Idle(_) | Said::Exited => {}
             }
         }
         if self.page.terminating() {
