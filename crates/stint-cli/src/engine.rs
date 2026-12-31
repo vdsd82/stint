@@ -499,6 +499,8 @@ fn unfold(doc: &mut BaseDocument, (width, tall): (f32, f32)) {
         doc.resolve_at_frame_time();
     }
 }
+/// Of the pictures in a PDF. They have twice the pixels, so what this loses is not seen.
+const PAPER_QUALITY: u8 = 78;
 const OPEN: &str = ";height:auto!important;max-height:none!important;overflow:visible!important;flex-basis:auto!important;flex-shrink:0!important";
 
 fn draw(
@@ -605,7 +607,11 @@ fn draw(
             .map(|page| {
                 let part = [0.0, (page - 1) as f64 * tall, wide, tall];
                 let (w, h, pixels) = paint(doc, part, scale, false)?;
-                Ok((w, h, crate::paint::jpeg(w, h, &opaque(&pixels), 90)?))
+                Ok((
+                    w,
+                    h,
+                    crate::paint::jpeg(w, h, &opaque(&pixels), PAPER_QUALITY)?,
+                ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         if sheets.is_empty() {
@@ -618,7 +624,11 @@ fn draw(
         let part = [0.0, 0.0, wide, all.min(TALLEST)];
         let scale = scale.min(TALLEST / part[3]);
         let (w, h, pixels) = paint(doc, part, scale, false)?;
-        let sheet = (w, h, crate::paint::jpeg(w, h, &opaque(&pixels), 90)?);
+        let sheet = (
+            w,
+            h,
+            crate::paint::jpeg(w, h, &opaque(&pixels), PAPER_QUALITY)?,
+        );
         let size = (wide * 0.75, part[3] * 0.75);
         return Ok(crate::paint::pdf(&[sheet], size, (0.0, 0.0), 0.75 / scale));
     }
