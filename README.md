@@ -238,7 +238,7 @@ and `--dump none` ask for no stylesheets. See
 `--header`, `--proxy`, `--timeout`, `--script-timeout`, `--max-bytes`,
 `--max-memory`, `--no-scripts`, `--no-timers`, `--no-workers`, `--no-stylesheets`,
 `--frames`, `--no-cache`, `--obey-robots`, `--rate-limit`, `--wait-script`,
-`--inject-script`, `--inject-script-file` and `--fail-on-http-error`.
+`--inject-script`, `--inject-script-file`, `--fail-on-http-error` and `--fail-on-challenge`.
 
 More commands do one job each:
 
@@ -272,7 +272,8 @@ elements, and those with options Stint does not know, are left out.
 
 The exit code is 0 when every page loaded, 1 when a load could not happen,
 a wait was in vain or nothing matched `--selector`, 2 for a wrong command
-line, and 22 for an HTTP error with `--fail-on-http-error`. A page that was cut short, or whose scripts
+line, and 22 for an HTTP error with `--fail-on-http-error` or browser
+verification with `--fail-on-challenge`. A page that was cut short, or whose scripts
 were stopped, still loads and still says so. HTTP errors (400–599) keep the response body
 on stdout and report the status on stderr, or in the JSON report.
 
@@ -802,8 +803,20 @@ to native rendering.
 
 A 403 or an HTTP 202 challenge can be the site’s own HTML. Inspect
 `--json --no-scripts --dump none` and the `status` and `challenge` fields.
-The latter recognizes explicit AWS WAF and Cloudflare challenge headers,
-and a small 403 or 429 page that asks whether you are a robot.
+Stint recognizes explicit AWS WAF and Cloudflare challenge headers. It also
+looks for common verification prompts in the first 64 KiB of a main HTML
+response with status 403 or 429. This text check is a heuristic. A rate
+limit alone does not indicate a challenge.
+
+```sh
+stint fetch --proxy http://127.0.0.1:8080 --json --dump none --no-scripts --fail-on-challenge https://example.com
+```
+
+The same checks apply with or without a proxy. The flag changes the exit
+code after the batch finishes. It does not suppress output or stop scripts.
+If `challenge` is true, stop automated retries and use an authorized
+browser session or the site's API.
+
 When permitted, open the page in your normal browser and copy the rendered
 document element’s outer HTML. On macOS, run `pbpaste | stint extract`.
 For a saved HTML file use `stint extract < page.html`. Extraction never

@@ -170,6 +170,10 @@ pub struct Fetch {
     #[arg(long)]
     pub fail_on_http_error: bool,
 
+    /// Exit with 22 if any page requires browser verification.
+    #[arg(long)]
+    pub fail_on_challenge: bool,
+
     /// Don't run scripts.
     #[arg(long)]
     pub no_scripts: bool,
@@ -399,7 +403,8 @@ pub fn run(args: &Fetch) -> ExitCode {
             Err(error) => (String::new(), Some(error)),
         };
         failed |= outcome.state == LoadState::Failed || outcome.unmet.is_some() || wrong.is_some();
-        refused |= outcome.status.is_some_and(|status| status >= 400);
+        refused |= (args.fail_on_http_error && outcome.status.is_some_and(|status| status >= 400))
+            || (args.fail_on_challenge && outcome.challenge);
         if let Some(path) = &args.api_client
             && let Err(error) = crate::client::write(path, &outcome.api_calls)
         {
@@ -474,7 +479,7 @@ pub fn run(args: &Fetch) -> ExitCode {
     }
     if failed {
         ExitCode::FAILURE
-    } else if refused && args.fail_on_http_error {
+    } else if refused {
         ExitCode::from(22)
     } else {
         ExitCode::SUCCESS
