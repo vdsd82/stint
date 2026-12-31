@@ -28,11 +28,15 @@ const MAX_SITEMAP: usize = 10 << 20;
 const MAX_LISTED: usize = 20_000;
 
 /// Whether a site's sitemaps are read.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Sitemap {
+    /// Beside the links of the page. Its scripts are run only if its HTML has
+    /// few links or the site lists nothing
     Include,
+    /// The links of the page alone, as its scripts left them
     Skip,
+    /// What the sitemaps list alone. The page is not loaded
     Only,
 }
 
@@ -193,21 +197,24 @@ fn like(pattern: &str, url: &Url) -> bool {
 impl Ask {
     /// Whether a page is of the site.
     fn at_home(&self, start: &Url, url: &Url) -> bool {
-        let (Some(home), Some(host)) = (start.host_str(), url.host_str()) else {
-            return false;
-        };
-        // A site is one over HTTP and HTTPS, with `www.` and without.
-        let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_owned();
-        let port = |url: &Url| url.port();
-        let (home, host) = (bare(home), bare(host));
-        port(start) == port(url)
-            && (home == host || self.subdomains && host.ends_with(&format!(".{home}")))
+        at_home(start, url, self.subdomains)
     }
     fn wants(&self, start: &Url, url: &Url) -> bool {
         self.at_home(start, url)
             && (self.include.is_empty() || self.include.iter().any(|p| like(p, url)))
             && !self.exclude.iter().any(|p| like(p, url))
     }
+}
+
+fn at_home(start: &Url, url: &Url, subdomains: bool) -> bool {
+    let (Some(home), Some(host)) = (start.host_str(), url.host_str()) else {
+        return false;
+    };
+    // A site is one over HTTP and HTTPS, with `www.` and without.
+    let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_owned();
+    let (home, host) = (bare(home), bare(host));
+    start.port() == url.port()
+        && (home == host || subdomains && host.ends_with(&format!(".{home}")))
 }
 
 /// The addresses in a sitemap, and whether they are of other sitemaps.
@@ -241,21 +248,31 @@ fn listed(xml: &str) -> (Vec<String>, bool) {
 }
 
 /// The addresses a site's sitemaps list: those its `robots.txt` names, or
-/// the one at the usual place.
-pub fn sitemaps(io: &Handle, session: &Shared, options: &Options, start: &Url) -> Vec<Url> {
+/// the one at the usual place. Those not read `within` this long are left out.
+pub fn sitemaps(
+    io: &Handle,
+    session: &Shared,
+    options: &Options,
+    start: &Url,
+    within: Duration,
+) -> Vec<Url> {
+    let began = Instant::now();
     let get = |url: &str| {
-        let (status, body) = session.get(io, options, url, MAX_SITEMAP).ok()?;
+        let mut options = options.clone();
+        let left = within.saturating_sub(began.elapsed());
+        options.budget.timeout = options.budget.timeout.min(left);
+        let (status, body) = session.get(io, &options, url, MAX_SITEMAP).ok()?;
         (status == 200).then(|| String::from_utf8_lossy(&body).into_owned())
     };
     let at = |path: &str| start.join(path).ok().map(String::from);
-    let mut waiting: VecDeque<String> = VecDeque::new();
+    let mut waiting: Vec<String> = Vec::new();
     if let Some(robots) = at("/robots.txt").and_then(|url| get(&url)) {
         for line in robots.lines() {
             if let Some((name, url)) = line.split_once(':')
                 && name.trim().eq_ignore_ascii_case("sitemap")
                 && let Ok(url) = start.join(url.trim())
             {
-                waiting.push_back(url.into());
+                waiting.push(url.into());
             }
         }
     }
@@ -263,21 +280,98 @@ pub fn sitemaps(io: &Handle, session: &Shared, options: &Options, start: &Url) -
         waiting.extend(at("/sitemap.xml"));
     }
     let (mut asked, mut found) = (HashSet::new(), Vec::new());
-    while let Some(url) = waiting.pop_front() {
+    while !waiting.is_empty() {
         // A sitemap elsewhere is one the site names itself.
-        if asked.len() >= MAX_SITEMAPS || plain(&url).is_none() || !asked.insert(url.clone()) {
-            continue;
-        }
-        let Some(xml) = get(&url) else { continue };
-        let (urls, of_sitemaps) = listed(&xml);
-        if of_sitemaps {
-            waiting.extend(urls);
-        } else {
-            let left = MAX_LISTED - found.len();
-            found.extend(urls.iter().filter_map(|url| plain(url)).take(left));
+        waiting.retain(|url| {
+            asked.len() < MAX_SITEMAPS && plain(url).is_some() && asked.insert(url.clone())
+        });
+        // Those of one sitemap at once, and what they list in their order.
+        let read: Vec<_> = std::thread::scope(|scope| {
+            let get = &get;
+            let reads: Vec<_> = waiting
+                .iter()
+                .map(|url| scope.spawn(move || get(url)))
+                .collect();
+            reads.into_iter().map(|read| read.join()).collect()
+        });
+        waiting.clear();
+        for xml in read.into_iter().filter_map(|read| read.ok().flatten()) {
+            let (urls, of_sitemaps) = listed(&xml);
+            if of_sitemaps {
+                waiting.extend(urls);
+            } else {
+                let left = MAX_LISTED - found.len();
+                found.extend(urls.iter().filter_map(|url| plain(url)).take(left));
+            }
         }
     }
     found
+}
+
+/// The addresses of the page's site: those the page links to, then those the
+/// site's sitemaps list.
+///
+/// Running a page's scripts takes most of the time, and is for links that only
+/// they make. So they are left alone if the HTML has links of its own and the
+/// sitemaps list the rest.
+pub fn map(io: &Handle, url: &str, sitemap: Sitemap, settle: Duration) -> Result<Value, String> {
+    /// How many links of its own say that a page's HTML is not a mere shell.
+    const ENOUGH: usize = 10;
+    /// How long the sitemaps may take.
+    const WITHIN: Duration = Duration::from_secs(8);
+    let start = Url::parse(url).map_err(|e| e.to_string())?;
+    let session = Shared::default();
+    let load = |scripts: bool| -> Result<(Vec<String>, String), String> {
+        let mut tab = Tab::new(io, session.new_tab());
+        if scripts {
+            tab.settle = settle;
+        } else {
+            tab.options.scripts = false;
+            tab.options.stylesheets = stint_core::Stylesheets::Skip;
+        }
+        tab.load(url)?;
+        let links = crate::query::read(&tab, "map", None)?;
+        let links = serde_json::from_str(&links).map_err(|e| e.to_string())?;
+        Ok((links, tab.url.clone()))
+    };
+    std::thread::scope(|scope| {
+        let listed = (sitemap != Sitemap::Skip)
+            .then(|| scope.spawn(|| sitemaps(io, &session, &crate::tab::usual(), &start, WITHIN)));
+        let listed = || listed.map_or_else(Vec::new, |read| read.join().unwrap_or_default());
+        let (mut found, home, listed) = match sitemap {
+            Sitemap::Only => (vec![], url.to_owned(), listed()),
+            Sitemap::Skip => {
+                let (links, home) = load(true)?;
+                (links, home, vec![])
+            }
+            Sitemap::Include => {
+                let quick = settle
+                    .is_zero()
+                    .then(|| load(false).ok())
+                    .flatten()
+                    .filter(|(links, _)| links.len() >= ENOUGH);
+                match quick {
+                    Some((links, home)) => match listed() {
+                        listed if !listed.is_empty() => (links, home, listed),
+                        _ => {
+                            let (links, home) = load(true)?;
+                            (links, home, vec![])
+                        }
+                    },
+                    None => {
+                        let (links, home) = load(true)?;
+                        (links, home, listed())
+                    }
+                }
+            }
+        };
+        let home = Url::parse(&home).unwrap_or_else(|_| start.clone());
+        let mine = listed.into_iter().filter(|url| at_home(&home, url, false));
+        found.extend(mine.map(String::from));
+        let mut seen = HashSet::new();
+        found.retain(|url| seen.insert(url.clone()));
+        Ok(json!(found))
+    })
 }
 
 impl Crawl {
@@ -421,7 +515,7 @@ impl Crawl {
             lock(&self.state).warnings.push(failure.message);
         }
         if self.ask.sitemap != Sitemap::Skip {
-            let urls = sitemaps(io, &session, &options, &self.start);
+            let urls = sitemaps(io, &session, &options, &self.start, Duration::MAX);
             let mut state = lock(&self.state);
             if urls.is_empty() && self.ask.sitemap == Sitemap::Only {
                 state
