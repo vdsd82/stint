@@ -191,7 +191,14 @@ pub fn snapshot(tab: &Tab, shot: &Shot) -> Result<Vec<u8>, String> {
             }
             write.map_err(|e| e.to_string())?;
             output.stdout
+        } else if let Some(bytes) =
+            crate::engine::snapshot(tab, shot, clip.clone(), scrolled, whole, dark)?
+        {
+            bytes
         } else {
+            eprintln!(
+                "stint: this page is too much for the layout engine, so its picture is a rough one"
+            );
             // This one draws the page itself, which may go on afterwards.
             if whole {
                 let open = format!("void (globalThis.__stintFold = {UNFOLD}(true))");

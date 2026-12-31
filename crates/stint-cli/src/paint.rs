@@ -126,7 +126,7 @@ pub fn snapshot(
     Ok(bytes)
 }
 
-fn jpeg(w: usize, h: usize, pixels: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+pub fn jpeg(w: usize, h: usize, pixels: &[u8], quality: u8) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
         .encode(pixels, w as u32, h as u32, image::ExtendedColorType::Rgb8)
@@ -340,7 +340,7 @@ fn draw(tab: &Tab, part: Part, scale: f32) -> Result<(usize, usize, Vec<u8>), St
 
 /// A PDF with a JPEG on each sheet, its corner at `at` from the top left and
 /// so many points to each of its pixels.
-fn pdf(
+pub fn pdf(
     sheets: &[(usize, usize, Vec<u8>)],
     (width, height): (f64, f64),
     at: (f64, f64),

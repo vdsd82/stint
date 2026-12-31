@@ -180,9 +180,10 @@ stint eval https://example.com --script 'indexedDB.databases()'
   `XMLHttpRequest` calls, but not its navigations, scripts, styles or
   images. Shared workers do not exist. See
   [service workers](#service-workers).
-- Layout is partial. The built-in renderer handles simple pages. For
-  full CSS, screenshots use WebKit on macOS, or
-  [Chrome](#full-css-snapshots-with-chrome) if you have it.
+- What scripts are told of sizes and places is an estimate. Pictures have a
+  real layout engine: WebKit on macOS and [Blitz](https://github.com/DioxusLabs/blitz)
+  elsewhere, which is a beta and knows no container queries.
+  [Chrome](#full-css-snapshots-with-chrome) can draw them instead.
 - Sites that check for robots may refuse it. Stint does not try to get past
   those checks.
 
@@ -729,9 +730,10 @@ A picture can be of one element (`--selector`) or part of the page
 white background (`--transparent`), and of a window of any size
 (`--viewport`). A PDF is one page as long as the document, or paper with
 `--paper`, `--landscape`, `--margin`, `--pages`, `--header`, `--footer`,
-`--no-background` and `--scale`. WebKit and Chrome honor all of these. The
-built-in renderer refuses `--transparent`, `--header`, `--footer` and
-`--no-background`, and WeasyPrint takes none of them.
+`--no-background` and `--scale`. WebKit and Chrome honor all of these.
+Outside macOS, `--header`, `--footer` and `--no-background` need Chrome, and
+the text of a PDF is part of a picture and cannot be selected. WeasyPrint
+takes none of these options.
 
 A full-page picture is at most 16,384 pixels tall. On a page that scrolls inside one large panel, as many apps do, it and a PDF show all of that panel. Both commands keep running the page's timers for up to two seconds after
 load. Change that with `--settle <MS>`, after the subcommand. On macOS,
@@ -739,25 +741,22 @@ if the page's scripts were told sizes that WebKit finds to be wrong, they
 get the real ones and a `resize` event before the picture is taken.
 `--settle 0` leaves that out, and so do pictures taken over CDP.
 
-Use new output paths. Native snapshots need a system TrueType font.
-Set `STINT_FONT` to a font path if automatic discovery fails. The browser
-uses the same on-demand JavaScript layout code for tab geometry, hit tests
-and drawing commands. Rust paints opaque backgrounds and rasterized text
-and encodes PNG, JPEG or an image PDF. The default viewport
-is 1280 × 720. Ordinary fetches skip this work. Small, complete HTML
-documents without scripts can also skip creating a V8 isolate.
+Use new output paths. The default viewport is 1280 × 720.
 
-Native layout approximates block flow, flex rows, fractional grid columns,
-simple CSS variables, explicit positions, text wrapping and form controls.
-Snapshots load same-origin UTF-8 `text/css` links and HTTP(S) `img src`
-images on demand. PNG, JPEG, GIF and WebP are drawn as static images with
-alpha blending, intrinsic dimensions and basic scaling. Asset requests omit
-cookies and custom headers. Redirects, HTTPS downgrades, unsupported and
-oversized assets are skipped. Each snapshot tries up to 32 resources per
-kind with four seconds per kind, 512 KiB of CSS and 16 MiB of image data.
-Native image dimensions are limited to 4096 per side and decoded RGBA
-storage to 64 MiB. External styles and intrinsic sizes affect tab geometry
-after capture. The native engine lacks a full cascade and complex typography.
+Outside macOS, the page as its scripts left it is laid out and drawn by
+[Blitz](https://github.com/DioxusLabs/blitz), inside Stint: floats, flexbox,
+grid, tables, positions, transforms, web fonts and SVG. It has the pixels of
+each canvas, what fields hold and the styles scripts wrote. Styles, images and
+fonts load through Stint's own network code, so `--block-private-networks`,
+`--block-list`, `--proxy` and `--replay` hold for them. They are asked for
+without cookies, over HTTPS alone if the page came that way, and get ten
+seconds together. `STINT_RENDER_RUST=1` has it draw on macOS too.
+
+It uses the fonts of the machine, so a server needs some: on Debian and
+Ubuntu, `fonts-liberation`, and `fonts-noto-core`, `fonts-noto-cjk` and
+`fonts-noto-color-emoji` for other scripts and emoji. `STINT_FONT` adds a
+file. Should the engine fail on a page, Stint says so on standard error and
+draws a rough picture by the estimates its scripts were given.
 
 #### Full CSS snapshots with Chrome
 
