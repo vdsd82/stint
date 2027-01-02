@@ -163,12 +163,15 @@ pub(crate) async fn send(
             reply.stage = "end";
             reply.text = decode(&bytes);
         } else {
-            reply.text = decode(
-                &response
-                    .bytes(Some(limit))
-                    .await
-                    .map_err(|_| String::new())?,
-            );
+            let bytes = response
+                .bytes(Some(limit))
+                .await
+                .map_err(|_| String::new())?;
+            if call.image {
+                reply.bytes = bytes.to_vec();
+            } else {
+                reply.text = decode(&bytes);
+            }
         }
         return Ok(reply);
     }
@@ -182,7 +185,9 @@ async fn one(
     page: &str,
     origin: &str,
 ) -> Result<(Response, Vec<String>), String> {
-    let kind = if call.xhr {
+    let kind = if call.image {
+        Destination::Image
+    } else if call.xhr {
         Destination::Xhr
     } else {
         Destination::Fetch

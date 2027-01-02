@@ -1,9 +1,9 @@
 //! Rasterize a batch of path commands in premultiplied RGBA.
 use serde_json::Value;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask,
-    Paint, Path, PathBuilder, Pattern, Pixmap, Point, RadialGradient, Rect, Shader, SpreadMode,
-    Stroke, StrokeDash, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin,
+    LinearGradient, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, Point,
+    RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 /// How far from the canvas a path may go, past which it is as good as here.
@@ -94,8 +94,42 @@ fn stops(style: &Value, alpha: f32) -> Option<Vec<GradientStop>> {
         .collect()
 }
 
-/// A gradient that goes around a point, as an image of the canvas's size.
-fn around(size: IntSize, style: &Value, alpha: f32) -> Option<Pixmap> {
+/// What `globalCompositeOperation` names, and whether it also changes what
+/// is outside the shape.
+fn blend(name: &str) -> (BlendMode, bool) {
+    match name {
+        "source-in" => (BlendMode::SourceIn, true),
+        "source-out" => (BlendMode::SourceOut, true),
+        "destination-in" => (BlendMode::DestinationIn, true),
+        "destination-atop" => (BlendMode::DestinationAtop, true),
+        "copy" => (BlendMode::Source, true),
+        "source-atop" => (BlendMode::SourceAtop, false),
+        "destination-over" => (BlendMode::DestinationOver, false),
+        "destination-out" => (BlendMode::DestinationOut, false),
+        "lighter" => (BlendMode::Plus, false),
+        "xor" => (BlendMode::Xor, false),
+        "multiply" => (BlendMode::Multiply, false),
+        "screen" => (BlendMode::Screen, false),
+        "overlay" => (BlendMode::Overlay, false),
+        "darken" => (BlendMode::Darken, false),
+        "lighten" => (BlendMode::Lighten, false),
+        "color-dodge" => (BlendMode::ColorDodge, false),
+        "color-burn" => (BlendMode::ColorBurn, false),
+        "hard-light" => (BlendMode::HardLight, false),
+        "soft-light" => (BlendMode::SoftLight, false),
+        "difference" => (BlendMode::Difference, false),
+        "exclusion" => (BlendMode::Exclusion, false),
+        "hue" => (BlendMode::Hue, false),
+        "saturation" => (BlendMode::Saturation, false),
+        "color" => (BlendMode::Color, false),
+        "luminosity" => (BlendMode::Luminosity, false),
+        _ => (BlendMode::SourceOver, false),
+    }
+}
+
+/// A gradient that goes around a point, as an image of what is drawn on,
+/// which starts at `origin` of the canvas.
+fn around(size: IntSize, style: &Value, alpha: f32, origin: [f32; 2]) -> Option<Pixmap> {
     let [angle, x, y]: [f32; 3] = serde_json::from_value(style["around"].clone()).ok()?;
     let mut stops: Vec<(f32, [f32; 4])> = Vec::new();
     for pair in style["stops"].as_array()? {
@@ -109,7 +143,10 @@ fn around(size: IntSize, style: &Value, alpha: f32) -> Option<Pixmap> {
     let mut image = Pixmap::new(size.width(), size.height())?;
     let width = size.width() as usize;
     for (at, pixel) in image.pixels_mut().iter_mut().enumerate() {
-        let (px, py) = ((at % width) as f32 + 0.5, (at / width) as f32 + 0.5);
+        let (px, py) = (
+            (at % width) as f32 + 0.5 + origin[0],
+            (at / width) as f32 + 0.5 + origin[1],
+        );
         let turn = ((py - y).atan2(px - x) - angle) / std::f32::consts::TAU;
         let turn = turn.rem_euclid(1.);
         let next = stops.partition_point(|stop| stop.0 <= turn);
@@ -128,7 +165,8 @@ fn around(size: IntSize, style: &Value, alpha: f32) -> Option<Pixmap> {
 }
 
 /// Draw on `data`, within `clip` when there is one. `image` is what a
-/// pattern repeats.
+/// pattern repeats, or the image to draw. Both are of the part of the
+/// canvas that starts at the drawing's `origin`.
 pub fn draw(
     mut data: Vec<u8>,
     spec: &str,
@@ -146,6 +184,8 @@ pub fn draw(
     let Some(path) = path(&v)? else {
         return Some(data);
     };
+    let origin: [f32; 2] = serde_json::from_value(v["origin"].clone()).unwrap_or_default();
+    let here = Transform::from_translate(-origin[0], -origin[1]);
     let mut mask = match clip {
         Some(clip) => Some(Mask::from_vec(clip, size)?),
         None => None,
@@ -156,6 +196,12 @@ pub fn draw(
         paint.anti_alias = false;
     }
     let style = &v["style"];
+    let (mode, beyond) = blend(v["blend"].as_str().unwrap_or_default());
+    // Clearing is the same whatever drawing does.
+    let beyond = beyond && !style.is_null();
+    if !style.is_null() && v["replace"] != true && !beyond {
+        paint.blend_mode = mode;
+    }
     let alpha = v["alpha"].as_f64()?.clamp(0., 1.) as f32;
     let repeated;
     if style.is_null() {
@@ -171,10 +217,17 @@ pub fn draw(
             let mut image = image?;
             premultiply(&mut image);
             repeated = Pixmap::from_vec(image, IntSize::from_wh(w, h)?)?;
+            let quality = if style["smooth"] == true {
+                FilterQuality::Bilinear
+            } else {
+                FilterQuality::Nearest
+            };
+            // One image, drawn once: the path is its edge.
+            let single = style["repeat"].is_null();
             // What does not repeat is not drawn past its end.
             let across = style["repeat"] == "repeat" || style["repeat"] == "repeat-x";
             let down = style["repeat"] == "repeat" || style["repeat"] == "repeat-y";
-            if !(across && down) {
+            if !(single || across && down) {
                 let span = |repeats: bool, length: u32| {
                     if repeats {
                         (-1e5, 2e5)
@@ -185,24 +238,35 @@ pub fn draw(
                 let ((x, wide), (y, high)) = (span(across, w), span(down, h));
                 let once = PathBuilder::from_rect(Rect::from_xywh(x, y, wide, high)?);
                 match &mut mask {
-                    Some(mask) => mask.intersect_path(&once, FillRule::Winding, true, placed),
+                    Some(mask) => {
+                        mask.intersect_path(
+                            &once,
+                            FillRule::Winding,
+                            true,
+                            placed.post_concat(here),
+                        );
+                    }
                     None => {
                         let mut only = Mask::new(size.width(), size.height())?;
-                        only.fill_path(&once, FillRule::Winding, true, placed);
+                        only.fill_path(&once, FillRule::Winding, true, placed.post_concat(here));
                         mask = Some(only);
                     }
                 }
             }
             Some(Pattern::new(
                 repeated.as_ref(),
-                SpreadMode::Repeat,
-                FilterQuality::Nearest,
+                if single {
+                    SpreadMode::Pad
+                } else {
+                    SpreadMode::Repeat
+                },
+                quality,
                 alpha,
                 placed,
             ))
         } else if style["around"].is_array() {
-            repeated = around(size, style, alpha)?;
-            let whole = Transform::identity();
+            repeated = around(size, style, alpha, origin)?;
+            let whole = Transform::from_translate(origin[0], origin[1]);
             let image = repeated.as_ref();
             let mode = SpreadMode::Pad;
             Some(Pattern::new(image, mode, FilterQuality::Nearest, 1., whole))
@@ -225,6 +289,14 @@ pub fn draw(
     }
     premultiply(&mut data);
     let mut pixels = Pixmap::from_vec(data, size)?;
+    // What changes more than the shape is drawn apart, and put on whole.
+    let mut apart = if beyond {
+        Some(Pixmap::new(size.width(), size.height())?)
+    } else {
+        None
+    };
+    let onto = apart.as_mut().unwrap_or(&mut pixels);
+    let within = mask.as_ref().filter(|_| !beyond);
     if let Some(width) = v["line"].as_f64() {
         let dash: Vec<f32> = serde_json::from_value(v["dash"].clone()).unwrap_or_default();
         let stroke = Stroke {
@@ -242,15 +314,17 @@ pub fn draw(
             },
             dash: StrokeDash::new(dash, v["offset"].as_f64().unwrap_or(0.) as f32),
         };
-        pixels.stroke_path(&path, &paint, &stroke, Transform::identity(), mask.as_ref());
+        onto.stroke_path(&path, &paint, &stroke, here, within);
     } else {
-        pixels.fill_path(
-            &path,
-            &paint,
-            rule(&v),
-            Transform::identity(),
-            mask.as_ref(),
-        );
+        onto.fill_path(&path, &paint, rule(&v), here, within);
+    }
+    if let Some(apart) = apart {
+        let paint = PixmapPaint {
+            blend_mode: mode,
+            ..PixmapPaint::default()
+        };
+        let whole = Transform::identity();
+        pixels.draw_pixmap(0, 0, apart.as_ref(), &paint, whole, mask.as_ref());
     }
     let mut data = pixels.take();
     for p in data.as_chunks_mut::<4>().0 {

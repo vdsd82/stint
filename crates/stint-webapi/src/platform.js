@@ -380,53 +380,43 @@
   const eventClasses = {};
   for (const name in events) later(eventClasses, name, () => eventClass(name, ...events[name]));
 
-  // Targets a script makes are plain objects. The shared methods learn
-  // about them when the first one is made, and nodes keep the native ones.
+  // Targets a script makes are plain objects. `EventTarget`'s own methods
+  // are native, and ask here about what is neither a node nor a window.
   const targets = new WeakMap();
-  function own(methods) {
-    const proto = EventTarget.prototype;
-    for (const [name, method] of Object.entries(methods)) {
-      const native = proto[name];
-      Object.defineProperty(proto, name, {configurable: true, writable: true, enumerable: true, value: {
-        [name](...args) {
-          const list = targets.get(this);
-          return list ? method.call(this, list, ...args) : native.apply(this, args);
-        },
-      }[name]});
-    }
+  const members = {
+    addEventListener(all, type, fn, options) {
+      if (!fn) return;
+      type = String(type);
+      if (!all.has(type)) all.set(type, new Map());
+      const list = all.get(type);
+      if (!list.has(fn)) list.set(fn, options?.once === true);
+      options?.signal?.addEventListener('abort', () => list.delete(fn), {once: true});
+    },
+    removeEventListener(all, type, fn) { all.get(String(type))?.delete(fn); },
+    dispatchEvent(all, event) {
+      retarget(event, this);
+      const call = fn => {
+        try { typeof fn === 'function' ? fn.call(this, event) : fn.handleEvent(event); }
+        catch (error) { reportError(error); }
+      };
+      const kept = shared.handlers.get(this);
+      const handler = kept ? kept[event.type] : this['on' + event.type];
+      if (typeof handler === 'function') call(handler);
+      const list = all.get(event.type);
+      for (const [fn, once] of [...list ?? []]) {
+        if (!list.has(fn)) continue;
+        if (once) list.delete(fn);
+        call(fn);
+      }
+      return !event.defaultPrevented;
+    },
+  };
+  function targetMember(name, target, ...args) {
+    const all = targets.get(target);
+    if (!all) throw new TypeError('Illegal invocation');
+    return members[name].call(target, all, ...args);
   }
-  let installed = false;
   function eventTarget(made) {
-    if (!installed) {
-      installed = true;
-      own({
-        addEventListener(all, type, fn, options) {
-          if (!fn) return;
-          type = String(type);
-          if (!all.has(type)) all.set(type, new Map());
-          const list = all.get(type);
-          if (!list.has(fn)) list.set(fn, options?.once === true);
-          options?.signal?.addEventListener('abort', () => list.delete(fn), {once: true});
-        },
-        removeEventListener(all, type, fn) { all.get(String(type))?.delete(fn); },
-        dispatchEvent(all, event) {
-          retarget(event, this);
-          const call = fn => {
-            try { typeof fn === 'function' ? fn.call(this, event) : fn.handleEvent(event); }
-            catch (error) { reportError(error); }
-          };
-          const handler = this['on' + event.type];
-          if (typeof handler === 'function') call(handler);
-          const list = all.get(event.type);
-          for (const [fn, once] of [...list ?? []]) {
-            if (!list.has(fn)) continue;
-            if (once) list.delete(fn);
-            call(fn);
-          }
-          return !event.defaultPrevented;
-        },
-      });
-    }
     const target = Object.create(made.prototype);
     targets.set(target, new Map());
     return target;
@@ -853,7 +843,7 @@
   }
 
   const all = {
-    bodyOf, blobOf, eventTarget, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
+    bodyOf, blobOf, eventTarget, targetMember, TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, ReadableStream, WritableStream, TransformStream,
     AbortController, AbortSignal, MessageChannel, MessagePort, BroadcastChannel, structuredClone, reportError, CountQueuingStrategy, ByteLengthQueuingStrategy, BeforeUnloadEvent,
     Blob, File, FileReader, FileList, DataTransfer, FormData, ResizeObserver, WebSocket, Worker,
   };

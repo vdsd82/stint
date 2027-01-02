@@ -44,6 +44,8 @@ pub enum Kept {
 pub struct Call {
     pub url: String,
     pub xhr: bool,
+    /// For an image that a script draws, which it has the bytes of.
+    pub image: bool,
     pub method: String,
     pub body: Option<Vec<u8>>,
     /// Headers the page set itself.
@@ -60,7 +62,16 @@ pub struct Call {
     pub stored: Option<Kept>,
 }
 
-pub type SyncRequest = std::sync::Arc<dyn Fn(Call, String, String) -> Option<String> + Send + Sync>;
+/// What a request that the script waits for is answered with.
+pub enum Answered {
+    /// The status, the text, the URL and the headers, as JSON.
+    Text(String),
+    /// The bytes of an image.
+    Image(Vec<u8>),
+}
+
+pub type SyncRequest =
+    std::sync::Arc<dyn Fn(Call, String, String) -> Option<Answered> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Pending {
@@ -229,6 +240,7 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             redirect,
             url: url.into(),
             xhr,
+            image: args.get(10).is_true(),
             method,
             body,
             headers,
@@ -239,14 +251,16 @@ fn enqueue<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             stored,
         };
         if xhr && args.get(9).is_true() {
-            let world = interop::world(scope);
-            let answer = world
-                .sync_request
-                .clone()
-                .and_then(|run| run(call, world.url.clone(), world.origin()));
-            return answer
-                .map(|s| interop::string(scope, &s))
-                .ok_or_else(|| interop::throw(scope, "Failed to load"));
+            let answer = {
+                let world = interop::world(scope);
+                let run = world.sync_request.clone();
+                run.and_then(|run| run(call, world.url.clone(), world.origin()))
+            };
+            return match answer {
+                Some(Answered::Text(text)) => Ok(interop::string(scope, &text)),
+                Some(Answered::Image(bytes)) => Ok(array(scope, bytes)),
+                None => Err(interop::throw(scope, "Failed to load")),
+            };
         }
         interop::world_mut(scope).requests.push_back(Pending {
             call,
@@ -413,6 +427,11 @@ fn made<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             && let Ok(reader) = v8::Local::<v8::Function>::try_from(reader)
         {
             interop::world_mut(scope).set_blob_reader(Global::new(scope, reader));
+        }
+        if let Some(targets) = result.get(scope, interop::name(scope, "targetMember").cast())
+            && let Ok(targets) = v8::Local::<v8::Function>::try_from(targets)
+        {
+            interop::world_mut(scope).set_made_targets(Global::new(scope, targets));
         }
         if !interop::world(scope).workers_allowed {
             let _ = result.delete(scope, interop::name(scope, "Worker").cast());
@@ -608,6 +627,26 @@ fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
             let mask = crate::canvas::clip(data, &spec)
                 .ok_or_else(|| interop::throw(scope, "Invalid drawing"))?;
             return Ok(array(scope, mask));
+        }
+        if op == "size" {
+            let size = crate::picture::size(&data);
+            let size = size.map(|[w, h]| format!("{w},{h}")).unwrap_or_default();
+            return Ok(interop::string(scope, &size));
+        }
+        // How wide it is, in four bytes, and then its pixels.
+        if op == "picture" {
+            let Some(([width, _], pixels)) = crate::picture::pixels(&data) else {
+                return Ok(interop::undefined(scope));
+            };
+            let mut out = width.to_le_bytes().to_vec();
+            out.extend(pixels);
+            return Ok(array(scope, out));
+        }
+        if op == "color" {
+            let name = String::from_utf8_lossy(&data);
+            let color = cssparser::color::parse_named_color(&name);
+            let color = color.map(|(r, g, b)| format!("{r},{g},{b}"));
+            return Ok(interop::string(scope, &color.unwrap_or_default()));
         }
         if op == "glyph" {
             let text = interop::string_arg(scope, &args, 2)?;

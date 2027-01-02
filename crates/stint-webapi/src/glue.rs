@@ -129,8 +129,8 @@ pub fn event_method<'s, 'i, R: ToJs<'s>>(
     });
 }
 
-/// The same for a member of `EventTarget`, which a node and the window
-/// both answer: the receiver says which.
+/// The same for a member of an event target that is a node or the window:
+/// the receiver says which.
 pub fn target_method<'s, 'i, R: ToJs<'s>>(
     scope: &mut PinScope<'s, 'i>,
     args: &Args<'s>,
@@ -157,6 +157,44 @@ pub fn target_method<'s, 'i, R: ToJs<'s>>(
             })
         }
     }
+}
+
+/// The same for `EventTarget`'s own operations, which what a script made
+/// as a target has too, such as an `AbortSignal`: the platform's script
+/// answers for those, and is asked by the operation's name.
+pub fn made_target_method<'s, 'i, R: ToJs<'s>>(
+    scope: &mut PinScope<'s, 'i>,
+    args: &Args<'s>,
+    rv: &mut Rv<'s>,
+    name: &str,
+    body: impl FnOnce(&mut Cx<'_, 's, 'i>, Target) -> Result<R, Thrown>,
+) {
+    let receiver = args.this();
+    let node = interop::tagged_of(scope, receiver)
+        .filter(|(tag, _)| interop::kind_of(*tag) == interop::NODE)
+        .map(|(tag, key)| (interop::realm_of(tag), Target::Node(key)));
+    let native =
+        node.or_else(|| interop::window_of(scope, receiver).map(|of| (of, Target::Window)));
+    if let Some((of, target)) = native {
+        return interop::in_realm(scope, of, |scope| {
+            let mut cx = Cx::new(scope);
+            let result = body(&mut cx, target);
+            answer(&mut cx, rv, result);
+        });
+    }
+    interop::in_owner(scope, receiver, |scope| {
+        let Some(targets) = interop::world(scope).made_targets() else {
+            interop::illegal(scope);
+            return;
+        };
+        let mut passed = vec![interop::string(scope, name), receiver.cast()];
+        passed.extend((0..args.length()).map(|index| args.get(index)));
+        let targets = Local::new(scope, &targets);
+        // What it throws is the answer.
+        if let Some(value) = targets.call(scope, interop::undefined(scope), &passed) {
+            rv.set(value);
+        }
+    });
 }
 
 /// The same for a member of an interface whose instances the realm keeps:
@@ -862,6 +900,24 @@ pub fn method<'s>(
         .build(scope);
     function.set_class_name(interop::text(scope, name));
     // As in a browser, an interface's members are enumerable.
+    interface
+        .prototype_template(scope)
+        .set(interop::name(scope, name), function.cast());
+}
+
+/// The same for one that answers for more than the interface's own
+/// instances, and refuses a receiver itself: see [`made_target_method`].
+pub fn open_method<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    interface: Local<'s, FunctionTemplate>,
+    name: &str,
+    length: u32,
+    callback: impl MapFnTo<FunctionCallback>,
+) {
+    let function = v8::FunctionTemplate::builder(callback)
+        .length(length as i32)
+        .build(scope);
+    function.set_class_name(interop::text(scope, name));
     interface
         .prototype_template(scope)
         .set(interop::name(scope, name), function.cast());

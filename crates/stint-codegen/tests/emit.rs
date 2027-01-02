@@ -378,8 +378,10 @@ fn events_and_event_targets_bind() {
     has(
         &rust,
         &[
-            // `EventTarget`'s members answer for a node or the window: the receiver says which.
-            "glue::target_method(scope, &args, &mut rv, |cx, this| -> Result<bool, Thrown> {",
+            // `EventTarget`'s members answer for a node, the window, or what a script made as a
+            // target: the receiver says which.
+            "glue::made_target_method(scope, &args, &mut rv, \"dispatchEvent\", |cx, this| -> Result<bool, Thrown> {",
+            "glue::open_method(scope, interface, \"dispatchEvent\", 1, m_dispatch_event);",
             "let arg0 = glue::event_of(cx, args.get(0), Interface::Event, glue::Of::argument(\"dispatchEvent\", \"EventTarget\", 1))?;",
             "native::event_target::dispatch_event(cx, this, arg0)",
             // A listener, and the options, are what the native function reads itself: a

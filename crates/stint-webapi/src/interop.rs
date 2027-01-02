@@ -116,19 +116,26 @@ pub fn owner<'s>(scope: &PinScope<'s, '_>, object: Local<'s, v8::Object>) -> Opt
     if let Some((tag, _)) = load(object, scope) {
         return Some(realm_of(tag));
     }
+    if let Some(of) = window_of(scope, object) {
+        return Some(of);
+    }
+    let table = realms(scope);
+    let made = object.get_creation_context(scope)?.global(scope);
+    (0..table.contexts.len())
+        .find(|&id| made.strict_equals(Local::new(scope, &table.contexts[id]).global(scope).into()))
+        .map(|id| id as u32)
+}
+
+/// The realm whose window `object` is, if it is one.
+pub fn window_of<'s>(scope: &PinScope<'s, '_>, object: Local<'s, v8::Object>) -> Option<u32> {
     let here = realm(scope);
     if object.strict_equals(window_in(scope, here).into()) {
         return Some(here);
     }
-    let table = realms(scope);
-    for (id, context) in table.contexts.iter().enumerate() {
-        if object.strict_equals(Local::new(scope, context).global(scope).into()) {
-            return Some(id as u32);
-        }
-    }
-    let made = object.get_creation_context(scope)?.global(scope);
-    (0..table.contexts.len())
-        .find(|&id| made.strict_equals(Local::new(scope, &table.contexts[id]).global(scope).into()))
+    realms(scope)
+        .contexts
+        .iter()
+        .position(|context| object.strict_equals(Local::new(scope, context).global(scope).into()))
         .map(|id| id as u32)
 }
 

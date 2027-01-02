@@ -1,4 +1,4 @@
-((binary,decode,contexts,rgba) => {
+((binary,decode,contexts,rgba,picture,decoded,contextOf) => {
   'use strict';
   function checked(width,height) {
     if(!Number.isInteger(width)||!Number.isInteger(height)||width<0||height<0||width>4194304||height>4194304||width*height>4194304)
@@ -234,6 +234,75 @@
     }
     return parts;
   }
+  // The pixels that a source for a canvas has: null for one with nothing to
+  // draw, which is an image that did not load, or whose origin has not said
+  // that it may be read. A canvas of no size is an error in a browser, but
+  // here it is most often one that took the size of its box, and sizes are
+  // estimates: it must not end a page that draws it.
+  const bitmaps=new WeakMap(),making=Symbol();
+  function pixelsOf(source){
+    if(bitmaps.has(source)){
+      const image=bitmaps.get(source);
+      if(!image)throw new DOMException('The image source is detached','InvalidStateError');
+      return image;
+    }
+    if(source?.localName==='canvas'||source instanceof OffscreenCanvas)
+      return source.width&&source.height?contexts.get(source)?.image??new ImageData(source.width,source.height):null;
+    if(source?.localName==='img')return picture(source);
+    if(source?.localName==='video'||source?.localName==='image')return null;
+    throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
+  }
+  // Rows of an image, or of a clip, which has one byte for each pixel.
+  function crop(width,data,x,y,w,h,each=4){
+    if(w===width&&data.length===w*h*each)return data;
+    const out=new Uint8Array(w*h*each);
+    for(let j=0;j<h;j++){const at=((y+j)*width+x)*each;out.set(data.subarray(at,at+w*each),j*w*each);}
+    return out;
+  }
+  class ImageBitmap {
+    constructor(key,image){if(key!==making)throw new TypeError('Illegal constructor');bitmaps.set(this,image);}
+    get width(){return bitmaps.get(this)?.width??0;}
+    get height(){return bitmaps.get(this)?.height??0;}
+    close(){bitmaps.set(this,null);}
+  }
+  async function createImageBitmap(source,...args){
+    const options=typeof args.at(-1)==='number'?{}:args.pop()??{};
+    const image=source instanceof Blob?decoded(new Uint8Array(await source.arrayBuffer())):source instanceof ImageData?source:pixelsOf(source);
+    if(!image)throw new DOMException('The source image could not be decoded.','InvalidStateError');
+    const [x=0,y=0,w=image.width,h=image.height]=args.map(Math.trunc);
+    if(!w||!h)throw new RangeError('The crop rect width or height is 0.');
+    const {resizeWidth,resizeHeight,resizeQuality,imageOrientation}=options;
+    const width=resizeWidth??Math.ceil(Math.abs(w)*(resizeHeight?resizeHeight/Math.abs(h):1)),height=resizeHeight??Math.ceil(Math.abs(h)*(resizeWidth?resizeWidth/Math.abs(w):1));
+    const same=new ImageBitmap(making,{width:image.width,height:image.height,data:image.data.slice()});
+    if(!x&&!y&&width===image.width&&height===image.height&&w===width&&h===height&&imageOrientation!=='flipY')return same;
+    const canvas=new OffscreenCanvas(width,height),ctx=canvas.getContext('2d');
+    if(imageOrientation==='flipY')ctx.setTransform(1,0,0,-1,0,height);
+    ctx.imageSmoothingEnabled=resizeQuality!=='pixelated';
+    ctx.drawImage(same,x,y,w,h,0,0,width,height);
+    return canvas.transferToImageBitmap();
+  }
+  class OffscreenCanvas extends EventTarget {
+    #width;#height;
+    constructor(width,height){super();this.#width=Math.max(0,Math.trunc(width)||0);this.#height=Math.max(0,Math.trunc(height)||0);}
+    get width(){return this.#width;}
+    set width(to){this.#width=Math.max(0,Math.trunc(to)||0);contexts.get(this)?.reset();}
+    get height(){return this.#height;}
+    set height(to){this.#height=Math.max(0,Math.trunc(to)||0);contexts.get(this)?.reset();}
+    getContext(type,options){return contextOf(this,type,options,'OffscreenCanvasRenderingContext2D');}
+    async convertToBlob(){
+      if(!this.#width||!this.#height)throw new DOMException('The canvas is empty','IndexSizeError');
+      const {width,height,data}=pixelsOf(this);
+      return new Blob([decode(binary('png',data,width,height))],{type:'image/png'});
+    }
+    transferToImageBitmap(){
+      const context=contexts.get(this);
+      if(!context)throw new DOMException('Cannot transfer an ImageBitmap from an OffscreenCanvas with no context','InvalidStateError');
+      const {width,height,data}=context.image;
+      const made=new ImageBitmap(making,{width,height,data:data.slice()});
+      data.fill(0);
+      return made;
+    }
+  }
   const glyphs=new Map();
   function glyph(ch,size){
     const key=size+':'+ch;
@@ -247,8 +316,8 @@
     }
     return glyphs.get(key);
   }
-  // What `save` keeps, and what each is to begin with. Shadows, filters and
-  // `globalCompositeOperation` are only kept: nothing is drawn by them.
+  // What `save` keeps, and what each is to begin with. Shadows and filters
+  // are only kept: nothing is drawn by them.
   const settings={
     fillStyle:'#000000',strokeStyle:'#000000',globalAlpha:1,globalCompositeOperation:'source-over',filter:'none',
     lineWidth:1,lineCap:'butt',lineJoin:'miter',miterLimit:10,lineDashOffset:0,
@@ -259,6 +328,8 @@
   // The style that clears what it is drawn on.
   const nothing=Symbol();
   const isShape=style=>style instanceof CanvasGradient||style instanceof CanvasPattern;
+  // The ways to draw that also change what is outside the shape.
+  const beyond=new Set(['source-in','source-out','destination-in','destination-atop','copy']);
   class CanvasRenderingContext2D {
     #stack=[];
     #dash=[];
@@ -321,10 +392,8 @@
     createPattern(source,repeat){
       repeat=repeat===null||repeat===''?'repeat':String(repeat);
       if(!['repeat','repeat-x','repeat-y','no-repeat'].includes(repeat))throw new DOMException('Bad repetition','SyntaxError');
-      const image=contexts.get(source)?.image??(source?.localName==='canvas'?new ImageData(source.width,source.height):null);
-      // As for an image that has not loaded: none is decoded here.
+      const image=pixelsOf(source);
       if(!image)return null;
-      if(!image.width||!image.height)throw new DOMException('The canvas is empty','InvalidStateError');
       return new CanvasPattern({width:image.width,height:image.height,data:image.data.slice()},repeat);
     }
     // What to draw with, and the pixels of a pattern.
@@ -332,6 +401,10 @@
       if(ink instanceof CanvasPattern){
         const {image,repeat}=ink;
         return [{pattern:[image.width,image.height],repeat,matrix:patternAt(ink,this.#matrix)},image.data];
+      }
+      if(ink?.picture){
+        const {width,height,data}=ink.picture;
+        return [{pattern:[width,height],matrix:ink.matrix,smooth:ink.smooth},data];
       }
       if(!(ink instanceof CanvasGradient))return [ink===nothing?null:rgba(ink)];
       let {points,radius,around,stops,inner=0,inward}=ink;
@@ -347,15 +420,35 @@
       if(!width||!height||!path.length)return;
       const [style,image]=this.#ink(ink);
       if(style===undefined)return;
-      const spec={size:[width,height],path,style,rule,alpha:this.globalAlpha};
+      const spec={path,style,rule,alpha:this.globalAlpha,blend:this.globalCompositeOperation};
+      // How far past its points it is drawn.
+      let reach=1;
       if(line){
         const scale=this.#scale();
         Object.assign(spec,{line:this.lineWidth*scale,cap:this.lineCap,join:this.lineJoin,miter:+this.miterLimit||10,
           dash:this.#dash.map(length=>length*scale),offset:(+this.lineDashOffset||0)*scale});
+        reach+=spec.line*(spec.join==='miter'?Math.max(1,spec.miter):1);
       }
+      // Only what it may change is handed over, and read back.
+      let left=0,top=0,right=width,bottom=height;
+      if(style===null||!beyond.has(spec.blend)){
+        let [a,b,c,d]=[Infinity,Infinity,-Infinity,-Infinity];
+        for(const segment of path)for(let i=1;i<segment.length;i+=2){
+          const x=segment[i],y=segment[i+1];
+          if(x<a)a=x;if(x>c)c=x;if(y<b)b=y;if(y>d)d=y;
+        }
+        left=Math.max(0,Math.floor(a-reach));top=Math.max(0,Math.floor(b-reach));
+        right=Math.min(width,Math.ceil(c+reach));bottom=Math.min(height,Math.ceil(d+reach));
+        if(!(left<right&&top<bottom))return;
+      }
+      const w=right-left,h=bottom-top;
+      spec.size=[w,h];spec.origin=[left,top];
       const text=JSON.stringify(spec);
       // Too much to draw is left out, and the page goes on.
-      if(text.length<4<<20)data.set(binary('draw',data,text,this.#clip,image));
+      if(text.length>=4<<20)return;
+      const drawn=binary('draw',crop(width,data,left,top,w,h),text,this.#clip&&crop(width,this.#clip,left,top,w,h,1),image);
+      if(w===width)data.set(drawn,top*width*4);
+      else for(let j=0;j<h;j++)data.set(drawn.subarray(j*w*4,(j+1)*w*4),((top+j)*width+left)*4);
     }
     // The path a method is given, or the context's own, and the rule.
     #given(path,rule){
@@ -429,41 +522,70 @@
       y+=size*({top:0.905,hanging:0.72,middle:0.31,bottom:-0.212,ideographic:-0.212}[this.textBaseline]??0);
       if(this.textAlign==='center')x-=this.measureText(text).width/2;
       if(this.textAlign==='right'||this.textAlign===(this.direction==='rtl'?'start':'end'))x-=this.measureText(text).width;
+      // The letters are made as large as they are to be seen, and drawn as
+      // one image, on whole pixels if nothing turns them.
+      const [a,b,c,d]=this.#matrix,scale=Math.min(this.#scale(),512/size);
+      if(!(scale>0))return;
+      const level=a===d&&a===scale&&!b&&!c,letters=[];
+      const [px,py]=this.#point(x,y);
+      let pen=level?px-Math.round(px):0,left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
       for(const ch of String(text)){
-        const [advance,left,bottom,w,h,encoded]=glyph(ch,size),mask=decode(encoded);
-        for(let i=0;i<mask.length;i++)if(mask[i]){
-          const [px,py]=this.#point(x+left+i%w,y-bottom-h+Math.floor(i/w));
-          this.#rect(Math.round(px),Math.round(py),1,1,[...color.slice(0,3),color[3]*mask[i]/255]);
+        const [advance,from,under,w,h,encoded]=glyph(ch,size*scale);
+        if(w){
+          const at=Math.round(pen)+from,up=-under-h;
+          letters.push([at,up,w,h,encoded]);
+          left=Math.min(left,at);right=Math.max(right,at+w);top=Math.min(top,up);bottom=Math.max(bottom,up+h);
         }
-        x+=advance;
+        pen+=advance;
       }
+      const width=right-left,height=bottom-top;
+      if(!letters.length||width*height>4194304)return;
+      const data=new Uint8ClampedArray(width*height*4);
+      for(const [at,up,w,,encoded] of letters){
+        const mask=decode(encoded);
+        for(let i=0;i<mask.length;i++)if(mask[i]){
+          const to=((up-top+Math.floor(i/w))*width+at-left+i%w)*4,alpha=color[3]*mask[i]/255;
+          if(alpha>data[to+3]){data[to]=color[0];data[to+1]=color[1];data[to+2]=color[2];data[to+3]=alpha;}
+        }
+      }
+      const matrix=level?[1,0,0,1,Math.round(px)+left,Math.round(py)+top]:times(this.#matrix,[1/scale,0,0,1/scale,x+left/scale,y+top/scale]);
+      const box=new Path2D();
+      box.rect(0,0,width,height);
+      this.#draw(moved(box[trace].path,matrix),{picture:{width,height,data},matrix,smooth:!level});
     }
     fillText(text,x,y){this.#text(text,x,y,this.fillStyle);}
     // The letters are filled and not outlined.
     strokeText(text,x,y){this.#text(text,x,y,this.strokeStyle);}
     drawImage(source,...args){
-      const src=contexts.get(source)?.image;
-      if(!src)throw new DOMException('Expected a canvas source','NotSupportedError');
-      const [sx,sy,sw,sh,dx,dy,dw=sw,dh=sh]=args.length===8?args:[0,0,src.width,src.height,...args];
-      const data=src===this.image?src.data.slice():src.data;
-      if(Math.abs(dw*dh)>4194304) throw new RangeError('Image too large');
-      for(let y=0;y<dh;y++)for(let x=0;x<dw;x++){
-        const u=Math.floor(sx+x*sw/dw),v=Math.floor(sy+y*sh/dh);
-        if(u<0||v<0||u>=src.width||v>=src.height)continue;
-        const at=(v*src.width+u)*4;
-        const [a,b]=this.#point(dx+x,dy+y);
-        this.#rect(Math.round(a),Math.round(b),1,1,data.subarray(at,at+4));
-      }
+      if(args.length!==2&&args.length!==4&&args.length!==8)throw new TypeError(`${args.length+1} is not a valid argument count for any overload.`);
+      args=args.map(Number);
+      const image=pixelsOf(source);
+      if(!image||!args.every(finite))return;
+      let [sx,sy,sw,sh,dx,dy,dw,dh]=args.length===8?args:[0,0,image.width,image.height,args[0],args[1],args[2]??image.width,args[3]??image.height];
+      if(sw<0){sx+=sw;sw=-sw;}
+      if(sh<0){sy+=sh;sh=-sh;}
+      if(dw<0){dx+=dw;dw=-dw;}
+      if(dh<0){dy+=dh;dh=-dh;}
+      // There is nothing outside the image to draw.
+      const left=Math.max(0,sx),top=Math.max(0,sy),right=Math.min(image.width,sx+sw),bottom=Math.min(image.height,sy+sh);
+      if(!(left<right&&top<bottom&&dw&&dh))return;
+      const kx=dw/sw,ky=dh/sh;
+      dx+=(left-sx)*kx;dy+=(top-sy)*ky;
+      const x=Math.floor(left),y=Math.floor(top),width=Math.ceil(right)-x,height=Math.ceil(bottom)-y;
+      const matrix=times(this.#matrix,[kx,0,0,ky,dx-(left-x)*kx,dy-(top-y)*ky]);
+      const exact=matrix.slice(0,4).every((n,i)=>n===identity[i])&&Number.isInteger(matrix[4])&&Number.isInteger(matrix[5]);
+      this.#box(dx,dy,(right-left)*kx,(bottom-top)*ky,{picture:{width,height,data:crop(image.width,image.data,x,y,width,height)},matrix,smooth:!!this.imageSmoothingEnabled&&!exact});
     }
     createImageData(w,h){return typeof w==='object'?new ImageData(w.width,w.height):new ImageData(w,h);}
     getImageData(x,y,w,h) {
-      const result=new ImageData(w,h), src=this.image;
-      for(let j=0;j<h;j++) for(let i=0;i<w;i++){
-        const a=x+i,b=y+j;
-        if(a<0||a>=src.width||b<0||b>=src.height) continue;
-        const at=(b*src.width+a)*4;
-        result.data.set(src.data.subarray(at,at+4),(j*w+i)*4);
-      }
+      [x,y,w,h]=[x,y,w,h].map(n=>Math.trunc(n)||0);
+      if(!w||!h)throw new DOMException(`The source ${w?'height':'width'} is 0.`,'IndexSizeError');
+      if(w<0){x+=w;w=-w;}
+      if(h<0){y+=h;h=-h;}
+      const result=new ImageData(w,h),{width,height,data}=this.image;
+      const left=Math.max(0,x),right=Math.min(width,x+w);
+      if(left<right)for(let j=Math.max(0,y);j<Math.min(height,y+h);j++)
+        result.data.set(data.subarray((j*width+left)*4,(j*width+right)*4),((j-y)*w+left-x)*4);
       return result;
     }
     putImageData(image,x,y) {
@@ -473,35 +595,47 @@
         if(end>start) dest.data.set(image.data.subarray((j*image.width+start)*4,(j*image.width+end)*4),((y+j)*dest.width+x+start)*4);
       }
     }
-    #rect(x,y,w,h,color) {
-      const {width,height,data}=this.image, clip=this.#clip;
-      const right=Math.min(width,Math.ceil(Math.max(x,x+w))), bottom=Math.min(height,Math.ceil(Math.max(y,y+h)));
-      for(let j=Math.max(0,Math.floor(Math.min(y,y+h)));j<bottom;j++)
-        for(let i=Math.max(0,Math.floor(Math.min(x,x+w)));i<right;i++){
-          const at=(j*width+i)*4, open=clip?clip[j*width+i]/255:1;
-          if(!open)continue;
-          if(!color){
-            if(open===1)data.fill(0,at,at+4);else data[at+3]*=1-open;
-            continue;
-          }
-          const alpha=color[3]/255*this.globalAlpha*open, previous=(1-alpha)*data[at+3]/255;
-          const sum=alpha+previous;
-          if(sum) for(let k=0;k<3;k++) data[at+k]=(color[k]*alpha+data[at+k]*previous)/sum;
-          data[at+3]=sum*255;
-        }
+    // Whether it is whole pixels under one color, which are then changed
+    // here. No color clears them.
+    #whole(x,y,w,h,color){
+      if(this.#matrix!==identity||this.#clip||!(Number.isInteger(x)&&Number.isInteger(y)&&Number.isInteger(w)&&Number.isInteger(h)))return false;
+      if(color&&this.globalCompositeOperation!=='source-over')return false;
+      const {width,height,data}=this.image,pixels=new Uint32Array(data.buffer,data.byteOffset,width*height);
+      const left=Math.max(0,Math.min(x,x+w)),right=Math.min(width,Math.max(x,x+w));
+      const top=Math.max(0,Math.min(y,y+h)),bottom=Math.min(height,Math.max(y,y+h));
+      const over=color?color[3]/255*this.globalAlpha:1;
+      if(left>=right||!over)return true;
+      if(over===1){
+        const value=color?new Uint32Array(Uint8ClampedArray.from(color).buffer)[0]:0;
+        for(let j=top;j<bottom;j++)pixels.fill(value,j*width+left,j*width+right);
+        return true;
+      }
+      // What is seen through the color is mostly alike, and worked out once.
+      let was=-1,now=0;
+      for(let j=top;j<bottom;j++)for(let i=j*width+left,end=j*width+right;i<end;i++){
+        if(pixels[i]===was){pixels[i]=now;continue;}
+        was=pixels[i];
+        const at=i*4,under=data[at+3]/255*(1-over),all=over+under;
+        for(let k=0;k<3;k++)data[at+k]=(color[k]*over+data[at+k]*under)/all;
+        data[at+3]=all*255;
+        now=pixels[i];
+      }
+      return true;
     }
     fillRect(x,y,w,h){
-      if(!finite(+x+ +y+ +w+ +h))return;
-      if(this.#matrix!==identity||isShape(this.fillStyle))this.#box(x,y,w,h,this.fillStyle);
-      else this.#rect(+x,+y,+w,+h,rgba(this.fillStyle));
+      x=+x;y=+y;w=+w;h=+h;
+      if(!finite(x+y+w+h))return;
+      if(isShape(this.fillStyle)||!this.#whole(x,y,w,h,rgba(this.fillStyle)))this.#box(x,y,w,h,this.fillStyle);
     }
     clearRect(x,y,w,h){
-      if(!finite(+x+ +y+ +w+ +h))return;
-      if(this.#matrix!==identity)this.#box(x,y,w,h,nothing);
-      else this.#rect(+x,+y,+w,+h,null);
+      x=+x;y=+y;w=+w;h=+h;
+      if(finite(x+y+w+h)&&!this.#whole(x,y,w,h,null))this.#box(x,y,w,h,nothing);
     }
   }
+  class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
   const {constructor:_,...shared}=Object.getOwnPropertyDescriptors(Trace.prototype);
   for(const drawn of [CanvasRenderingContext2D,Path2D])Object.defineProperties(drawn.prototype,shared);
-  return {CanvasGradient,CanvasPattern,ImageData,CanvasRenderingContext2D,Path2D,TextMetrics};
+  const classes={CanvasGradient,CanvasPattern,ImageBitmap,ImageData,CanvasRenderingContext2D,OffscreenCanvas,OffscreenCanvasRenderingContext2D,Path2D,TextMetrics};
+  for(const name in classes)Object.defineProperty(classes[name].prototype,Symbol.toStringTag,{value:name,configurable:true});
+  return {...classes,createImageBitmap};
 })

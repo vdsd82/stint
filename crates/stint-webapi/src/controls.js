@@ -555,7 +555,8 @@
   });
   property('width height', is('img video iframe embed'), (el, name) => {
     const raw = el.getAttribute(name);
-    return el.localName === 'iframe' ? raw ?? '' : parseInt(raw ?? '', 10) || 0;
+    if (el.localName === 'iframe') return raw ?? '';
+    return parseInt(raw ?? '', 10) || (raw === null && el.localName === 'img' ? helpers.sizeOf(el)[name === 'width' ? 0 : 1] : 0);
   }, (el, value, name) => el.setAttribute(name, value));
   const {tokens} = helpers;
   property('relList', is('a area link form'), el => tokens(el, 'rel', el.localName === 'link'
@@ -563,7 +564,7 @@
     (el, value) => el.setAttribute('rel', value));
   property('sandbox', is('iframe'), el => tokens(el, 'sandbox', ['allow-scripts', 'allow-same-origin', 'allow-forms', 'allow-popups', 'allow-modals']),
     (el, value) => el.setAttribute('sandbox', value));
-  property('naturalWidth naturalHeight', is('img'), () => 0);
+  property('naturalWidth naturalHeight', is('img'), (el, name) => helpers.sizeOf(el)[name === 'naturalWidth' ? 0 : 1]);
   flag('isMap', is('img'));
   property('sheet', is('style link'), el => el.localName === 'style' ? helpers.sheets.of(el) : null, () => {});
   // What HTML had before style sheets, which mail and old pages still use.
