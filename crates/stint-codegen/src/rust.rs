@@ -161,6 +161,13 @@ impl Emitter<'_> {
         Ok(kind)
     }
 
+    /// Whether what a script made may be asked the interface's operations,
+    /// by name: `EventTarget`'s own, and not those of what descends from it.
+    fn open(&mut self, interface: &Interface) -> Result<bool, Error> {
+        let kind = self.kind_of(&interface.name)?;
+        Ok(kind == Wrapper::Target && interface.parent.is_none())
+    }
+
     /// Write an interface's module: what it is, its callbacks, and the
     /// two functions that install them. `constructors` collects the
     /// interfaces scripts can build.
@@ -283,6 +290,7 @@ impl Emitter<'_> {
         }
 
         let kept = |name: &str| self.config.kept.contains(&(interface.name.as_str(), name));
+        let open = self.open(interface)?;
         let out = &mut *self.out;
         out.push_str(&head);
         out.push_str(&callbacks);
@@ -301,6 +309,8 @@ impl Emitter<'_> {
         {
             let how = if kept(name) {
                 "kept_method(scope, templates, interface"
+            } else if open {
+                "open_method(scope, interface"
             } else {
                 "method(scope, interface"
             };
@@ -536,12 +546,18 @@ impl Emitter<'_> {
         // an argument of the native call.
         let this = if is_static { "" } else { ", this" };
         let parameter = if is_static { "cx" } else { "cx, this" };
-        let entry = if is_static { "function" } else { entry };
+        let (entry, called) = if is_static {
+            ("function", String::new())
+        } else if self.open(interface)? {
+            ("made_target_method", format!("\"{name}\", "))
+        } else {
+            (entry, String::new())
+        };
         let code = &mut *callbacks;
         writeln!(code, "    fn {callback}<'s, 'i>(scope: &mut PinScope<'s, 'i>, args: Args<'s>, mut rv: Rv<'s>) {{").unwrap();
         writeln!(
             code,
-            "        glue::{entry}(scope, &args, &mut rv, |{parameter}| -> Result<{}, Thrown> {{",
+            "        glue::{entry}(scope, &args, &mut rv, {called}|{parameter}| -> Result<{}, Thrown> {{",
             returns.rust
         )
         .unwrap();

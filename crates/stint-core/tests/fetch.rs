@@ -2074,3 +2074,236 @@ fn canvas_has_clips_dashes_patterns_and_paths() {
         ]
     );
 }
+
+/// Two pixels of red and two of blue, twice.
+const PICTURE: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\xf0\xca\xea4\x00\x00\x00\x13IDATx\xdac\xf8\xcf\xc0\x00D`\xe2?\x032\x07\x00g\xb2\x07\xf9\xf7\x92V\x82\x00\x00\x00\x00IEND\xaeB`\x82";
+
+#[test]
+fn canvas_draws_images_and_loads_no_others() {
+    let pages = Pages::new();
+    let picture = |headers: Vec<(&'static str, String)>| Route::With {
+        content_type: "image/png",
+        body: PICTURE.to_vec(),
+        headers,
+    };
+    let other = pages.server(vec![
+        (
+            "/open.png",
+            picture(vec![("access-control-allow-origin", "*".into())]),
+        ),
+        ("/closed.png", picture(Vec::new())),
+    ]);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    let html = r#"<canvas width=20 height=20></canvas><img id=shown src=unused.png><script>
+    const c = document.querySelector('canvas').getContext('2d'), OTHER = 'ADDRESS';
+    const at = (x, y) => [...c.getImageData(x, y, 1, 1).data].join();
+    const load = (src, cross) => new Promise(done => {
+      const image = new Image();
+      if (cross !== undefined) image.crossOrigin = cross;
+      image.onload = () => done(image);
+      image.src = src;
+    });
+    (async () => {
+      const own = await load('/own.png');
+      console.log('size', own.naturalWidth, own.naturalHeight, own.width, shown.naturalWidth);
+      c.drawImage(own, 0, 0); console.log('own', at(1, 1), at(2, 1), at(4, 1));
+      c.reset(); c.drawImage(own, 2, 0, 2, 2, 0, 0, 20, 20); console.log('part', at(0, 0), at(19, 19));
+      c.reset(); c.drawImage(await load(OTHER + '/open.png', 'anonymous'), 0, 0); console.log('open', at(1, 1));
+      c.reset(); c.drawImage(await load(OTHER + '/closed.png', 'anonymous'), 0, 0); console.log('refused', at(1, 1));
+      c.reset(); c.drawImage(await load(OTHER + '/closed.png'), 0, 0); console.log('closed', at(1, 1));
+      const blob = await (await fetch('/own.png')).blob(), url = URL.createObjectURL(blob);
+      c.reset(); c.drawImage(await load(url), 0, 0); console.log('blob', at(3, 0));
+      c.reset(); c.drawImage(await createImageBitmap(blob, 2, 0, 2, 2), 0, 0); console.log('bitmap', at(0, 0), at(2, 0));
+      const away = new OffscreenCanvas(5, 5), a = away.getContext('2d');
+      a.fillStyle = 'rebeccapurple'; a.fillRect(0, 0, 5, 5);
+      c.reset(); c.drawImage(away, 1, 1); console.log('offscreen', at(0, 0), at(5, 5), (await away.convertToBlob()).type);
+      c.globalCompositeOperation = 'source-in'; c.fillStyle = 'hsl(120 100% 50%)'; c.fillRect(4, 4, 9, 9);
+      console.log('within', at(2, 2), at(5, 5), at(8, 8));
+      c.reset(); c.fillStyle = 'red'; c.fillRect(0, 0, 20, 20); c.globalCompositeOperation = 'copy'; c.clearRect(4.5, 4, 4, 4);
+      console.log('cleared', at(6, 6), at(4, 2), at(15, 15));
+      c.reset(); c.fillStyle = 'red'; c.fillRect(0, 0, 20, 20); c.globalCompositeOperation = 'destination-out';
+      c.scale(5, 5); c.font = '5px sans-serif'; c.fillText('\u2588H', 0, 4);
+      console.log('cut out', c.getImageData(0, 0, 20, 20).data.some((v, i) => i % 4 === 3 && v === 0));
+      c.reset(); c.drawImage(await load('/missing.png'), 0, 0); c.drawImage(document.createElement('video'), 0, 0);
+      const none = document.createElement('canvas'); none.width = 0; c.drawImage(none, 0, 0);
+      console.log('nothing', at(0, 0));
+      for (const f of [() => c.drawImage({}, 0, 0), () => c.drawImage(own, 1)])
+        try { f(); console.log('nothing thrown'); } catch (e) { console.log(e.name); }
+    })();
+    </script>"#
+        .replace("ADDRESS", &other.base());
+    let server = pages.server(vec![
+        ("/", Route::html(&html)),
+        ("/own.png", picture(Vec::new())),
+        (
+            "/unused.png",
+            Route::answer(move |_, _, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (200, String::new())
+            }),
+        ),
+    ]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(
+        said(&out),
+        [
+            "size 4 2 4 0",
+            "own 255,0,0,255 0,0,255,255 0,0,0,0",
+            "part 0,0,255,255 0,0,255,255",
+            "open 255,0,0,255",
+            "refused 0,0,0,0",
+            "closed 0,0,0,0",
+            "blob 0,0,255,255",
+            "bitmap 0,0,255,255 0,0,0,0",
+            "offscreen 0,0,0,0 102,51,153,255 image/png",
+            "within 0,0,0,0 0,255,0,255 0,0,0,0",
+            "cleared 0,0,0,0 255,0,0,255 255,0,0,255",
+            "cut out true",
+            "nothing 0,0,0,0",
+            "TypeError",
+            "TypeError",
+        ]
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// Rectangles of whole pixels are filled without the drawing engine, and come
+/// out as the engine has them.
+#[test]
+fn a_see_through_rectangle_is_blended() {
+    let pages = Pages::new();
+    let html = r#"<script>
+    for (const under of ['', '#fff', '#204060', 'rgba(200, 30, 60, 0.4)']) {
+      const [filled, drawn] = [1, 2].map(way => {
+        const c = Object.assign(document.createElement('canvas'), { width: 8, height: 8 }).getContext('2d');
+        if (under) { c.fillStyle = under; c.fillRect(0, 0, 4, 8); }
+        c.fillStyle = 'rgba(20, 90, 200, 0.7)'; c.globalAlpha = 0.5;
+        if (way === 1) c.fillRect(2, 2, 4, 4); else { c.beginPath(); c.rect(2, 2, 4, 4); c.fill(); }
+        return c.getImageData(0, 0, 8, 8).data;
+      });
+      console.log(Math.max(...filled.map((v, i) => Math.abs(v - drawn[i]))) <= 2, filled.some(v => v));
+    }
+    </script>"#;
+    let server = pages.server(vec![("/", Route::html(html))]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(said(&out), ["true true"; 4]);
+}
+
+#[test]
+fn canvas_works_in_a_worker() {
+    let pages = Pages::new();
+    let worker = r#"onmessage = async () => {
+      const canvas = new OffscreenCanvas(4, 4), c = canvas.getContext('2d');
+      c.fillStyle = 'lime'; c.fillRect(0, 0, 2, 2);
+      const copy = await createImageBitmap(await (await fetch('/own.png')).blob());
+      c.drawImage(copy, 0, 2);
+      postMessage([copy.width, ...c.getImageData(1, 1, 1, 1).data, ...c.getImageData(1, 3, 1, 1).data].join());
+    };"#;
+    let server = pages.server(vec![
+        (
+            "/",
+            Route::html(
+                "<script>const w = new Worker('/w.js'); w.onmessage = e => { console.log(e.data); w.terminate(); }; w.postMessage(1);</script>",
+            ),
+        ),
+        ("/w.js", Route::script(worker)),
+        (
+            "/own.png",
+            Route::Body {
+                content_type: "image/png",
+                body: PICTURE.to_vec(),
+                status: 200,
+            },
+        ),
+    ]);
+    let out = pages.load(
+        &server.url("/"),
+        Options {
+            settle: Duration::from_secs(5),
+            ..Options::default()
+        },
+    );
+    assert_eq!(said(&out), ["4,0,255,0,255,255,0,0,255"]);
+}
+
+/// zone.js, which Angular runs on, puts its own functions over those of
+/// `EventTarget` and over the handlers of `XMLHttpRequest`, and calls the
+/// ones it found on every kind of target.
+#[test]
+fn a_library_may_wrap_what_event_targets_listen_with() {
+    let pages = Pages::new();
+    let html = r#"<script>
+    const proto = EventTarget.prototype, add = proto.addEventListener, made = Symbol();
+    proto[made] = add;
+    proto.addEventListener = function (type, fn, ...rest) {
+      return add.call(this, type, function (e) { console.log('wrapped', type); return fn.call(this, e); }, ...rest);
+    };
+    const kept = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'onreadystatechange');
+    const own = Symbol();
+    Object.defineProperty(XMLHttpRequest.prototype, 'onreadystatechange', {configurable: true,
+      get() { return this[own]; },
+      set(fn) { kept.set.call(this, null); this[own] = fn; this[made]('readystatechange', fn); }});
+    const x = new XMLHttpRequest();
+    console.log(x instanceof XMLHttpRequestEventTarget, x instanceof EventTarget, String(x), 'onload' in x, x.onload,
+      x.upload instanceof XMLHttpRequestUpload, Object.getPrototypeOf(XMLHttpRequestEventTarget.prototype) === proto);
+    const states = [];
+    x.onreadystatechange = function (e) { states.push(this.readyState, e.target === x); };
+    x.addEventListener('load', () => console.log('got', x.responseText, states.join()));
+    x.onloadend = () => console.log('over');
+    x.open('GET', '/data'); x.send();
+    const signal = new AbortController(), target = new EventTarget();
+    signal.signal.addEventListener('abort', () => console.log('aborted'));
+    target[made]('ping', () => console.log('ping'), {once: true});
+    target.dispatchEvent(new Event('ping')); target.dispatchEvent(new Event('ping'));
+    signal.abort();
+    for (const f of [() => add.call({}, 'x', () => {}), () => new XMLHttpRequestEventTarget, () => new XMLHttpRequestUpload])
+      try { f(); console.log('nothing thrown'); } catch (e) { console.log(e.name, e.message); }
+    console.log(/native code/.test(add));
+    </script>"#;
+    let server = pages.server(vec![
+        ("/", Route::html(html)),
+        ("/data", Route::text("text/plain", "hello")),
+    ]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(
+        said(&out),
+        [
+            "true true [object XMLHttpRequest] true null true true",
+            "ping",
+            "wrapped abort",
+            "aborted",
+            "TypeError Illegal invocation",
+            "TypeError Illegal constructor",
+            "TypeError Illegal constructor",
+            "true",
+            "wrapped load",
+            "got hello 1,true,2,true,3,true,4,true",
+            "over",
+        ]
+    );
+}
+
+#[test]
+fn a_slow_image_does_not_hold_the_page() {
+    let pages = Pages::new();
+    let slow = || Route::Chunked {
+        content_type: "image/png",
+        chunks: vec![(20_000, PICTURE.to_vec())],
+    };
+    let html = r#"<canvas></canvas><script>
+    const c = document.querySelector('canvas').getContext('2d');
+    for (const src of ['/1.png', '/2.png']) { const i = new Image(); i.src = src; c.drawImage(i, 0, 0); }
+    console.log('went on');
+    </script>"#;
+    let server = pages.server(vec![
+        ("/", Route::html(html)),
+        ("/1.png", slow()),
+        ("/2.png", slow()),
+    ]);
+    let started = Instant::now();
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(out.state, LoadState::Loaded, "{:?}", out.error);
+    assert_eq!(said(&out), ["went on"]);
+    assert!(started.elapsed() < Duration::from_secs(6));
+}

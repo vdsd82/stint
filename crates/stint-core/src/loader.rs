@@ -12,6 +12,7 @@ use bytes::Bytes;
 use stint_dom::{Document, NodeKey, Styles, split_at_script_end};
 use stint_js::JsError;
 use stint_net::{Client, Destination, Request, Response};
+use stint_webapi::resources::{Answered, Kept};
 use stint_webapi::{ConsoleEntry, Level, ReadyState, Target, WorkerError, WorkerEvent, World};
 
 use crate::frames::{MAX_DEPTH, MAX_FRAMES};
@@ -689,6 +690,16 @@ pub(crate) fn configure_network(
             return None;
         }
         let timeout = budget.remaining(started.elapsed()).min(budget.script_time);
+        let image = call.image;
+        // A picture is not worth the script that waits for it.
+        let timeout = if image {
+            timeout.min(Duration::from_millis(1500))
+        } else {
+            timeout
+        };
+        if let Some(Kept::Blob(blob)) = call.stored.take_if(|_| image) {
+            return Some(Answered::Image(blob.bytes));
+        }
         let reply = if let Some(kept) = call.stored.take() {
             crate::resources::answer(kept, &call.url).ok()?
         } else {
@@ -713,7 +724,11 @@ pub(crate) fn configure_network(
                 .ok()
             })?
         };
-        Some(serde_json::json!([reply.status, reply.text, reply.url, reply.headers]).to_string())
+        if image {
+            return Some(Answered::Image(reply.bytes));
+        }
+        let text = serde_json::json!([reply.status, reply.text, reply.url, reply.headers]);
+        Some(Answered::Text(text.to_string()))
     }));
 }
 fn configure(

@@ -115,12 +115,18 @@ use. Ordinary page loads do not start Chrome.
   and reverse cursors with `advance`, `continue`, `update` and `delete`.
   `continuePrimaryKey` and cross-tab upgrade blocking remain unsupported.
 - **Canvas 2D** supports paths, `Path2D`, arcs, Bézier curves, rounded
-  rectangles, clipping, dashed strokes, transforms, gradients, patterns made
-  from a canvas, text, canvas copies, pixel readback and PNG export. The CPU
+  rectangles, clipping, dashed strokes, transforms, gradients, patterns,
+  text, `globalCompositeOperation`, pixel readback and PNG export, also in
+  workers through `OffscreenCanvas`. `drawImage`, `createPattern` and
+  `createImageBitmap` take canvases and PNG, JPEG, WebP and GIF images. An
+  image loads when a script first draws it, or asks one outside the document
+  for its size. The script waits for it, so a page has at most 32 of them
+  and three seconds in all. One from another origin needs
+  `crossorigin` and the server's consent, and is otherwise not drawn. The CPU
   renderer uses tiny-skia and fontdue. Set `STINT_FONT` to a TrueType file
-  if no supported system font is available. Full image decoding in
-  `drawImage` remains unavailable. `strokeText` fills its letters, and
-  shadows, filters and `globalCompositeOperation` have no effect.
+  if no supported system font is available. `strokeText` fills its letters,
+  shadows and filters have no effect, and SVG and AVIF images and videos
+  are not drawn.
 - **Software WebGL** shares canvas PNG export and supports RGBA readback,
   scissored clears and triangle draws from a float position buffer.
   Shaders must pass positions through and use a constant or uniform

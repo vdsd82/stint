@@ -36,6 +36,7 @@ mod layout;
 pub mod members;
 pub mod modules;
 pub mod native;
+mod picture;
 mod platform;
 pub mod realm;
 pub mod resources;

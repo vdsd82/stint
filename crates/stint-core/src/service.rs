@@ -1093,7 +1093,11 @@ async fn answered(
     if events.is_some() {
         reply.stage = "end";
     }
-    reply.text = decode(&bytes);
+    if call.image {
+        reply.bytes = bytes;
+    } else {
+        reply.text = decode(&bytes);
+    }
     Ok(reply)
 }
 

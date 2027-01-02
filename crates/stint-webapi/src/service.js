@@ -5,7 +5,7 @@
   'use strict';
   const define = (name, value) => Object.defineProperty(self, name, {value, configurable: true, writable: true});
   // What only a dedicated worker has.
-  for (const name of ['postMessage', 'close', 'name', 'DedicatedWorkerGlobalScope', 'XMLHttpRequest'])
+  for (const name of ['postMessage', 'close', 'name', 'DedicatedWorkerGlobalScope', 'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload'])
     if (!Reflect.deleteProperty(self, name) || name in self) define(name, undefined);
 
   const secret = Symbol();

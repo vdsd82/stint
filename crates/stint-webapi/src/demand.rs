@@ -14,7 +14,7 @@ use crate::interop::{self, Args, PropArgs, Rv};
 use crate::world::Interface;
 
 /// What a window and a worker both have: a group, then its globals.
-const EVERYWHERE: [(&str, &str); 7] = [
+const EVERYWHERE: [(&str, &str); 8] = [
     (
         "platform",
         "TextEncoder TextDecoder TextEncoderStream TextDecoderStream ReadableStream WritableStream \
@@ -41,6 +41,11 @@ const EVERYWHERE: [(&str, &str); 7] = [
         "DOMPoint DOMPointReadOnly DOMMatrix DOMMatrixReadOnly DOMRectReadOnly DOMQuad",
     ),
     ("extras", "EventSource URLPattern"),
+    (
+        "canvas",
+        "CanvasGradient CanvasPattern ImageBitmap ImageData OffscreenCanvas \
+         OffscreenCanvasRenderingContext2D Path2D TextMetrics createImageBitmap",
+    ),
 ];
 
 /// What only a window has, and few pages name. These are not properties
@@ -100,10 +105,7 @@ const RARE: [(&str, &str); 15] = [
     ),
     ("media", "MediaQueryList FontFace FontFaceSet"),
     ("animation", "Animation"),
-    (
-        "canvas",
-        "CanvasGradient CanvasPattern ImageData CanvasRenderingContext2D Path2D TextMetrics",
-    ),
+    ("canvas", "CanvasRenderingContext2D"),
     (
         "ranges",
         "Range StaticRange AbstractRange Selection NodeIterator TreeWalker",

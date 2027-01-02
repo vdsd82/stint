@@ -812,6 +812,9 @@ pub struct World {
     /// nothing for what is not one. The platform says when it is installed;
     /// until then nothing is a `Blob`.
     blob_reader: Option<Global<Function>>,
+    /// Who answers `EventTarget`'s members for a target a script made, once
+    /// the platform, which makes them, is installed.
+    made_targets: Option<Global<Function>>,
     timers: Vec<Timer>,
     next_timer: u32,
     events: Arena<EventData>,
@@ -886,6 +889,7 @@ impl World {
             next_listener: 1,
             signals: HashMap::default(),
             blob_reader: None,
+            made_targets: None,
             timers: Vec::new(),
             next_timer: 1,
             collections: std::cell::RefCell::new(HashMap::default()),
@@ -925,6 +929,14 @@ impl World {
     /// How a `Blob` gives up its bytes, once the platform is installed.
     pub(crate) fn blob_reader(&self) -> Option<Global<Function>> {
         self.blob_reader.clone()
+    }
+
+    pub(crate) fn set_made_targets(&mut self, targets: Global<Function>) {
+        self.made_targets = Some(targets);
+    }
+
+    pub(crate) fn made_targets(&self) -> Option<Global<Function>> {
+        self.made_targets.clone()
     }
 
     /// Milliseconds since the realm was created.

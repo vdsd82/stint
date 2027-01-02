@@ -327,7 +327,7 @@
     return [line.slice(0, at), line.slice(at + 1)];
   });
   // A `data:` URL holds its own answer.
-  function dataResponse(url) {
+  function dataParts(url) {
     const [, head, text] = /^data:([^,]*),([^#]*)/s.exec(url) ?? [];
     if (head === undefined) throw new TypeError('Failed to fetch');
     const bytes = [];
@@ -338,9 +338,22 @@
     }
     const encoded = /;\s*base64\s*$/i.test(head);
     const body = encoded ? Uint8Array.from(atob(String.fromCharCode(...bytes)), c => c.charCodeAt(0)) : Uint8Array.from(bytes);
-    const type = head.replace(/;\s*base64\s*$/i, '');
+    return [head.replace(/;\s*base64\s*$/i, ''), body];
+  }
+  function dataResponse(url) {
+    const [type, body] = dataParts(url);
     return new Response(body, {url, type: 'basic', headers: {'content-type': type.startsWith(';') ? 'text/plain' + type : type || 'text/plain;charset=US-ASCII'}});
   }
+  // The bytes of an image, for a script that draws it: null if there are
+  // none, or if it is another origin's that has not said it may be read.
+  shared.file = (url, crossOrigin) => {
+    try {
+      if (/^data:/i.test(url)) return dataParts(url)[1];
+      if (crossOrigin === null && !/^blob:/i.test(url) && new URL(url).origin !== origin()) return null;
+      const credentials = crossOrigin === null || crossOrigin === 'use-credentials' ? 'include' : 'same-origin';
+      return submit(url, true, () => {}, '', 'GET', null, credentials, 'cors', 'follow', true, true);
+    } catch { return null; }
+  };
   expose('fetch', function fetch(input, init) {
     return new Promise((resolve, reject) => {
       const request = new Request(input, init);
@@ -370,32 +383,36 @@
     });
   });
 
-  class XMLHttpRequest {
-    #listeners = new Map();
-    // Pages look for these with `in` before they set them.
-    onreadystatechange = null;
-    onloadstart = null;
-    onprogress = null;
-    onload = null;
-    onerror = null;
-    onabort = null;
-    ontimeout = null;
-    onloadend = null;
+  // The classes are as a browser has them, each handler an accessor of a
+  // prototype: zone.js, which Angular runs on, wraps them there, and takes
+  // the methods it listens with from `EventTarget`. What dispatches reads
+  // them here, past what such a library has put over the accessor.
+  const handlers = shared.handlers = new WeakMap();
+  const handled = (prototype, kinds) => {
+    for (const kind of kinds) Object.defineProperty(prototype, 'on' + kind, {
+      configurable: true, enumerable: true,
+      get() { return handlers.get(this)[kind] ?? null; },
+      set(fn) { handlers.get(this)[kind] = typeof fn === 'function' || typeof fn === 'object' ? fn : null; },
+    });
+  };
+  const making = Symbol();
+  class XMLHttpRequestEventTarget extends EventTarget {
+    constructor(key) {
+      if (key !== making) throw new TypeError('Illegal constructor');
+      super();
+      handlers.set(this, {});
+    }
+  }
+  handled(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
+  class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+  class XMLHttpRequest extends XMLHttpRequestEventTarget {
+    constructor() { super(making); }
     timeout = 0;
     statusText = '';
     responseXML = null;
-    upload = Object.assign(new EventTarget(), {onprogress: null, onload: null, onerror: null, onloadend: null});
+    #upload;
+    get upload() { return this.#upload ??= new XMLHttpRequestUpload(making); }
     overrideMimeType() {}
-    addEventListener(type, fn) {
-      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
-      this.#listeners.get(type).add(fn);
-    }
-    removeEventListener(type, fn) { this.#listeners.get(type)?.delete(fn); }
-    dispatchEvent(event) {
-      retarget(event, this);
-      for (const fn of this.#listeners.get(event.type) ?? []) (typeof fn === 'function' ? fn : fn.handleEvent).call(typeof fn === 'function' ? this : fn, event);
-      return !event.defaultPrevented;
-    }
     #version = 0;
     #sent = false;
     #url;
@@ -411,9 +428,7 @@
     responseURL = '';
     withCredentials = false;
     #fire(type) {
-      const event = type === 'readystatechange' ? new Event(type) : new ProgressEvent(type);
-      this.dispatchEvent(event);
-      if (typeof this['on'+type] === 'function') this['on'+type](event);
+      this.dispatchEvent(type === 'readystatechange' ? new Event(type) : new ProgressEvent(type));
     }
     #state(n) { this.readyState = n; this.#fire('readystatechange'); }
     open(method, url, async = true) {
@@ -511,11 +526,15 @@
       }
     }
   }
+  handled(XMLHttpRequest.prototype, ['readystatechange']);
   for (const [i, key] of ['UNSENT','OPENED','HEADERS_RECEIVED','LOADING','DONE'].entries()) {
     for (const obj of [XMLHttpRequest, XMLHttpRequest.prototype])
       Object.defineProperty(obj, key, {value:i, enumerable:true});
   }
-  expose('XMLHttpRequest', XMLHttpRequest);
+  for (const made of [XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload]) {
+    Object.defineProperty(made.prototype, Symbol.toStringTag, {value: made.name, configurable: true});
+    expose(made.name, made);
+  }
 
   const decode = s => {
     s = s.replace(/\+/g, ' ');
