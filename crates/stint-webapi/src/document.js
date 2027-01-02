@@ -2,6 +2,7 @@
 // tree. The history bridge checks each write against the actual realm URL.
 ((parseHTML, writeURL, shared, leave) => {
   'use strict';
+  shared.leave = leave;
   // A page may put its own in place of this.
   const {URL} = globalThis;
   const define = (object, key, value) => Object.defineProperty(object, key,

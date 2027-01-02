@@ -473,8 +473,17 @@ fn history_url<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>)
 /// loads the page does so, once the script is done.
 fn leave<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
     interop::run(scope, &mut rv, |scope| {
+        use base64::{Engine, engine::general_purpose::STANDARD};
         let url = interop::string_arg(scope, &args, 0)?;
-        interop::world_mut(scope).leave_for(&url);
+        let form = args.get(1).is_true();
+        let body = if args.get(2).is_string() {
+            let mime = interop::string_arg(scope, &args, 2)?;
+            let data = STANDARD.decode(interop::string_arg(scope, &args, 3)?);
+            Some((mime, data.map_err(|_| interop::illegal(scope))?))
+        } else {
+            None
+        };
+        interop::world_mut(scope).leave_by(&url, form, body);
         Ok(interop::undefined(scope))
     });
 }
@@ -589,9 +598,16 @@ fn binary<'s>(scope: &mut PinScope<'s, '_>, args: Args<'s>, mut rv: Rv<'s>) {
         }
         if op == "draw" {
             let spec = interop::string_arg(scope, &args, 2)?;
-            let pixels = crate::canvas::draw(data, &spec)
+            let (clip, image) = (body(scope, &args, 3)?, body(scope, &args, 4)?);
+            let pixels = crate::canvas::draw(data, &spec, clip, image)
                 .ok_or_else(|| interop::throw(scope, "Invalid drawing"))?;
             return Ok(array(scope, pixels));
+        }
+        if op == "clip" {
+            let spec = interop::string_arg(scope, &args, 2)?;
+            let mask = crate::canvas::clip(data, &spec)
+                .ok_or_else(|| interop::throw(scope, "Invalid drawing"))?;
+            return Ok(array(scope, mask));
         }
         if op == "glyph" {
             let text = interop::string_arg(scope, &args, 2)?;

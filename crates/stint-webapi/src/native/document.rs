@@ -300,7 +300,7 @@ fn child_of_html(document: &Document, tag: &str) -> Option<NodeKey> {
         .find(|child| document.is_html_element(*child, tag))
 }
 
-fn body_of(document: &Document) -> Option<NodeKey> {
+pub(crate) fn body_of(document: &Document) -> Option<NodeKey> {
     child_of_html(document, "body").or_else(|| child_of_html(document, "frameset"))
 }
 

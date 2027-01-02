@@ -2,12 +2,14 @@
 //! far as that can be told without laying anything out.
 //!
 //! Scripts, styles and templates are left out, and so is what `display: none`
-//! or `visibility: hidden` hides. Block-level elements each start a new line, and
-//! runs of whitespace fold into one space, as `white-space: normal` does.
+//! or `visibility: hidden` hides. Block-level elements each start a new line,
+//! and so do those a style makes one and the items of a flex or grid
+//! container. Runs of whitespace fold into one space, as `white-space:
+//! normal` does.
 //! Elements that keep their whitespace, `pre` above all, come out as they
 //! were written.
 
-use crate::style::Styles;
+use crate::style::{Flow, Styles};
 use crate::{Document, NodeKey, NodeKind, Step};
 
 /// Elements that start a new line before and after them, as blocks do.
@@ -57,6 +59,13 @@ const BLOCKS: &[&str] = &[
     "ul",
 ];
 
+/// Whether an element takes lines of its own whatever its style.
+pub(crate) fn is_block(document: &Document, key: NodeKey) -> bool {
+    document
+        .local_name(key)
+        .is_some_and(|name| BLOCKS.contains(&&**name))
+}
+
 /// Elements that end a table cell, whose text sits beside the next cell's.
 const CELLS: &[&str] = &["td", "th"];
 
@@ -98,7 +107,11 @@ fn lines(document: &Document, root: NodeKey, styles: &Styles, spread: bool) -> S
         spread,
         blank: false,
         styles,
-        visible: vec![above.unwrap_or(true)],
+        open: vec![Open {
+            visible: above.unwrap_or(true),
+            flow: Flow::Inline,
+            inside: Flow::Inline,
+        }],
     };
     out.walk(document, root);
     out.end_line();
@@ -122,9 +135,18 @@ struct Lines<'a> {
     /// A blank line is due before the next line.
     blank: bool,
     styles: &'a Styles,
-    /// Whether each element still open shows its text, innermost last,
-    /// after what the root inherits.
-    visible: Vec<bool>,
+    /// The elements still open, innermost last, after what the root is in.
+    open: Vec<Open>,
+}
+
+/// An element whose text is being read.
+#[derive(Clone, Copy)]
+struct Open {
+    /// Whether it shows its text.
+    visible: bool,
+    /// How it stands to what is around it, and how what is in it does.
+    flow: Flow,
+    inside: Flow,
 }
 
 impl Lines<'_> {
@@ -140,32 +162,62 @@ impl Lines<'_> {
 
     /// Whether the text being read now is shown.
     fn showing(&self) -> bool {
-        self.visible.last().copied().unwrap_or(true)
+        self.open.last().is_none_or(|open| open.visible)
     }
 
     /// The text of an element that keeps its whitespace, without what is
     /// hidden in it.
     fn preformatted(&self, document: &Document, root: NodeKey, visible: bool) -> String {
         let mut text = String::new();
-        let mut open = vec![visible];
+        // A line that a style ends, unless a newline does.
+        let mut due = false;
+        let mut open = vec![Open {
+            visible,
+            flow: Flow::Inline,
+            inside: self.styles.shown(document, root).inside(Flow::Inline),
+        }];
         document.visit(root, |step| match step {
             Step::Enter(key) if key == root => true,
             Step::Enter(key) => {
-                let showing = open.last().copied().unwrap_or(true);
+                let around = *open.last().expect("the root is open");
                 if document.kind(key) == Some(NodeKind::Element) {
+                    if document.is_html_element(key, "br") {
+                        text.push('\n');
+                        due = false;
+                        return false;
+                    }
                     let shown = self.styles.shown(document, key);
                     if shown.removed {
                         return false;
                     }
-                    open.push(shown.visible.unwrap_or(showing));
-                } else if showing && document.is_text(key) {
-                    text.push_str(document.data(key).unwrap_or_default());
+                    let flow = shown.flow(around.inside);
+                    due |= flow == Flow::Lined;
+                    open.push(Open {
+                        visible: shown.visible.unwrap_or(around.visible),
+                        flow,
+                        inside: shown.inside(around.inside),
+                    });
+                } else if around.visible && document.is_text(key) {
+                    let data = document.data(key).unwrap_or_default();
+                    if data.is_empty() {
+                        return true;
+                    }
+                    if std::mem::take(&mut due)
+                        && !text.is_empty()
+                        && !text.ends_with('\n')
+                        && !data.starts_with('\n')
+                    {
+                        text.push('\n');
+                    }
+                    text.push_str(data);
                 }
                 true
             }
             Step::Leave(key) => {
-                if document.kind(key) == Some(NodeKind::Element) {
-                    open.pop();
+                if document.kind(key) == Some(NodeKind::Element)
+                    && let Some(left) = open.pop()
+                {
+                    due |= left.flow == Flow::Lined;
                 }
                 true
             }
@@ -175,15 +227,25 @@ impl Lines<'_> {
 
     /// End what the text of an element ends.
     fn leave(&mut self, document: &Document, key: NodeKey) {
-        if document.kind(key) == Some(NodeKind::Element) {
-            self.visible.pop();
+        if document.kind(key) != Some(NodeKind::Element) {
+            return;
         }
+        let flow = self.open.pop().map_or(Flow::Inline, |open| open.flow);
         let name = document.local_name(key).map_or("", |name| &**name);
-        if BLOCKS.contains(&name) {
-            self.end_line();
+        self.part(flow);
+        if flow == Flow::Lined {
             self.blank |= self.spread && name == "p";
         } else if CELLS.contains(&name) && !self.line.is_empty() {
             self.line.push('\t');
+        }
+    }
+
+    /// End a line, or a word, where an element that stands so starts or ends.
+    fn part(&mut self, flow: Flow) {
+        match flow {
+            Flow::Inline => {}
+            Flow::Spaced => self.space |= !self.line.is_empty() && !self.line.ends_with('\t'),
+            Flow::Lined => self.end_line(),
         }
     }
 
@@ -221,13 +283,21 @@ impl Lines<'_> {
                     self.end_line();
                     return false;
                 }
-                if BLOCKS.contains(&name) {
-                    self.end_line();
-                    self.blank |= self.spread && name == "p";
-                }
+                let around = self.open.last().map_or(Flow::Inline, |open| open.inside);
+                let flow = if BLOCKS.contains(&name) {
+                    Flow::Lined
+                } else {
+                    styled.flow(around)
+                };
+                self.part(flow);
+                self.blank |= self.spread && name == "p";
                 // A hidden element still takes its place in the layout, so
                 // its blocks keep their lines; only its text is left out.
-                self.visible.push(visible);
+                self.open.push(Open {
+                    visible,
+                    flow,
+                    inside: styled.inside(around),
+                });
             }
             Some(NodeKind::Text) => {
                 if !self.showing() {
@@ -384,6 +454,48 @@ mod tests {
                  <div><p class=g>g</div><p>end"
             ),
             "out\nend\n"
+        );
+    }
+
+    #[test]
+    fn what_a_style_sets_apart_does_not_run_together() {
+        assert_eq!(
+            text(
+                "<style>nav { display: flex } .grid { display: grid } .block { display: block }\
+                 .badge { display: inline-flex } .pass { display: contents }</style>\
+                 <nav><a>Docs</a><a>Tutorial</a><span class=pass><a>Blog</a><a>News</a></span></nav>\
+                 <span>before<span class=grid><b>one</b><b>two <i>and</i> more</b></span>after</span>\
+                 <p>a <span class=badge><i>new</i><b>thing</b></span> here</p>\
+                 <span class=block>x</span><span class=block>y</span>"
+            ),
+            "Docs\nTutorial\nBlog\nNews\nbefore\none\ntwo and more\nafter\n\
+             a new thing here\nx\ny\n"
+        );
+    }
+
+    #[test]
+    fn what_a_style_sets_apart_is_listed_by_its_place() {
+        let document = parse_html(
+            b"<body><nav style='display:flex'><a>1</a><div>2</div></nav><b style='display:inline-grid'><i>3</i></b><b style='display:block'>4</b>",
+        )
+        .document;
+        let hidden = crate::hidden_elements(&document, &Styles::default());
+        // html, head, body, nav, a, div, b, i, b
+        assert_eq!(hidden.lined, [4, 8]);
+        assert_eq!(hidden.spaced, [7]);
+        assert!(hidden.removed.is_empty() && hidden.invisible.is_empty());
+    }
+
+    #[test]
+    fn preformatted_lines_end_where_a_style_or_a_break_ends_them() {
+        assert_eq!(
+            text(
+                "<style>.l { display: block } .g { display: grid }</style>\
+                 <pre><span class=l>a  b</span><span class=l>c</span></pre>\
+                 <pre><code class=g><span>d</span>\n<span>e</span><span>f</span></code></pre>\
+                 <pre><span>g<br></span><span>h<br></span></pre>"
+            ),
+            "a  b\nc\nd\ne\nf\ng\nh\n"
         );
     }
 

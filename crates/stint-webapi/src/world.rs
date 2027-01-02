@@ -74,6 +74,16 @@ pub struct ConsoleEntry {
     pub text: String,
 }
 
+/// Where a page is to be left for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaving {
+    pub url: String,
+    /// Whether a form asks for it.
+    pub form: bool,
+    /// What the form posts, and its type.
+    pub body: Option<(String, Vec<u8>)>,
+}
+
 /// What an event is aimed at: the window, or a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -753,7 +763,10 @@ pub struct World {
     /// Whether a script writes the document anew, and has written it all.
     rewriting: Option<bool>,
     /// The address that a script wants to be shown in place of this page.
-    leaving: Option<String>,
+    leaving: Option<Leaving>,
+    /// What the `style` elements say, for the sizes of boxes, and the
+    /// version of the stylesheets it was read from.
+    pub(crate) boxes: Option<(u64, crate::native::dimensions::Rules)>,
     ready_state: ReadyState,
     /// `<script>` elements in document order, as the parser created them.
     scripts: Vec<NodeKey>,
@@ -849,6 +862,7 @@ impl World {
             dom: Dom::Parsing(Box::new(HtmlParser::new())),
             rewriting: None,
             leaving: None,
+            boxes: None,
             ready_state: ReadyState::Loading,
             scripts: Vec::new(),
             seen: 0,
@@ -1004,11 +1018,22 @@ impl World {
     /// Want `url` shown in place of this page, if a page may go there. The
     /// last one wanted is the one that counts.
     pub fn leave_for(&mut self, url: &str) {
+        self.leave_by(url, false, None);
+    }
+
+    /// The same, when it may be a form that asks, with what it posts.
+    pub(crate) fn leave_by(&mut self, url: &str, form: bool, body: Option<(String, Vec<u8>)>) {
         let (Ok(from), Ok(to)) = (url::Url::parse(&self.url), url::Url::parse(url)) else {
             return;
         };
         match crate::resources::refused(&from, &to) {
-            None => self.leaving = Some(to.into()),
+            None => {
+                self.leaving = Some(Leaving {
+                    url: to.into(),
+                    form,
+                    body,
+                });
+            }
             Some(why) => self.log(Level::Error, format!("Not going to {url}: {why}")),
         }
     }
@@ -1019,7 +1044,7 @@ impl World {
     }
 
     /// Where the page is to be left for, which is answered once.
-    pub fn take_leaving(&mut self) -> Option<String> {
+    pub fn take_leaving(&mut self) -> Option<Leaving> {
         self.leaving.take()
     }
 

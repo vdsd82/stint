@@ -49,6 +49,6 @@ pub mod world;
 pub use realm::{Realm, RealmError, RealmOptions, TimerRun, WorkerError, WorkerEvent};
 pub use socket::SocketRules;
 pub use world::{
-    Collection, ConsoleEntry, Interface, Level, Listen, ReadyState, Script, Source, Target,
-    WorkerStart, World,
+    Collection, ConsoleEntry, Interface, Leaving, Level, Listen, ReadyState, Script, Source,
+    Target, WorkerStart, World,
 };

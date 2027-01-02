@@ -786,7 +786,14 @@
     if(form.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter}))) send(form,submitter);
   }
   const only=form=>{if(form.localName!=='form') throw new TypeError('Illegal invocation'); return form};
-  define(HTMLElement.prototype,'submit',function submit(){if(only(this).isConnected) send(this,null)});
+  // While the page loads, one that a script sends is followed as a new
+  // address is. What is for another place waits for the tab.
+  const leaveBy=HTMLElement.prototype.submit;
+  define(HTMLElement.prototype,'submit',function submit(){
+    if(!only(this).isConnected) return;
+    const where=placeOf(this.getAttribute('target'));
+    if(where&&!where.up&&!where.into) leaveBy.call(this); else send(this,null);
+  });
   define(HTMLElement.prototype,'requestSubmit',function requestSubmit(submitter=null){
     if(submitter&&(!submits(submitter)||formOf(submitter)!==this)) throw new TypeError('Not a submit button of this form');
     request(only(this),submitter);

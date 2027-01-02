@@ -6,6 +6,7 @@ use stint_dom::{NodeKey, import_subtree};
 
 use crate::glue::{Cx, Js, Platform, Thrown};
 use crate::native::attr;
+use crate::native::dimensions;
 use crate::native::dom_rect_list;
 use crate::native::node;
 use crate::native::node_list::fresh;
@@ -714,11 +715,11 @@ pub fn set_scroll_left(
 }
 
 pub fn get_scroll_width(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Thrown> {
-    zero(cx, this)
+    get_client_width(cx, this)
 }
 
 pub fn get_scroll_height(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Thrown> {
-    zero(cx, this)
+    get_client_height(cx, this)
 }
 
 pub fn get_client_top(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Thrown> {
@@ -730,11 +731,11 @@ pub fn get_client_left(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Th
 }
 
 pub fn get_client_width(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Thrown> {
-    zero(cx, this)
+    Ok(dimensions::whole(cx, this).unwrap_or_default().0)
 }
 
 pub fn get_client_height(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Result<i32, Thrown> {
-    zero(cx, this)
+    Ok(dimensions::whole(cx, this).unwrap_or_default().1)
 }
 
 fn zero(_cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<i32, Thrown> {
@@ -755,7 +756,13 @@ pub fn get_client_rects(cx: &mut Cx<'_, '_, '_>, _this: NodeKey) -> Result<Platf
 
 pub fn get_bounding_client_rect(
     cx: &mut Cx<'_, '_, '_>,
-    _this: NodeKey,
+    this: NodeKey,
 ) -> Result<Platform, Thrown> {
-    Ok(super::dom_rect::platform(cx, Rect::default()))
+    let (width, height) = dimensions::whole(cx, this).unwrap_or_default();
+    let rect = Rect {
+        width: f64::from(width),
+        height: f64::from(height),
+        ..Rect::default()
+    };
+    Ok(super::dom_rect::platform(cx, rect))
 }

@@ -301,6 +301,24 @@ fn document(url: &str) -> Request {
     Request::new(url, Destination::Document)
 }
 
+/// The request for what the page at `from` is left for.
+///
+/// A script alone can post a form to another site. As in a browser, the
+/// cookies that `SameSite` keeps from other sites do not go with it.
+pub fn request_for(to: stint_webapi::Leaving, from: &str, destination: Destination) -> Request {
+    let origin = |url: &str| url::Url::parse(url).map(|url| url.origin()).ok();
+    let request = Request::new(&*to.url, destination).with_referrer(from);
+    let Some((mime, data)) = to.body else {
+        return request;
+    };
+    let request = if origin(from) == origin(&to.url) {
+        request
+    } else {
+        request.with_credentials(stint_net::Credentials::OtherOrigin)
+    };
+    request.with_header("content-type", mime).with_body(data)
+}
+
 /// How many times in a row a page may be left for another as it loads.
 const MAX_MOVES: usize = 10;
 
@@ -354,7 +372,7 @@ fn load_from(
         ) {
             Ending::Loaded(outcome) => return *outcome,
             Ending::Left(from, to) => {
-                next = Some(document(&to).with_referrer(&from));
+                next = Some(request_for(to, &from, Destination::Document));
                 moves -= 1;
             }
         }
@@ -365,7 +383,7 @@ fn load_from(
 enum Ending {
     Loaded(Box<LoadOutcome>),
     /// The page of this address was left for that one before it was done.
-    Left(String, String),
+    Left(String, stint_webapi::Leaving),
 }
 
 impl From<LoadOutcome> for Ending {
@@ -453,6 +471,7 @@ fn load_one(
             ..Timings::default()
         },
         scripts: 0,
+        script_errors: 0,
         api_calls: Vec::new(),
         challenge: matches!(
             response.header("x-amzn-waf-action"),
@@ -500,7 +519,8 @@ fn load_one(
                         || !bytes.windows(7).any(|s| s.eq_ignore_ascii_case(b"<iframe")))
                 {
                     let parsed = stint_dom::parse_html(&bytes);
-                    if (parsed.scripts.is_empty() || !options.scripts)
+                    if (parsed.scripts.is_empty() && !body_has_handler(&parsed.document)
+                        || !options.scripts)
                         && started.elapsed() < options.budget.timeout
                     {
                         outcome.document = parsed.document;
@@ -583,7 +603,7 @@ fn load_one(
         } else {
             vec![]
         },
-        response_body: live.then(Vec::new),
+        response_body: (live || options.scripts).then(Vec::new),
         stopped: None,
         frames_changed: false,
         late_loads: Vec::new(),
@@ -1491,7 +1511,7 @@ impl LivePage<'_> {
     }
 
     /// Where a script wants to leave the page for, which is answered once.
-    pub fn take_leaving(&mut self) -> Option<String> {
+    pub fn take_leaving(&mut self) -> Option<stint_webapi::Leaving> {
         self.page.world(World::take_leaving)
     }
 
@@ -2023,7 +2043,7 @@ impl LivePage<'_> {
                 continue;
             }
             let from = self.page.url_in(frame);
-            let request = Request::new(&*to, Destination::Iframe).with_referrer(from);
+            let request = request_for(to, &from, Destination::Iframe);
             let _ = self.fetch_frame(frame, request);
             moved = true;
         }
@@ -2345,7 +2365,36 @@ impl LivePage<'_> {
             } = &mut self.outcome;
             crate::frames::inline(document, styles, &mut shown);
         }
+        self.outcome.script_errors = console
+            .iter()
+            .filter(|entry| entry.level == Level::Uncaught)
+            .count();
         self.outcome.console = console;
+        if !self.live
+            && self.outcome.state == LoadState::Loaded
+            && let Some(why) = self.outcome.wiped(|document| {
+                let sent = self.response_body.as_deref()?;
+                let sent = stint_dom::parse_html(sent).document;
+                let mut styles = Styles::default();
+                if self.options.stylesheets != Stylesheets::Skip {
+                    let site = crate::styles::Site {
+                        base: document,
+                        viewport: self.options.viewport.unwrap_or(DEFAULT_VIEWPORT),
+                        client: self.client,
+                        io: self.io,
+                        left: Duration::ZERO,
+                    };
+                    let scripted = Scripted::default();
+                    styles = self
+                        .sheets
+                        .read(&sent, &scripted, &site, false, &mut Vec::new());
+                }
+                Some(stint_dom::to_visible_text(&sent, &styles))
+            })
+        {
+            self.outcome.state = LoadState::ScriptError;
+            self.outcome.error = Some(why);
+        }
         tracing::debug!(
             url = %self.outcome.url,
             state = ?self.outcome.state,
@@ -2360,7 +2409,7 @@ impl LivePage<'_> {
     fn left(mut self) -> Ending {
         match self.take_leaving() {
             Some(to) => {
-                tracing::debug!(from = %self.outcome.url, to, "left");
+                tracing::debug!(from = %self.outcome.url, to = to.url, "left");
                 let from = self.page.world(|world| world.url.clone());
                 Ending::Left(from, to)
             }
@@ -2782,6 +2831,18 @@ fn refresh_of(content: &str) -> Option<(Duration, &str)> {
         _ => to,
     };
     Some((Duration::from_secs(seconds), to))
+}
+
+/// Whether the `body` has a handler that the end of the load runs.
+fn body_has_handler(document: &Document) -> bool {
+    document
+        .elements_by_tag_name(document.document_node(), "body")
+        .first()
+        .is_some_and(|body| {
+            ["onload", "onpageshow"]
+                .iter()
+                .any(|name| document.has_attribute(*body, name))
+        })
 }
 
 /// A document that shows `text` as a browser shows a text file: in one

@@ -59,7 +59,12 @@ pub fn reading(
     format!(
         "((document)=>((shown)=>({script})({arguments}))(({})(document,{})))({document})",
         include_str!("hidden.js"),
-        json!([hidden.removed, hidden.invisible]),
+        json!([
+            hidden.removed,
+            hidden.invisible,
+            hidden.lined,
+            hidden.spaced
+        ]),
     )
 }
 

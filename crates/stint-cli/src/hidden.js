@@ -1,13 +1,14 @@
 // What a visitor sees of an element's text, for the scripts that read a page.
 // Rust reads the page's styles and passes the hidden elements by their place
 // in tree order: those not displayed, and those whose own text is invisible.
-(document, [removed, invisible]) => {
-  const gone = new Set(), veiled = new Set();
+// With them come those a style sets on lines of their own, or only apart.
+(document, places) => {
+  const found = places.map(() => new Set()), [gone, veiled, lined, spaced] = found;
   // Walk once by hand: indexing a node list costs its length each time.
-  let removedAt = 0, invisibleAt = 0, place = 0;
-  for (let el=document.firstElementChild; el && (removedAt<removed.length || invisibleAt<invisible.length); place++) {
-    if (removed[removedAt]===place) { gone.add(el); removedAt++; }
-    if (invisible[invisibleAt]===place) { veiled.add(el); invisibleAt++; }
+  const at = places.map(() => 0);
+  let left = places.reduce((sum, list) => sum+list.length, 0), place = 0;
+  for (let el=document.firstElementChild; el && left; place++) {
+    for (let i=0; i<places.length; i++) if (places[i][at[i]]===place) { found[i].add(el); at[i]++; left--; }
     let next = el.firstElementChild;
     while (el && !next) { next = el.nextElementSibling; if (!next) el = el.parentElement; }
     el = next;
@@ -27,13 +28,22 @@
     // Asked for by name, a script or a style is its source.
     if (silent.has(root.localName)) return root.textContent;
     const parts = [];
+    // What a style has come before the next text.
+    let due = '';
     const part = node => {
-      if (node!==root && apart.has(node.localName) && parts.length && !parts.at(-1).endsWith('\n')) parts.push('\n');
+      if (node===root || !parts.length || parts.at(-1).endsWith('\n')) return;
+      if (apart.has(node.localName)) { parts.push('\n'); due = ''; }
+      else if (lined.has(node)) due = '\n';
+      else if (spaced.has(node)) due ||= ' ';
     };
     let node = root;
     for (;;) {
       const kind = node.nodeType;
-      if (kind===3 && !(veiled.size && veiled.has(node.parentNode))) parts.push(node.data);
+      if (kind===3 && node.data && !(veiled.size && veiled.has(node.parentNode))) {
+        if (due && !node.data.startsWith('\n')) parts.push(due);
+        due = '';
+        parts.push(node.data);
+      }
       if (kind===1 && !gone.has(node)) part(node);
       const enter = node===root || kind===1 && !gone.has(node) && !silent.has(node.localName) && !skip?.(node);
       let next = enter ? node.firstChild : null;
@@ -51,5 +61,5 @@
   const lines = el => el.localName==='pre' ? raw(el).replace(/^\n+|\s+$/g,'') : text(el);
   // Whether styles hide all the text an element has.
   const isHidden = el => isRemoved(el) || text(el)==='' && clean(el.textContent)!=='';
-  return {gone, veiled, silent, clean, raw, text, lines, isRemoved, isHidden};
+  return {gone, veiled, lined, spaced, silent, clean, raw, text, lines, isRemoved, isHidden};
 }
