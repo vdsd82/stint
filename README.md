@@ -114,11 +114,13 @@ use. Ordinary page loads do not start Chrome.
   paths, date and binary keys, unique and multi-entry indexes, and forward
   and reverse cursors with `advance`, `continue`, `update` and `delete`.
   `continuePrimaryKey` and cross-tab upgrade blocking remain unsupported.
-- **Canvas 2D** supports paths, arcs, Bézier curves, strokes, transforms,
-  gradients, text, canvas copies, pixel readback and PNG export. The CPU
+- **Canvas 2D** supports paths, `Path2D`, arcs, Bézier curves, rounded
+  rectangles, clipping, dashed strokes, transforms, gradients, patterns made
+  from a canvas, text, canvas copies, pixel readback and PNG export. The CPU
   renderer uses tiny-skia and fontdue. Set `STINT_FONT` to a TrueType file
   if no supported system font is available. Full image decoding in
-  `drawImage` remains unavailable.
+  `drawImage` remains unavailable. `strokeText` fills its letters, and
+  shadows, filters and `globalCompositeOperation` have no effect.
 - **Software WebGL** shares canvas PNG export and supports RGBA readback,
   scissored clears and triangle draws from a float position buffer.
   Shaders must pass positions through and use a constant or uniform
@@ -829,6 +831,10 @@ loads remote resources or executes scripts. Keep private page data local.
   timer still pending at the end is counted in `pending_timers`, and a
   `--timeout` that ends the `--settle` wait early is reported as
   `truncated`, with the reason in `error`.
+- A page whose script failed and left it without most of the text the server
+  sent, or without any, is reported as `script-error`, with the script's
+  error in `error`. `--no-scripts` gets the text the server sent.
+  `script_errors` counts the errors nothing caught, on every page.
 - No script runs longer than `--script-timeout`; a script's timers and
   event handlers count as scripts.
 - No page holds more than `--max-memory`, 1024 MB unless told otherwise, in

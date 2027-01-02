@@ -805,3 +805,56 @@ fn verification_exit_is_optional_and_independent_of_http_errors() {
         0
     );
 }
+
+#[test]
+fn the_items_of_a_flex_container_do_not_run_together() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/",
+        Route::html(
+            "<style>nav, button { display: flex } .badge { display: inline-flex }</style>\
+             <nav><a href=/d>Docs</a><a href=/t>Tutorial</a> <a href=/b>Blog</a></nav>\
+             <h2 style='display: grid'><span>Title</span><a href=#x>#</a></h2>\
+             <p>See <b class=badge><i>the</i><span>guide</span></b> now.</p>\
+             <pre><code style='display: grid'><span>let a;</span><span>  let b;</span></code></pre>",
+        ),
+    )]);
+    let url = server.url("/");
+    let lines = "Docs\nTutorial\nBlog\nTitle\n#\nSee the guide now.\nlet a;\n  let b;\n";
+    assert_eq!(text(&stint(&["fetch", "--dump", "text", &url])), lines);
+    assert_eq!(text(&stint(&["query", &url])).trim_end(), lines.trim_end());
+    let marked = text(&stint(&["query", "--format", "markdown", &url]));
+    assert_eq!(
+        marked.trim_end(),
+        format!(
+            "[Docs]({url}d)\n[Tutorial]({url}t)\n[Blog]({url}b)\n\n## Title [#]({url}#x)\n\n\
+             See ***the* guide** now.\n\n```\nlet a;\n  let b;\n```"
+        )
+    );
+    let chosen = text(&stint(&["query", "--selector", "nav", &url]));
+    assert_eq!(chosen.trim_end(), "[\"Docs Tutorial Blog\"]");
+}
+
+#[test]
+fn a_page_its_scripts_wiped_is_not_reported_as_loaded() {
+    let pages = Pages::new();
+    let server = pages.server(vec![(
+        "/",
+        Route::html(
+            "<main>Words the server sent</main><script>document.body.textContent = ''; missing()</script>",
+        ),
+    )]);
+    let url = server.url("/");
+    let out = stint(&["fetch", "--json", "--dump", "text", &url]);
+    assert_eq!(code(&out), 0);
+    let report: serde_json::Value = serde_json::from_str(&text(&out)).expect("a report");
+    assert_eq!(report["state"], "script-error");
+    assert_eq!(report["script_errors"], 1);
+    let why = report["error"].as_str().unwrap_or_default();
+    assert!(why.contains("the text the server sent is gone"), "{why}");
+    let plain = err(&stint(&["fetch", "--dump", "text", &url]));
+    assert!(plain.contains("missing is not defined"), "{plain}");
+    assert!(plain.contains("--no-scripts"), "{plain}");
+    let kept = stint(&["fetch", "--dump", "text", "--no-scripts", &url]);
+    assert_eq!(text(&kept), "Words the server sent\n");
+}

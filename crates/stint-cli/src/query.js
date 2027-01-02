@@ -1,7 +1,7 @@
 // `shown` is what hidden.js returns: text leaves out what the page hides.
 (format, selector) => {
   const all = (s, root=document) => Array.from(root.querySelectorAll(s));
-  const {gone, veiled, silent, raw, text, lines, isRemoved, isHidden} = shown;
+  const {gone, veiled, lined, spaced, silent, raw, text, lines, isRemoved, isHidden} = shown;
   const url = el => {
     const href = el.getAttribute('href');
     try { return new URL(href, document.URL).href; } catch { return href; }
@@ -80,12 +80,26 @@
           try { return `![${alt}](${new URL(src, document.baseURI).href})`; } catch { return alt; }
         }
         if(tag==='hr') return '\n\n---\n\n';
-        const inner = () => Array.from(node.childNodes,child => walk(child,veiled.has(node))).join('');
+        // What a style sets apart does not run into what is beside it.
+        const inner = node => {
+          const parts=[];
+          let due='';
+          for(const child of node.childNodes) {
+            const text=walk(child,veiled.has(node)), mark=lined.has(child) ? '\n' : spaced.has(child) ? ' ' : '';
+            if(!text.trim()) { if(!due) parts.push(text); continue; }
+            const gap=mark==='\n' ? mark : due || mark;
+            const said=parts.at(-1) ?? '\n';
+            if(gap==='\n' ? !/\n\s*$/.test(said) && !/^\s*\n/.test(text) : gap && !/\s$/.test(said) && !/^\s/.test(text)) parts.push(gap);
+            parts.push(gap==='\n' ? text.replace(/^[ \t]+/,'') : text);
+            due=mark;
+          }
+          return parts.join('');
+        };
         if(tag==='table') {
-          const made=table(node, cell => Array.from(cell.childNodes,child => walk(child,veiled.has(cell))).join(''));
+          const made=table(node, inner);
           if(made) return '\n\n'+made+'\n\n';
         }
-        const content=inner();
+        const content=inner(node);
         // No empty heading, item or link where the text was hidden.
         if(content.trim()==='' && veiled.has(node) && node.textContent.trim()!=='') return '';
         if(/^h[1-6]$/.test(tag)) return content.trim() ? '\n\n'+'#'.repeat(+tag[1])+' '+content.trim().replace(/\s*\n\s*/g,' ')+'\n\n' : '';

@@ -11,7 +11,7 @@ pub(crate) mod computed;
 pub mod css_style_declaration;
 pub mod custom_event;
 pub mod dedicated_worker_global_scope;
-mod dimensions;
+pub(crate) mod dimensions;
 pub mod document;
 pub mod document_fragment;
 pub mod document_type;

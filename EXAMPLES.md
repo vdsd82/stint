@@ -266,7 +266,7 @@ stint fetch --json --dump none http://127.0.0.1:3000/ http://127.0.0.1:3000/abou
 ```
 
 ```json
-{"url":"http://127.0.0.1:3000/about","status":200,"challenge":false,"mime":"text/html","bytes":37,"state":"loaded","error":null,"scripts":0,"timers":0,"pending_timers":0,"timings":{"response_ms":0,"dom_content_loaded_ms":2,"load_ms":2},"console":[]}
+{"url":"http://127.0.0.1:3000/about","status":200,"challenge":false,"mime":"text/html","bytes":37,"state":"loaded","error":null,"scripts":0,"script_errors":0,"timers":0,"pending_timers":0,"timings":{"response_ms":0,"dom_content_loaded_ms":2,"load_ms":2},"console":[]}
 ```
 
 With `--dump text` or `--dump html`, the object also has a `text` or `html`
@@ -277,6 +277,7 @@ field. `state` is one of:
 | `loaded` | The whole page arrived and its load event fired. The page may still change: see `pending_timers` |
 | `truncated` | The network ran out of time or bytes, or `--timeout` ended the settle wait while timers were pending. What arrived was parsed. See `error` |
 | `script-limit` | Scripts were stopped. The rest was parsed without them |
+| `script-error` | The load event fired, but a script failed and most of the text the server sent is gone, or the page shows none. See `error`, and try `--no-scripts` |
 | `failed` | Nothing could be loaded. See `error` |
 
 `loaded` does not mean the page is complete. `pending_timers` counts the
@@ -308,6 +309,10 @@ named on the console, and the text is printed without it. To ask for none:
 ```sh
 stint fetch --no-stylesheets http://127.0.0.1:3000/
 ```
+
+Each block is on a line of its own, and so is each item of a flex or grid
+container, as in a browser's `innerText`. The items of an `inline-flex` or
+`inline-grid` one have a space between them, so that a sentence stays whole.
 
 Text hidden in any other way is still printed: `opacity: 0`, text placed
 off screen, `aria-hidden` and a closed `<details>`.

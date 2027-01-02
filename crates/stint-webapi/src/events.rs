@@ -560,14 +560,61 @@ fn path(scope: &PinScope<'_, '_>, target: Target, composed: bool) -> Vec<(Target
     }
 }
 
+/// The `body` of the document, when its `on*` attribute for this kind is the
+/// window's, as `<body onload>` is.
+fn windows_body(scope: &PinScope<'_, '_>, kind: &str) -> Option<NodeKey> {
+    const WINDOWS: [&str; 24] = [
+        "afterprint",
+        "beforeprint",
+        "beforeunload",
+        "blur",
+        "error",
+        "focus",
+        "hashchange",
+        "languagechange",
+        "load",
+        "message",
+        "messageerror",
+        "offline",
+        "online",
+        "pagehide",
+        "pagereveal",
+        "pageshow",
+        "pageswap",
+        "popstate",
+        "rejectionhandled",
+        "resize",
+        "scroll",
+        "storage",
+        "unhandledrejection",
+        "unload",
+    ];
+    if !WINDOWS.contains(&kind) {
+        return None;
+    }
+    world(scope).with_document(crate::native::document::body_of)
+}
+
+/// Where the `on*` handler of a target is registered: that of a `body` may
+/// be the window's.
+pub(crate) fn handled_at(scope: &PinScope<'_, '_>, target: Target, kind: &str) -> Target {
+    match target {
+        Target::Node(key) if windows_body(scope, kind) == Some(key) => Target::Window,
+        _ => target,
+    }
+}
+
 /// Compile and register `on*` attributes along the path, the first time an
 /// event of this kind arrives or a script asks for the handler. One a
 /// script has since replaced or cleared stays so until the attribute changes.
 pub(crate) fn use_attribute_handlers(scope: &mut PinScope<'_, '_>, path: &[Target], kind: &str) {
     let attribute = format!("on{kind}");
+    let body = windows_body(scope, kind);
     for target in path.iter().copied() {
-        let Target::Node(key) = target else {
-            continue;
+        let key = match (target, body) {
+            (Target::Window, Some(body)) => body,
+            (Target::Node(key), _) if Some(key) != body => key,
+            _ => continue,
         };
         let Some(source) = world_mut(scope).changed_handler(key, &attribute) else {
             continue;

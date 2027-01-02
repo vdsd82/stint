@@ -27,10 +27,58 @@ const MAX_IMPORTS: usize = 256;
 /// the rank of its cascade layer, specificity, and source order.
 pub(crate) type Priority = (bool, bool, u32, u32, u32);
 
+/// What a `display` says, as far as the text of an element goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Display {
+    None,
+    /// On lines of its own, as `block` is.
+    Block,
+    /// On lines of its own, and so is each thing in it: `flex` and `grid`.
+    Arranged,
+    /// In a line, with the things in it beside each other: `inline-flex`.
+    InlineArranged,
+    /// As if what is in it were in its parent.
+    Contents,
+    /// In a line, or whatever the element is without a style.
+    Other,
+}
+
+impl Display {
+    /// What a value a browser takes says.
+    fn of(value: &str) -> Self {
+        let has = |word: &str| value.split_ascii_whitespace().any(|part| part == word);
+        let arranged = ["flex", "grid", "-webkit-flex"].into_iter().any(has);
+        match value {
+            "none" => Self::None,
+            "contents" => Self::Contents,
+            "inline-flex" | "inline-grid" | "-webkit-inline-flex" => Self::InlineArranged,
+            _ if arranged && has("inline") => Self::InlineArranged,
+            _ if arranged => Self::Arranged,
+            "block" | "flow-root" | "list-item" | "table" | "table-row" | "table-caption"
+            | "table-row-group" | "table-header-group" | "table-footer-group" | "-webkit-box" => {
+                Self::Block
+            }
+            _ if has("block") => Self::Block,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// How the text of an element stands to what is before and after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// It runs on.
+    #[default]
+    Inline,
+    /// There is a space between.
+    Spaced,
+    /// It is on lines of its own.
+    Lined,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Property {
-    /// `display`, and whether it is `none`.
-    Display(bool),
+    Display(Display),
     /// `visibility`, and whether it shows the element. `None` inherits.
     Visibility(Option<bool>),
 }
@@ -44,7 +92,7 @@ struct Declaration {
 /// The declarations that won for one element, and what they won by.
 #[derive(Clone, Copy, Default)]
 struct Winners {
-    display: Option<(Priority, bool)>,
+    display: Option<(Priority, Display)>,
     visibility: Option<(Priority, Option<bool>)>,
 }
 
@@ -59,7 +107,7 @@ impl Winners {
             }
         }
         match declaration.property {
-            Property::Display(none) => put(&mut self.display, priority, none),
+            Property::Display(display) => put(&mut self.display, priority, display),
             Property::Visibility(shows) => put(&mut self.visibility, priority, shows),
         }
     }
@@ -71,6 +119,30 @@ pub(crate) struct Shown {
     pub removed: bool,
     /// Whether its text is visible. `None` is as its parent's is.
     pub visible: Option<bool>,
+    /// The `display` the page gives it, if it gives any.
+    display: Option<Display>,
+}
+
+impl Shown {
+    /// How the element stands to what is around it, in a parent that has
+    /// what is in it stand as `around` says.
+    pub fn flow(&self, around: Flow) -> Flow {
+        match self.display {
+            Some(Display::Block | Display::Arranged) => Flow::Lined,
+            Some(Display::Contents) => Flow::Inline,
+            _ => around,
+        }
+    }
+
+    /// How what is in the element stands to each other.
+    pub fn inside(&self, around: Flow) -> Flow {
+        match self.display {
+            Some(Display::Arranged) => Flow::Lined,
+            Some(Display::InlineArranged) => Flow::Spaced,
+            Some(Display::Contents) => around,
+            _ => Flow::Inline,
+        }
+    }
 }
 
 /// Finds an external stylesheet by the address in a `link` or an `@import`:
@@ -157,7 +229,7 @@ impl Styles {
         let first = (true, true, u32::MAX, u32::MAX, u32::MAX);
         let winners = self.sheets.entry(element).or_default();
         if removed {
-            winners.display = Some((first, true));
+            winners.display = Some((first, Display::None));
         } else {
             winners.visibility = Some((first, Some(false)));
         }
@@ -190,12 +262,15 @@ impl Styles {
                 }
             }
         }
+        let display = winners.display.map(|(_, display)| display);
         Shown {
             removed: folded(document, key)
-                || winners
-                    .display
-                    .map_or_else(|| undisplayed(document, key), |(_, none)| none),
+                || display.map_or_else(
+                    || undisplayed(document, key),
+                    |display| display == Display::None,
+                ),
             visible: winners.visibility.and_then(|(_, shows)| shows),
+            display,
         }
     }
 }
@@ -222,8 +297,9 @@ pub(crate) fn folded(document: &Document, key: NodeKey) -> bool {
     })
 }
 
-/// The elements whose text a visitor does not see, by their place among the
-/// document's elements in tree order, which is that of `querySelectorAll('*')`.
+/// The elements whose text a visitor does not see, and those that a style
+/// sets apart from what is around them, by their place among the document's
+/// elements in tree order, which is that of `querySelectorAll('*')`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hidden {
     /// Not displayed, and nothing inside them is.
@@ -231,29 +307,42 @@ pub struct Hidden {
     /// Displayed, with their own text invisible. An element inside one that
     /// is visible again is not listed.
     pub invisible: Vec<usize>,
+    /// On lines of their own, as the items of a flex container are. One
+    /// whose tag alone says so is not listed.
+    pub lined: Vec<usize>,
+    /// With a space around them, as the items of an inline container are.
+    pub spaced: Vec<usize>,
 }
 
-/// The elements of the document that these styles hide.
+/// The elements of the document that these styles hide or set apart.
 pub fn hidden_elements(document: &Document, styles: &Styles) -> Hidden {
     let mut hidden = Hidden::default();
-    let mut visible = vec![true];
+    let mut open = vec![(true, Flow::Inline)];
     let mut place = 0;
     document.visit(document.document_node(), |step| {
         match step {
             Step::Enter(key) if document.is_element(key) => {
                 let shown = styles.shown(document, key);
-                let inherited = visible.last().copied().unwrap_or(true);
+                let (inherited, around) = open.last().copied().unwrap_or_default();
                 let sees = shown.visible.unwrap_or(inherited);
                 if shown.removed {
                     hidden.removed.push(place);
-                } else if !sees {
-                    hidden.invisible.push(place);
+                } else {
+                    if !sees {
+                        hidden.invisible.push(place);
+                    }
+                    match shown.flow(around) {
+                        Flow::Inline => {}
+                        _ if crate::text::is_block(document, key) => {}
+                        Flow::Lined => hidden.lined.push(place),
+                        Flow::Spaced => hidden.spaced.push(place),
+                    }
                 }
-                visible.push(sees);
+                open.push((sees, shown.inside(around)));
                 place += 1;
             }
             Step::Leave(key) if document.is_element(key) => {
-                visible.pop();
+                open.pop();
             }
             _ => {}
         }
@@ -786,17 +875,17 @@ fn declaration(text: &str) -> Option<Declaration> {
     };
     let property = match value {
         "initial" | "inherit" | "unset" | "revert" | "revert-layer" if display => {
-            Property::Display(false)
+            Property::Display(Display::Other)
         }
         "inherit" | "unset" | "revert" | "revert-layer" => Property::Visibility(None),
-        "none" if display => Property::Display(true),
+        "none" if display => Property::Display(Display::None),
         _ if display
             && value
                 .split_ascii_whitespace()
                 .next()
                 .is_some_and(is_display) =>
         {
-            Property::Display(false)
+            Property::Display(Display::of(value))
         }
         "visible" | "initial" if !display => Property::Visibility(Some(true)),
         "hidden" | "collapse" if !display => Property::Visibility(Some(false)),
@@ -1060,12 +1149,22 @@ mod tests {
         let read = |text| declaration(text).map(|d| (d.property, d.important));
         assert_eq!(
             read("DISPLAY : None ! important"),
-            Some((Property::Display(true), true))
+            Some((Property::Display(Display::None), true))
         );
         assert_eq!(
             read("display: inline flex"),
-            Some((Property::Display(false), false))
+            Some((Property::Display(Display::InlineArranged), false))
         );
+        for (text, display) in [
+            ("display: block", Display::Block),
+            ("display: block grid", Display::Arranged),
+            ("display: -webkit-flex", Display::Arranged),
+            ("display: inline-block", Display::Other),
+            ("display: contents", Display::Contents),
+            ("display: unset", Display::Other),
+        ] {
+            assert_eq!(read(text), Some((Property::Display(display), false)));
+        }
         assert_eq!(
             read("visibility:hidden"),
             Some((Property::Visibility(Some(false)), false))

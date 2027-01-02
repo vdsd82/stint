@@ -1,8 +1,17 @@
 //! Explicit sizes for offsetWidth and offsetHeight. We can resolve simple
 //! boxes without measuring text, running flex/grid or building a render tree.
+//!
+//! Of the rest this says 0, for what is in a box as for the box. A page may
+//! add to one until it is as large as another, which would not end if only
+//! one of the two had a size. The page as a whole is as wide as its window.
+use std::rc::Rc;
+
 use super::style::{self, Declaration};
 use crate::glue::Cx;
-use stint_dom::{NodeKey, SelectorList};
+use stint_dom::{Document, NodeKey, SelectorList};
+
+/// The rules of a document's `style` elements.
+pub type Rules = Rc<Vec<(SelectorList, Vec<Declaration>)>>;
 
 fn length(raw: &str, basis: f64) -> Option<f64> {
     let value = if let Some(n) = raw.strip_suffix('%') {
@@ -72,12 +81,25 @@ impl BoxStyle {
     }
 }
 
-pub fn offsets(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> (i32, i32) {
-    let viewport = cx.world().viewport;
-    cx.read(|_, doc| {
-        if !doc.is_connected(this) {
-            return (0, 0);
-        }
+/// The size of the document's root element or its body, which are as wide as
+/// the window. `None` of any other element.
+pub fn whole(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> Option<(i32, i32)> {
+    let whole = cx.read(|_, doc| {
+        let root = doc.document_element();
+        Some(this) == root || doc.parent(this) == root && doc.is_html_element(this, "body")
+    });
+    whole.then(|| offsets(cx, this))
+}
+
+fn rules(cx: &Cx<'_, '_, '_>) -> Rules {
+    let mut world = cx.world_mut();
+    let version = world.with_document_mut(Document::styles_version);
+    if let Some((known, rules)) = &world.boxes
+        && *known == version
+    {
+        return rules.clone();
+    }
+    let rules = world.with_document(|doc| {
         let mut rules = Vec::new();
         for sheet in doc.elements_by_tag_name(doc.document_node(), "style") {
             let source = doc.text_content(sheet);
@@ -90,6 +112,22 @@ pub fn offsets(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> (i32, i32) {
                 }
             }
         }
+        Rc::new(rules)
+    });
+    world.boxes = Some((version, rules.clone()));
+    rules
+}
+
+pub fn offsets(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> (i32, i32) {
+    let viewport = cx.world().viewport;
+    if cx.read(|_, doc| doc.document_element()) == Some(this) {
+        return (viewport.0 as i32, viewport.1 as i32);
+    }
+    if !cx.read(|_, doc| doc.is_connected(this)) {
+        return (0, 0);
+    }
+    let rules = rules(cx);
+    cx.read(|_, doc| {
         let mut lineage: Vec<_> = doc.ancestors(this).filter(|&k| doc.is_element(k)).collect();
         lineage.reverse();
         lineage.push(this);
@@ -99,7 +137,7 @@ pub fn offsets(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> (i32, i32) {
             let mut bounds = BoxStyle::default();
             let inline = style::parse(doc.attribute(key, "style").unwrap_or_default());
             let mut properties = Vec::new();
-            for (selector, declarations) in &rules {
+            for (selector, declarations) in rules.iter() {
                 if selector.matches_element(doc, key) {
                     properties.extend(
                         declarations
@@ -117,7 +155,9 @@ pub fn offsets(cx: &mut Cx<'_, '_, '_>, this: NodeKey) -> (i32, i32) {
                 return (0, 0);
             }
             if key == this {
-                return (bounds.size(1).round() as i32, bounds.size(0).round() as i32);
+                let fills = bounds.width.is_none() && doc.is_html_element(key, "body");
+                let wide = if fills { width } else { bounds.size(1) };
+                return (wide.round() as i32, bounds.size(0).round() as i32);
             }
             let horizontal = bounds.padding[1] + bounds.padding[3];
             width = (bounds.width.map_or(width, |_| bounds.size(1)) - horizontal).max(0.);

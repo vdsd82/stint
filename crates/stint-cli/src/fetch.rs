@@ -421,7 +421,7 @@ pub fn run(args: &Fetch) -> ExitCode {
             if args.dump == Dump::Text
                 && args.selector.is_none()
                 && page.trim().is_empty()
-                && outcome.state != LoadState::Failed
+                && !matches!(outcome.state, LoadState::Failed | LoadState::ScriptError)
             {
                 eprintln!(
                     "stint: {url}: the page has no visible text; see what it sent with --dump html, or its errors with --console"
@@ -460,6 +460,11 @@ pub fn run(args: &Fetch) -> ExitCode {
             }
             if let Some(error) = &outcome.error {
                 eprintln!("stint: {url}: {error}");
+            }
+            if outcome.state == LoadState::ScriptError {
+                eprintln!(
+                    "stint: read what the server sent with --no-scripts, or every error with --console"
+                );
             }
         }
         if out.flush().is_err() {
@@ -566,6 +571,8 @@ struct Report<'a> {
     state: &'a str,
     error: Option<&'a str>,
     scripts: usize,
+    /// Errors and rejected promises of the page that nothing caught.
+    script_errors: usize,
     timers: usize,
     /// Timers still pending when the load ended. Each may change the page
     /// later, so a `loaded` page with pending timers may not be complete.
@@ -620,6 +627,7 @@ impl<'a> Report<'a> {
                 LoadState::Loaded => "loaded",
                 LoadState::Truncated => "truncated",
                 LoadState::ScriptLimit => "script-limit",
+                LoadState::ScriptError => "script-error",
                 LoadState::Failed => "failed",
             },
             error: outcome
@@ -628,6 +636,7 @@ impl<'a> Report<'a> {
                 .or(outcome.unmet.as_deref())
                 .or(wrong),
             scripts: outcome.scripts,
+            script_errors: outcome.script_errors,
             timers: outcome.timers,
             pending_timers: outcome.pending_timers,
             frames: outcome.frames.iter().map(String::as_str).collect(),

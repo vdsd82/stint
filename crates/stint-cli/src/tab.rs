@@ -543,8 +543,20 @@ impl Tab {
             };
         }
         // A script may also leave the page by writing its address.
-        if let Some(url) = self.run(|page| page.take_leaving())? {
-            let request = Request::new(&url, Destination::Document).with_referrer(&self.url);
+        if let Some(to) = self.run(|page| page.take_leaving())? {
+            if to.form {
+                // The same rules as for one that waits in the tab.
+                asked_by(
+                    &serde_json::json!({"url": to.url}),
+                    &self.url,
+                    &self.url,
+                    by_hand,
+                )?;
+            }
+            let mut request = loader::request_for(to, &self.url, Destination::Document);
+            if by_hand {
+                request = request.with_credentials(stint_net::Credentials::All);
+            }
             return Ok(Submitted::Form(request));
         }
         if !self.options.frames {

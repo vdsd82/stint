@@ -102,7 +102,7 @@ const RARE: [(&str, &str); 15] = [
     ("animation", "Animation"),
     (
         "canvas",
-        "CanvasGradient ImageData CanvasRenderingContext2D",
+        "CanvasGradient CanvasPattern ImageData CanvasRenderingContext2D Path2D TextMetrics",
     ),
     (
         "ranges",

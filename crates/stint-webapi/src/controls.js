@@ -352,10 +352,29 @@
     if (!form.isConnected) return;
     if (!form.hasAttribute('novalidate') && !submitter?.hasAttribute('formnovalidate') && !check(form)) return;
     const event = new SubmitEvent('submit', {bubbles: true, cancelable: true, submitter});
-    if (form.dispatchEvent(event) && form.method === 'dialog') form.closest('dialog')?.close(submitter?.getAttribute('value') ?? undefined);
+    if (form.dispatchEvent(event)) send(form, submitter);
   };
-  // There is nowhere to send a form: only a controlled tab opens pages.
-  method('submit', isForm, () => {});
+  // The page is left for what answers the form, as it is for a new address.
+  const send = (form, submitter) => {
+    const ask = name => submitter?.getAttribute('form' + name) ?? form.getAttribute(name) ?? '';
+    const how = ask('method').toLowerCase(), target = ask('target');
+    if (how === 'dialog') { form.closest('dialog')?.close(submitter?.getAttribute('value') ?? undefined); return; }
+    // What is for another window, or for a frame, does not take this page's place.
+    if (target && !/^_self$/i.test(target) && !(/^_(top|parent)$/i.test(target) && window === window.top)) return;
+    const url = URL.parse(ask('action') || document.URL, document.baseURI || document.URL);
+    if (!url || !/^https?:$/.test(url.protocol)) return;
+    const data = new FormData(form, submitter ?? undefined);
+    const encoded = () => new URLSearchParams([...data].map(([name, value]) =>
+      [name, (value instanceof File ? value.name : value).replace(/\r\n?|\n/g, '\r\n')])).toString();
+    if (how !== 'post') {
+      url.search = encoded();
+      helpers.leave(url.href, true);
+    } else if (ask('enctype').toLowerCase() === 'multipart/form-data') {
+      const {mime, base64} = data.__stintMultipart();
+      helpers.leave(url.href, true, mime, base64);
+    } else helpers.leave(url.href, true, 'application/x-www-form-urlencoded', btoa(encoded()));
+  };
+  method('submit', isForm, form => { if (form.isConnected) send(form); });
   method('requestSubmit', isForm, (form, submitter = null) => {
     if (submitter && (!submits(submitter) || submitter.form !== form)) throw new TypeError('Not a submit button of this form');
     submit(form, submitter);

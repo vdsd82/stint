@@ -1794,3 +1794,283 @@ fn a_page_is_left_for_the_one_its_scripts_or_its_refresh_name() {
     assert_eq!(outcome.state, LoadState::Loaded);
     assert!(said(&outcome)[0].starts_with("Not followed:"));
 }
+
+#[test]
+fn a_page_is_as_wide_as_its_window() {
+    let pages = Pages::new();
+    let html = r#"<div id=track style="width: 400px; height: 120px"><div id=items><p>x</p></div></div><script>
+    const root = document.documentElement, body = document.body;
+    console.log(root.clientWidth, root.clientHeight, root.scrollWidth, root.scrollHeight);
+    console.log(body.clientWidth, body.offsetWidth, body.scrollWidth);
+    console.log(root.getBoundingClientRect().width, body.getBoundingClientRect().width);
+    // What fills a box until it is full comes to an end, as neither has a size.
+    let n = 0;
+    while (items.scrollHeight < 2 * track.clientHeight && n < 50) { items.append('more'); n++; }
+    while (items.scrollWidth < 2 * track.clientWidth && n < 50) { items.append('more'); n++; }
+    console.log(n, track.offsetWidth);
+    body.style.width = '600px';
+    console.log(body.clientWidth, root.clientWidth);
+    </script>"#;
+    let server = pages.server(vec![("/", Route::html(html))]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(
+        said(&out),
+        [
+            "1280 720 1280 720",
+            "1280 1280 1280",
+            "1280 1280",
+            "0 400",
+            "600 1280"
+        ]
+    );
+}
+
+#[test]
+fn a_form_that_submits_itself_is_followed() {
+    let pages = Pages::new();
+    let form = |how: &str, submit: &str| {
+        Route::html(&format!(
+            "<form {how}><input name=a value='1 &amp;'><input type=checkbox name=b></form>{submit}"
+        ))
+    };
+    let submit = "<script>document.forms[0].submit()</script>";
+    let server = pages.server(vec![
+        ("/get", form("action=/echo", submit)),
+        ("/post", form("method=post action=/echo", submit)),
+        (
+            "/parts",
+            form("method=post enctype=multipart/form-data action=/echo", submit),
+        ),
+        (
+            "/asked",
+            form(
+                "action=/echo",
+                "<script>document.forms[0].requestSubmit()</script>",
+            ),
+        ),
+        (
+            "/onload",
+            Route::html(
+                "<body onload='document.forms[0].submit()'><form action=/echo><input name=a value='1 &amp;'></form>",
+            ),
+        ),
+        (
+            "/kept",
+            form(
+                "action=/echo onsubmit='return false'",
+                "<p>here</p><script>document.forms[0].requestSubmit()</script>",
+            ),
+        ),
+        (
+            "/window",
+            form("action=/echo target=_blank", &format!("<p>here</p>{submit}")),
+        ),
+        ("/echo", Route::EchoRequest),
+    ]);
+    let load = |path: &str| pages.load(&server.url(path), Options::default());
+    for path in ["/get", "/asked", "/onload"] {
+        let out = load(path);
+        assert_eq!(out.url, server.url("/echo?a=1+%26"), "{path}");
+        assert!(out.text().contains("GET /echo"), "{path}: {}", out.text());
+    }
+    let post = load("/post").text();
+    assert!(post.contains("POST /echo"), "{post}");
+    assert!(
+        post.contains("content-type:application/x-www-form-urlencoded") && post.contains("a=1+%26"),
+        "{post}"
+    );
+    let parts = load("/parts").text();
+    assert!(
+        parts.contains("content-type:multipart/form-data; boundary=----StintForm"),
+        "{parts}"
+    );
+    assert!(parts.contains("name=\"a\""), "{parts}");
+    for path in ["/kept", "/window"] {
+        let out = load(path);
+        assert_eq!(out.url, server.url(path));
+        assert_eq!(out.text(), "here\n");
+    }
+}
+
+#[test]
+fn a_form_that_a_script_posts_to_another_site_takes_no_cookies_along() {
+    let pages = Pages::new();
+    let form = |to: &str| {
+        Route::html(&format!(
+            "<form method=post action='{to}'><input name=a value=1></form><script>document.forms[0].submit()</script>"
+        ))
+    };
+    let other = pages.server(vec![("/echo", Route::EchoRequest)]);
+    let (echo, start) = (other.url("/echo"), |next: &str| Route::With {
+        content_type: "text/html",
+        body: format!("<script>document.cookie='known=1; path=/'; location.href='{next}'</script>")
+            .into_bytes(),
+        headers: Vec::new(),
+    });
+    // The cookie is the one of the host that the form goes to.
+    let server = pages.server(vec![("/form", form(&echo))]);
+    let same = server.url("/form");
+    let cross = same.replace("127.0.0.1", "localhost");
+    assert_ne!(same, cross);
+    for (page, sent) in [(same, true), (cross, false)] {
+        let first = pages.server(vec![("/", start(&page))]);
+        let out = pages.load(&first.url("/"), Options::default());
+        let text = out.text();
+        assert!(
+            text.contains("POST /echo") && text.contains("a=1"),
+            "{text}"
+        );
+        assert_eq!(text.contains("known=1"), sent, "{page}: {text}");
+    }
+}
+
+#[test]
+fn the_handlers_of_a_body_are_the_windows() {
+    let pages = Pages::new();
+    let html = r#"<body onload="console.log('loaded', this === window, event.type)" onresize="console.log('sized')">
+    <script>
+    console.log(window.onload === document.body.onload, typeof window.onload);
+    dispatchEvent(new Event('resize'));
+    document.body.dispatchEvent(new Event('resize'));
+    document.body.onhashchange;
+    document.body.onclick = () => console.log('clicked');
+    console.log(window.onclick);
+    document.body.click();
+    </script>"#;
+    let server = pages.server(vec![
+        ("/", Route::html(html)),
+        (
+            "/alone",
+            Route::html("<body onload=\"document.body.textContent = 'made'\"></body>"),
+        ),
+    ]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(
+        said(&out),
+        [
+            "true function",
+            "sized",
+            "null",
+            "clicked",
+            "loaded true load"
+        ]
+    );
+    // One that has no script but this still runs it.
+    let alone = pages.load(&server.url("/alone"), Options::default());
+    assert_eq!(alone.text(), "made\n");
+}
+
+#[test]
+fn a_page_whose_scripts_wipe_it_as_they_fail_says_so() {
+    let pages = Pages::new();
+    let words = "<p>Words the server sent, and a reader wants.</p>".repeat(5);
+    let page =
+        |script: &str| Route::html(&format!("<main>{words}</main><script>{script}</script>"));
+    let server = pages.server(vec![
+        ("/gone", page("document.body.textContent = ''; missing()")),
+        (
+            "/most",
+            page("document.body.textContent = 'Something went wrong'; missing()"),
+        ),
+        ("/kept", page("missing()")),
+        ("/emptied", page("document.body.textContent = ''")),
+        (
+            "/shell",
+            Route::html("<div id=app></div><script>Promise.reject(new Error('no app'))</script>"),
+        ),
+        (
+            "/styled",
+            Route::html(&format!(
+                "<style>main {{ display: none }}</style><main>{words}</main><p>Shown</p><script>missing()</script>"
+            )),
+        ),
+    ]);
+    let load = |path: &str| pages.load(&server.url(path), Options::default());
+    for (path, why) in [
+        ("/gone", "the text the server sent is gone: "),
+        ("/most", "most of the text the server sent is gone: "),
+        ("/shell", "the page shows no text: "),
+    ] {
+        let out = load(path);
+        assert_eq!(out.state, LoadState::ScriptError, "{path}");
+        assert_eq!(out.script_errors, 1, "{path}");
+        let error = out.error.unwrap_or_default();
+        assert!(error.contains(why), "{path}: {error}");
+    }
+    // An error that costs the page nothing is only counted, and a page may
+    // empty itself on purpose.
+    for (path, errors) in [("/kept", 1), ("/emptied", 0), ("/styled", 1)] {
+        let out = load(path);
+        assert_eq!(out.state, LoadState::Loaded, "{path}: {:?}", out.error);
+        assert_eq!(out.script_errors, errors, "{path}");
+        assert_eq!(out.error, None, "{path}");
+    }
+}
+
+#[test]
+fn canvas_has_clips_dashes_patterns_and_paths() {
+    let pages = Pages::new();
+    let html = r#"<canvas width=100 height=100></canvas><script>
+    const canvas = document.querySelector('canvas'), c = canvas.getContext('2d');
+    const at = (x, y) => [...c.getImageData(x, y, 1, 1).data].join();
+    const clean = () => { c.reset(); };
+    c.save(); c.beginPath(); c.rect(10, 10, 20, 20); c.clip();
+    c.fillStyle = 'red'; c.fillRect(0, 0, 100, 100); c.restore();
+    console.log('clip', at(15, 15), at(50, 50), at(5, 5));
+    clean();
+    c.clip(new Path2D('M0 0H100V100H0ZM40 40H60V60H40Z'), 'evenodd');
+    c.fillRect(0, 0, 100, 100); console.log('rule', at(10, 10), at(50, 50));
+    clean();
+    c.roundRect(0, 0, 100, 100, 40); c.fill(); console.log('round', at(2, 2), at(50, 2), at(50, 50));
+    clean();
+    c.lineWidth = 10; c.setLineDash([20, 10]); c.moveTo(0, 50); c.lineTo(100, 50); c.stroke();
+    console.log('dash', at(10, 50), at(25, 50), at(40, 50), c.getLineDash().join());
+    c.setLineDash([1, 2, 3]); console.log(c.getLineDash().join());
+    clean();
+    c.moveTo(0, 0); c.arcTo(100, 0, 100, 100, 50); c.lineTo(100, 100); c.lineTo(0, 100); c.fill();
+    console.log('arcTo', at(98, 2), at(10, 50), at(98, 90));
+    clean();
+    const tile = document.createElement('canvas'); tile.width = tile.height = 10;
+    const t = tile.getContext('2d'); t.fillStyle = 'blue'; t.fillRect(0, 0, 5, 10);
+    c.fillStyle = c.createPattern(tile, 'repeat'); c.fillRect(0, 0, 100, 50);
+    c.fillStyle = c.createPattern(tile, 'no-repeat'); c.translate(0, 50); c.fillRect(0, 0, 100, 50);
+    console.log('pattern', at(1, 1), at(7, 1), at(91, 41), at(1, 51), at(11, 51));
+    clean();
+    const g = c.createConicGradient(0, 50, 50); g.addColorStop(0, 'red'); g.addColorStop(0.5, 'red');
+    g.addColorStop(0.5, 'blue'); g.addColorStop(1, 'blue'); c.fillStyle = g; c.fillRect(0, 0, 100, 100);
+    console.log('conic', at(50, 90), at(50, 10));
+    const r = c.createRadialGradient(50, 50, 20, 50, 50, 40); r.addColorStop(0, 'red'); r.addColorStop(1, 'blue');
+    c.fillStyle = r; c.fillRect(0, 0, 100, 100); console.log('radial', at(50, 50), at(50, 95));
+    clean();
+    const p = new Path2D('m10 10h80v80h-80z'); p.addPath(new Path2D('M30 30H70V70H30Z'));
+    console.log('in', c.isPointInPath(p, 50, 50), c.isPointInPath(p, 50, 50, 'evenodd'), c.isPointInPath(p, 5, 5), c.isPointInStroke(p, 10, 50));
+    c.strokeStyle = 'red'; c.font = '40px sans-serif'; c.strokeText('H', 20, 60); c.fillText('H', NaN, 1);
+    console.log('text', c.textBaseline, c.measureText('H') instanceof TextMetrics);
+    c.moveTo(NaN, 0); c.lineTo(1e12, 1e12); c.stroke(); c.fill(); c.scale(Infinity, 1);
+    console.log('odd', JSON.stringify(c.getTransform()), c.createPattern(new Image, 'repeat'));
+    for (const f of [() => c.roundRect(0, 0, 1, 1, -1), () => c.arcTo(0, 0, 1, 1, -1), () => c.createPattern(tile, 'x')])
+      try { f(); console.log('nothing thrown'); } catch (e) { console.log(e.name); }
+    </script>"#;
+    let server = pages.server(vec![("/", Route::html(html))]);
+    let out = pages.load(&server.url("/"), Options::default());
+    assert_eq!(
+        said(&out),
+        [
+            "clip 255,0,0,255 0,0,0,0 0,0,0,0",
+            "rule 0,0,0,255 0,0,0,0",
+            "round 0,0,0,0 0,0,0,255 0,0,0,255",
+            "dash 0,0,0,255 0,0,0,0 0,0,0,255 20,10",
+            "1,2,3,1,2,3",
+            "arcTo 0,0,0,0 0,0,0,255 0,0,0,255",
+            "pattern 0,0,255,255 0,0,0,0 0,0,255,255 0,0,255,255 0,0,0,0",
+            "conic 255,0,0,255 0,0,255,255",
+            "radial 255,0,0,255 0,0,255,255",
+            "in true false false true",
+            "text alphabetic true",
+            "odd {\"a\":1,\"b\":0,\"c\":0,\"d\":1,\"e\":0,\"f\":0} null",
+            "RangeError",
+            "IndexSizeError",
+            "SyntaxError",
+        ]
+    );
+}
